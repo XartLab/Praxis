@@ -1,0 +1,5 @@
+# 已有一次定位记录。只谈这次找到的断点。
+have MapShown
+have CorrectLocationObserved
+want LocatedThisBreak
+LocatedThisBreak <- CorrectLocationObserved

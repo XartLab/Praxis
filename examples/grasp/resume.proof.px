@@ -1,0 +1,3 @@
+assume IndependentRecoveryObserved
+assume ResultMatched
+derive ResumedThisCase from IndependentRecoveryObserved ResultMatched

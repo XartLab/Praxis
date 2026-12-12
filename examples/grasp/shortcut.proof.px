@@ -1,0 +1,2 @@
+# 反例。该文件应被拒绝。
+derive ResumedThisCase from MapShown CorrectLocationObserved

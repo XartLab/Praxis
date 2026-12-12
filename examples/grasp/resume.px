@@ -1,0 +1,7 @@
+# 模拟处境。两项 have 与定位案例相同。没有交接后独立恢复的记录。
+have MapShown
+have CorrectLocationObserved
+want ResumedThisCase
+offer IndependentRecoveryObserved
+offer ResultMatched
+ResumedThisCase <- IndependentRecoveryObserved ResultMatched
