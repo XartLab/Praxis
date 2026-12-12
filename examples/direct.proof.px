@@ -1,0 +1,2 @@
+assume Predictions
+derive Questions from Predictions Ask

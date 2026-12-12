@@ -6,6 +6,7 @@
 2. 打开 [交接样例](examples/handoff.px) 和 [Rust 实现](src/main.rs)。运行 `cargo test --offline` 和 `cargo run --offline --quiet -- examples/handoff.px`。若结果和首页不同，先记录差异。
 3. 新实现用 Rust。实践关系写在 .px 里。不要用 Python 实现新功能。0.2 的 by 语法、脚本和旧样本仅供追溯，0.3 的静态检查器拒绝 by，不运行任意命令。
 4. [第二条路径的实测与局限](docs/HANDOFF.md) 已记录。运行 `cargo test --offline --test handoff` 检查干净目录复建及反例。不要把对照文件作为生成输入。
+5. 提交新方案时，把推导写到单独的 .proof.px，使用 `cargo run --offline -- check examples/handoff.px examples/rebuild.proof.px` 的形式对照原规格核验。若原规格确实有误，单独说明修改理由。核验通过不表示实际工具已运行。
 
 ## 下一次可独立验证的工作
 

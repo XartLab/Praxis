@@ -93,7 +93,7 @@ pub(super) fn rebuild(c: &Case, path: &OsStr) -> Result<bool, String> {
     let required = Set::from(["Generator".into(), "Timing".into()]);
     if c.goal != "Questions"
         || c.have != Set::from(["Ask".into()])
-        || !c.alternatives().contains(&required)
+        || !c.alternatives()?.contains(&required)
     {
         return Err("没有声明可用的 Ask + Generator + Timing 路径".into());
     }

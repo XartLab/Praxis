@@ -48,6 +48,28 @@ cargo test --offline
 
 把例子复制一份，删掉 `have Ask` 再运行。预期出现“现有候选不足”。若仍给出可行方案，就找到了一个错误。
 
+## 让接手者交出一份可以核对的推导
+
+[规格](examples/handoff.px) 由出题者给出。接手者可以在单独的文件里写下自己的方案。下面是[从计时记录重建](examples/rebuild.proof.px)的完整推导。
+
+```text
+assume Timing
+assume Generator
+derive Predictions from Timing Generator
+derive Questions from Predictions Ask
+```
+
+前两行说“如果拿到计时和生成工具”。后两行说“先用它们得到预测表，再用预测表和手上的提问工具得到问题树”。Ask 来自规格的 have。对照[直接交表](examples/direct.proof.px)，同一目标需要不同的外部条件。
+
+```sh
+cargo run --offline --quiet -- check examples/handoff.px examples/rebuild.proof.px
+cargo run --offline --quiet -- check examples/handoff.px examples/direct.proof.px
+```
+
+从重建推导的副本中删掉第一行，检查器应在新的第 2 行指出缺少 Timing。把它改成 `assume Questions` 也会失败，接手者不能把目标直接当作已知条件。
+
+[检查器](src/proof.rs) 只信你传入的规格。assume 只能选 offer，每次 derive 必须与一条规则完全匹配，且每个前提已经出现或来自 have。条件可重复使用，顺序无关。检查器拒绝重复、循环自证和与目标无关的步骤。检查指定推导不枚举替代方案，不保证全局最优，不检查真实文件，也不会执行工具。请独立保管规格，程序无法阻止同时改写两个文件的人。
+
 ## 我们走到了哪里
 
 | 能说到哪一步 | 依据 |

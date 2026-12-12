@@ -1,5 +1,6 @@
 //! Structural reachability only. No files named in a .px program are executed.
 mod handoff;
+mod proof;
 use std::{collections::BTreeSet, env, fs, process::ExitCode};
 
 type Set = BTreeSet<String>;
@@ -42,9 +43,6 @@ fn parse(text: &str) -> Result<Case, String> {
     if c.goal.is_empty() || c.offers.contains(&c.goal) || !c.offers.is_disjoint(&c.have) {
         return Err("需要一个 want，不能直接交接目标或重复提供已有条件".into());
     }
-    if c.offers.len() > 12 {
-        return Err("原型最多支持 12 个 offer".into());
-    }
     Ok(c)
 }
 
@@ -68,7 +66,10 @@ impl Case {
     }
 
     // Every proper subset has a smaller mask. Keep every inclusion-minimal option.
-    fn alternatives(&self) -> Vec<Set> {
+    fn alternatives(&self) -> Result<Vec<Set>, String> {
+        if self.offers.len() > 12 {
+            return Err("枚举最多支持 12 个 offer，可改用 check 核对指定推导".into());
+        }
         let mut found: Vec<Set> = vec![];
         for mask in 0..(1usize << self.offers.len()) {
             let set: Set = self
@@ -83,24 +84,30 @@ impl Case {
             }
         }
         found.sort_by_key(|s| s.len());
-        found
+        Ok(found)
     }
 }
 
 fn run() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [cmd, spec, timing] = args.as_slice() {
+    if let [cmd, spec, input] = args.as_slice() {
+        if cmd == "check" {
+            let c = parse(&fs::read_to_string(spec).map_err(|e| e.to_string())?)?;
+            let support = proof::check(&c, &fs::read_to_string(input).map_err(|e| e.to_string())?)?;
+            println!("{} 在声明条件下可推出（未执行）\n{support}", c.goal);
+            return Ok(true);
+        }
         if cmd == "rebuild" {
             let c = parse(&fs::read_to_string(spec).map_err(|e| e.to_string())?)?;
-            return handoff::rebuild(&c, timing);
+            return handoff::rebuild(&c, input);
         }
     }
     if args.len() != 1 {
-        return Err("用法 praxis <file.px> 或 praxis rebuild <file.px> <timing.ms>".into());
+        return Err("用法 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
     }
     let c = parse(&fs::read_to_string(&args[0]).map_err(|e| e.to_string())?)?;
     println!("目标 {}（只检查声明的依赖）", c.goal);
-    let options = c.alternatives();
+    let options = c.alternatives()?;
     if options.is_empty() {
         println!("现有候选不足");
         return Ok(false);
@@ -131,7 +138,7 @@ mod tests {
     use super::*;
     const EX: &str = include_str!("../examples/handoff.px");
     fn options(text: &str) -> Vec<Set> {
-        parse(text).unwrap().alternatives()
+        parse(text).unwrap().alternatives().unwrap()
     }
     #[test]
     fn two_routes() {
