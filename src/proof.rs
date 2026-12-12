@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 pub(super) struct Support {
     pub given: Set,
     pub assumed: Set,
+    pub steps: Vec<(String, Set)>,
 }
 
 fn names(set: &Set) -> String {
@@ -28,6 +29,7 @@ impl std::fmt::Display for Support {
 pub(super) fn check(c: &Case, text: &str) -> Result<Support, String> {
     let mut known = c.have.clone();
     let mut parents = BTreeMap::new();
+    let mut steps = Vec::new();
     let rules: std::collections::BTreeSet<_> = c.rules.iter().cloned().collect();
     for (i, line) in text.lines().enumerate() {
         let words: Vec<_> = line.split('#').next().unwrap().split_whitespace().collect();
@@ -58,6 +60,9 @@ pub(super) fn check(c: &Case, text: &str) -> Result<Support, String> {
         };
         if !known.insert(out.to_string()) {
             return Err(err(format!("{out} 已经成立，不能重复引入")));
+        }
+        if !inputs.is_empty() {
+            steps.push((out.to_string(), inputs.clone()));
         }
         parents.insert(out.to_string(), inputs);
     }
@@ -91,6 +96,7 @@ pub(super) fn check(c: &Case, text: &str) -> Result<Support, String> {
     Ok(Support {
         given: used.intersection(&c.have).cloned().collect(),
         assumed,
+        steps,
     })
 }
 

@@ -1,4 +1,5 @@
 //! Structural reachability only. No files named in a .px program are executed.
+mod binding;
 mod handoff;
 mod proof;
 use std::{collections::BTreeSet, env, fs, process::ExitCode};
@@ -90,6 +91,9 @@ impl Case {
 
 fn run() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|cmd| cmd == "run") {
+        return binding::run(&args[1..]);
+    }
     if let [cmd, spec, input] = args.as_slice() {
         if cmd == "check" {
             let c = parse(&fs::read_to_string(spec).map_err(|e| e.to_string())?)?;

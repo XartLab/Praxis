@@ -1,0 +1,3 @@
+bind Timing ms
+bind Generator faulty_demo
+bind Ask minimax

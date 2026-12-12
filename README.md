@@ -2,6 +2,8 @@
 
 我们想让一个人在精力投入相同的情况下，做成过去需要许多专业团队协作才能做成的事。第一个问题很小。**原作者离开后，接手的人手里要有什么，才有可能继续工作？**
 
+**[第一课 · 换了工具，旧成果还能用吗？](docs/LESSON-01.md)**　先用两个读数做判断，再对照五次实验。
+
 [设计思想与取舍](docs/WHY.md) · [手算用的例子](examples/handoff.px) · [接手指南](AGENTS.md) · [0.2 实验记录](proof/report.json)
 
 ## 一分钟，先自己判一次
@@ -80,6 +82,8 @@ cargo run --offline --quiet -- check examples/handoff.px examples/direct.proof.p
 
 **运行第二条路径**　`cargo run --offline --quiet -- rebuild examples/handoff.px examples/timing.ms`。输出两行 JSON，第一行是预测表，第二行是问题树。
 
-**下一项实验**　把声明的规则和实际工具逐条绑定，检验替换生成工具时能否发现单位不匹配，并让独立接手者尝试新样本。
+**新命令 run**　核对指定推导并按步骤使用内置工具。见[第一课](docs/LESSON-01.md)和[实验测试](tests/units.rs)。
+
+**下一项实验**　换一份来源和单位都可追溯的数据，测试数据自身标错单位时如何识别。保留此前的判断及其输入，不用新结论覆盖旧记录。
 
 旧版 Python 和 JavaScript 文件保留用于追溯。[0.2 复现方式](docs/legacy-0.2.md) 仅适用于旧版，新的 Rust 检查器不执行旧脚本。

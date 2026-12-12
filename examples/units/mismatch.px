@@ -1,0 +1,3 @@
+bind Timing ms
+bind Generator seconds
+bind Ask minimax
