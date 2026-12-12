@@ -1,0 +1,10 @@
+# 假设接手者已经拿到了根据预测表生成问题的工具。
+have Ask
+want Questions
+# 上游可以交接预测表，也可以交接原始计时和一套完整的生成工具。
+offer Predictions
+offer Timing
+offer Generator
+
+Questions <- Predictions Ask
+Predictions <- Timing Generator
