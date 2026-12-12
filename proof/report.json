@@ -1,0 +1,21 @@
+{
+  "computed": {
+    "rebuild": "Questions.v1",
+    "transfer": {
+      "Predictions.v1": "d6ce002d4e56890c59d52016d9de49562de3669de5fa18a92bb92b9a1fb04d71"
+    }
+  },
+  "original": "aa2d7dd4f30cb3456d0cc0b729e5bf1504aa9a50f46772d05734c43f1c50c141",
+  "rebuilt": "aa2d7dd4f30cb3456d0cc0b729e5bf1504aa9a50f46772d05734c43f1c50c141",
+  "omission_blocked": [
+    "Predictions.v1"
+  ],
+  "tamper_detected": true,
+  "depth": 2,
+  "policies": [
+    "both",
+    "minute",
+    "relative",
+    "strict"
+  ]
+}

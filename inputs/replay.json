@@ -1,0 +1,230 @@
+{
+  "digest": "271427ca9470f20f2f23a63eb626447b5f1594c2291807da1e8e57789adff8f7",
+  "policy": null,
+  "tree": {
+    "depth": 2,
+    "t": [
+      61000,
+      61000
+    ],
+    "yes": {
+      "depth": 1,
+      "t": [
+        22567,
+        23000
+      ],
+      "yes": {
+        "depth": 0,
+        "id": "relative"
+      },
+      "no": {
+        "depth": 0,
+        "id": "strict"
+      }
+    },
+    "no": {
+      "depth": 1,
+      "t": [
+        22567,
+        25000
+      ],
+      "yes": {
+        "depth": 0,
+        "id": "minute"
+      },
+      "no": {
+        "depth": 0,
+        "id": "both"
+      }
+    }
+  },
+  "tests": [
+    {
+      "name": "历史记录",
+      "policy": null,
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "ms": [
+        22567,
+        21689
+      ],
+      "votes": {
+        "strict": true,
+        "relative": true,
+        "minute": true,
+        "both": true
+      },
+      "decision": "agree_only"
+    },
+    {
+      "name": "假设已选择字面规则",
+      "policy": "strict",
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "ms": [
+        22567,
+        21689
+      ],
+      "votes": {
+        "strict": true,
+        "relative": true,
+        "minute": true,
+        "both": true
+      },
+      "decision": "sample_pass"
+    },
+    {
+      "name": "24 秒未选择",
+      "policy": null,
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "ms": [
+        22567,
+        24000
+      ],
+      "votes": {
+        "strict": false,
+        "relative": true,
+        "minute": true,
+        "both": true
+      },
+      "decision": "ask"
+    },
+    {
+      "name": "24 秒字面规则",
+      "policy": "strict",
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "ms": [
+        22567,
+        24000
+      ],
+      "votes": {
+        "strict": false,
+        "relative": true,
+        "minute": true,
+        "both": true
+      },
+      "decision": "sample_fail"
+    },
+    {
+      "name": "24 秒允许波动",
+      "policy": "relative",
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "ms": [
+        22567,
+        24000
+      ],
+      "votes": {
+        "strict": false,
+        "relative": true,
+        "minute": true,
+        "both": true
+      },
+      "decision": "sample_pass"
+    },
+    {
+      "name": "25 秒整体拒绝",
+      "policy": null,
+      "kernel": false,
+      "R3": "held",
+      "errors": [
+        "G046"
+      ],
+      "decision": "kernel_error"
+    },
+    {
+      "name": "59 秒到 61 秒",
+      "policy": null,
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "ms": [
+        59000,
+        61000
+      ],
+      "votes": {
+        "strict": false,
+        "relative": true,
+        "minute": false,
+        "both": false
+      },
+      "decision": "ask"
+    },
+    {
+      "name": "59 秒到 61 秒双限制",
+      "policy": "both",
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "ms": [
+        59000,
+        61000
+      ],
+      "votes": {
+        "strict": false,
+        "relative": true,
+        "minute": false,
+        "both": false
+      },
+      "decision": "sample_fail"
+    },
+    {
+      "name": "改愿望",
+      "policy": "relative",
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "decision": "reread"
+    },
+    {
+      "name": "仅同义改写也触发",
+      "policy": "relative",
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "decision": "reread"
+    },
+    {
+      "name": "放宽标准",
+      "policy": "relative",
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "decision": "reread"
+    },
+    {
+      "name": "错版本",
+      "policy": null,
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "decision": "bad_evidence"
+    },
+    {
+      "name": "重复记录",
+      "policy": null,
+      "kernel": true,
+      "R3": "held",
+      "errors": [],
+      "decision": "bad_evidence"
+    },
+    {
+      "name": "删除记录",
+      "policy": null,
+      "kernel": false,
+      "R3": "held",
+      "errors": [
+        "G020",
+        "G020"
+      ],
+      "decision": "kernel_error"
+    }
+  ]
+}
