@@ -2,16 +2,17 @@
 use super::{Case, Set};
 use std::{collections::BTreeMap, ffi::OsStr, fs};
 
-const MODELS: [&str; 4] = ["both", "minute", "relative", "strict"];
+pub(crate) const MODELS: [&str; 4] = ["both", "minute", "relative", "strict"];
 type Table = BTreeMap<String, [bool; 4]>;
 
-fn vote(before: u64, after: u64) -> [bool; 4] {
+pub(crate) fn vote(before: u64, after: u64) -> [bool; 4] {
     let relative = after * 10 <= before * 11;
     let minute = after <= 60000;
     [relative && minute, minute, relative, after <= before]
 }
 
-pub(crate) fn generate(before: u64) -> Table {
+pub(crate) fn generate(method: crate::judgment::Questions) -> Table {
+    let before = method.before;
     let mut table = Table::new();
     for b in [before, 59000, 61000] {
         let mut edges = [b, b * 11 / 10, 60000];
@@ -122,7 +123,7 @@ pub(super) fn rebuild(c: &Case, path: &OsStr) -> Result<bool, String> {
     if fields.next().is_some() {
         return Err(bad.into());
     }
-    let table = generate(b);
+    let table = generate(crate::judgment::Questions { before: b });
     let (_, tree) = ask(&table, &[0, 1, 2, 3]).ok_or("候选无法完全区分")?;
     println!("{}", predictions(b, a, &table));
     println!(r#"{{"synthetic":true,"tree":{tree},"unit":"ms"}}"#);
@@ -141,7 +142,7 @@ mod tests {
     }
     #[test]
     fn indistinguishable() {
-        let mut t = generate(22567);
+        let mut t = generate(crate::judgment::Questions { before: 22567 });
         t.retain(|k, _| k.starts_with("22567->"));
         assert!(ask(&t, &[0, 1, 2, 3]).is_none());
     }

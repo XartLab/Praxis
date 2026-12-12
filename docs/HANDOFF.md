@@ -6,7 +6,7 @@
 
 | 设计问题 | 对应的声明或输入 | 实现 | 怎么试着推翻它 |
 | --- | --- | --- | --- |
-| 接手人已经会什么 | have Ask | [parse、reachable](../src/main.rs) 读取初始条件并反复应用规则 | 删掉 Ask，两条路都断掉 |
+| 接手人已经会什么 | have Ask | [最小集合传播](../src/labels.rs) 读取初始条件并反复应用规则 | 删掉 Ask，两条路都断掉 |
 | 哪几样东西必须一起给 | offer 与 want | [alternatives](../src/main.rs) 枚举无冗余组合 | 如果只给 Timing 也能推到 Questions，推导有误 |
 | 是否真有可读的计时记录 | [timing.ms](../examples/timing.ms) 的两个正整数，单位毫秒 | [rebuild](../src/handoff.rs) 打开文件并解析 | 移走文件或写入 seconds，必须失败且不能输出成功产物 |
 | 用什么生成预测表 | Predictions ← Timing Generator | [generate、vote](../src/handoff.rs) 生成情境，分别计算四条规则的回答 | 把改前计时换为 20000，题库应出现 20000→21000 |

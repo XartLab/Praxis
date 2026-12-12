@@ -57,15 +57,13 @@ fn proof_for(c: &Case, choice: &Set) -> Result<String, String> {
 }
 
 fn dispatch(op: u32, txt: &str) -> Result<String, String> {
+    if op == 3 {
+        return crate::judgment::run(txt);
+    }
     let mut parts = txt.split('\0');
     let c = parse(parts.next().unwrap())?;
     match op {
         0 => {
-            if c.offers.len() > 12
-                || (1usize << c.offers.len()) * (1 + c.rules.len()) * (1 + c.rules.len()) > 500_000
-            {
-                return Err("本地试验台枚举规模过大，请减少候选或直接检查推导".into());
-            }
             let all = c.alternatives()?;
             let mut out = vec![c.goal.clone(), all.len().to_string()];
             for choice in all.iter().take(24) {

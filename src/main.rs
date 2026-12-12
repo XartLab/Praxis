@@ -1,6 +1,8 @@
 //! Structural reachability only. No files named in a .px program are executed.
 mod binding;
 mod handoff;
+mod judgment;
+mod labels;
 mod proof;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -18,6 +20,8 @@ struct Case {
 
 fn parse(text: &str) -> Result<Case, String> {
     let mut c = Case::default();
+    let mut declared = Set::new();
+    let mut refs = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let words: Vec<_> = line.split('#').next().unwrap().split_whitespace().collect();
         let bad = || format!("第 {} 行无法解析或声明重复", i + 1);
@@ -25,10 +29,21 @@ fn parse(text: &str) -> Result<Case, String> {
             s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
                 && s.bytes()
                     .all(|x| x.is_ascii_alphanumeric() || x == b'_' || x == b'.')
-                && !matches!(s, "offer" | "have" | "want" | "by")
+                && !matches!(s, "offer" | "have" | "want" | "by" | "declare")
         };
         match words.as_slice() {
-            [] => (),
+            ["declare", names @ ..] if !names.is_empty() && names.iter().all(|x| name(x)) => {
+                for x in names {
+                    if !declared.insert(x.to_string()) {
+                        return Err(format!("第 {} 行重复声明 {x}", i + 1));
+                    }
+                }
+                continue;
+            }
+            ["want", _] if !c.goal.is_empty() => {
+                return Err(format!("第 {} 行重复 want，已指定 {}", i + 1, c.goal))
+            }
+            [] => continue,
             ["want", x] if name(x) && c.goal.is_empty() => c.goal = x.to_string(),
             ["have", x] if name(x) && c.have.insert(x.to_string()) => (),
             ["offer", x] if name(x) && c.offers.insert(x.to_string()) => (),
@@ -42,13 +57,28 @@ fn parse(text: &str) -> Result<Case, String> {
             }
             _ => return Err(bad()),
         }
+        for x in words {
+            if name(x) {
+                refs.push((i + 1, x));
+            }
+        }
     }
     if c.goal.is_empty() || c.offers.contains(&c.goal) || !c.offers.is_disjoint(&c.have) {
         return Err("需要一个 want，不能直接交接目标或重复提供已有条件".into());
     }
+    if declared.is_empty() {
+        declared.extend(c.have.union(&c.offers).cloned());
+        declared.extend(c.rules.iter().map(|r| r.0.clone()));
+    }
+    for (line, x) in refs {
+        if !declared.contains(x) {
+            return Err(format!("第 {line} 行未定义名称 {x}"));
+        }
+    }
     Ok(c)
 }
 
+#[cfg(test)]
 impl Case {
     fn reachable(&self, extra: &Set) -> bool {
         let mut known: Set = self.have.union(extra).cloned().collect();
@@ -67,32 +97,19 @@ impl Case {
             }
         }
     }
-
-    // Every proper subset has a smaller mask. Keep every inclusion-minimal option.
-    fn alternatives(&self) -> Result<Vec<Set>, String> {
-        if self.offers.len() > 12 {
-            return Err("枚举最多支持 12 个 offer，可改用 check 核对指定推导".into());
-        }
-        let mut found: Vec<Set> = vec![];
-        for mask in 0..(1usize << self.offers.len()) {
-            let set: Set = self
-                .offers
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask & (1usize << i) != 0)
-                .map(|(_, x)| x.clone())
-                .collect();
-            if !found.iter().any(|s| s.is_subset(&set)) && self.reachable(&set) {
-                found.push(set);
-            }
-        }
-        found.sort_by_key(|s| s.len());
-        Ok(found)
-    }
 }
 
 fn run() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [cmd, file] = args.as_slice() {
+        if cmd == "judge" {
+            println!(
+                "{}",
+                judgment::run(&fs::read_to_string(file).map_err(|e| e.to_string())?)?
+            );
+            return Ok(true);
+        }
+    }
     if args.first().is_some_and(|cmd| cmd == "run") {
         return binding::run(&args[1..]);
     }
@@ -109,7 +126,7 @@ fn run() -> Result<bool, String> {
         }
     }
     if args.len() != 1 {
-        return Err("用法 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
+        return Err("用法 praxis judge <case.px> 或 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
     }
     let c = parse(&fs::read_to_string(&args[0]).map_err(|e| e.to_string())?)?;
     println!("目标 {}（只检查声明的依赖）", c.goal);

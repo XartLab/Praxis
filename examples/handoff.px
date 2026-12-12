@@ -1,3 +1,4 @@
+declare Ask Predictions Timing Generator Questions
 # 假设接手者已经拿到了根据预测表生成问题的工具。
 have Ask
 want Questions

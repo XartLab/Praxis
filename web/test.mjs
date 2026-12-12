@@ -26,4 +26,6 @@ for(const [id,input] of [['ms','22567 21689'],['s','22.567 21.689']]){
  assert.equal(call(2,spec,rebuild,read('examples/units/'+id+'.px'),input),'+'+read('proof/rust.jsonl'))
 }
 for(const id of ['fault','mismatch'])assert.ok(call(2,spec,rebuild,read('examples/units/'+id+'.px'),'22567 21689').startsWith('-'))
+assert.match(call(0,spec.replace('offer Predictions','offer Predicitons')),/^-.*未定义名称 Predicitons/)
+assert.match(call(3,read('examples/judge.px')),/观测相同，τ 变化，问题树可沿用/)
 console.log('Offline WASM checks passed')

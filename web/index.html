@@ -51,12 +51,13 @@ details{margin-top:14px}summary{cursor:pointer;color:#0b665b;font-size:14px}foot
 <div class="row"><h2>实验输入</h2><button id="restore">恢复原值</button></div>
 <label>输入与生成工具<select id="mode"><option value="ms">毫秒输入 · 毫秒工具</option><option value="s">秒输入 · 秒工具</option><option value="mismatch">故意错配 · 毫秒交给秒工具</option><option value="fault">模拟故障 · 工具多乘 1000</option></select></label>
 <div class="pair"><label>改前 <span class="unit">ms</span><input id="before" inputmode="decimal" value="22567" maxlength="24"></label><label>改后 <span class="unit">ms</span><input id="after" inputmode="decimal" value="21689" maxlength="24"></label></div>
+<label>当前判据 τ<select id="tau"><option value="strict">不能变慢</option><option value="minute">最多 60 秒</option><option value="relative">最多慢 10%</option><option value="both">同时满足两项上限</option></select></label>
 <div class="actions"><button id="measure" class="go">运行实验</button><button id="slow">改后调到 25 秒</button></div>
 <details open><summary>本次绑定</summary><pre id="bind"></pre></details>
 <details><summary>查看实际运行的推导</summary><pre id="used"></pre></details>
 </article>
 <article><h2>与历史样本对照</h2><p class="hint">基准为 22.567 秒 → 21.689 秒。下表是四种候选要求对本次耗时的判断。</p>
-<div id="report" role="status" class="note"></div><div id="matrix"></div>
+<div id="report" role="status" class="note"></div><pre id="judged"></pre><div id="matrix"></div>
 <div id="detail" hidden><details><summary>查看问题树和完整输出</summary><pre id="raw"></pre></details><button id="export">导出结果 .jsonl</button></div>
 </article></div>
 <p class="hint">数据取自 Grasp #323 的一次历史记录。这里重新计算候选规则的结果，不会重新运行门禁。工具校准不能证明输入数据的实际来源或单位。</p>
@@ -104,7 +105,7 @@ $('save').onclick=()=>save('case.px',$('spec').value);$('saveTerm').onclick=()=>
 $('spec').oninput=()=>{$('routes').replaceChildren();$('count').textContent='规格已改';notice('feedback','请重新查找方案，或检查现有推导。','idle')}
 $('term').oninput=()=>notice('feedback','推导已改，请重新检查。','idle')
 $('cut').onclick=()=>{const t=$('term');t.value=t.value.split('\n').slice(1).join('\n');t.oninput()}
-function unused(){output='';$('matrix').replaceChildren();$('detail').hidden=true;$('raw').textContent='';notice('report','输入已改，等待运行。','idle')}
+function unused(){$('judged').textContent='';output='';$('matrix').replaceChildren();$('detail').hidden=true;$('raw').textContent='';notice('report','输入已改，等待运行。','idle')}
 function measure(){
  unused()
  try{
@@ -113,6 +114,11 @@ function measure(){
  output=execute(2,S['handoff.px'],S['rebuild.proof.px'],$('bind').textContent,inputs.join(' '))
  const lines=output.split('\n'),prior=S.baseline.split('\n')
  const [a,b]=lines.map(x=>JSON.parse(x))
+ const h=a.historical
+ const program=['method Q questions','tau Strict strict','tau Current '+$('tau').value,
+ 'observe Original ms 22567 21689','observe Now ms '+h.before+' '+h.after,
+ 'judge A Q Strict Original','judge B Q Strict Now','judge C Q Current Now','compare A B','compare B C']
+ $('judged').textContent=execute(3,program.join('\n'))
  const same=lines.map((x,i)=>x===prior[i])
  notice('report','预测表'+(same[0]?'相同':'变化')+'　/　问题树'+(same[1]?'相同':'变化')+'\n区分四种要求最多需要 '+b.tree.depth+' 问。',same.every(Boolean)?'':'idle')
  const table=document.createElement('table')
@@ -128,7 +134,7 @@ function setup(){
  $('bind').textContent=S['units/'+mode+'.px'];$('used').textContent=S['rebuild.proof.px'];measure()
 }
 $('before').oninput=$('after').oninput=unused;$('measure').onclick=measure;$('mode').onchange=setup
-$('restore').onclick=()=>{$('mode').value='ms';setup()}
+$('tau').onchange=measure; $('restore').onclick=()=>{$('tau').value='strict';$('mode').value='ms';setup()}
 $('slow').onclick=()=>{$('after').value=$('mode').value==='s'?'25':'25000';measure()}
 $('export').onclick=()=>save('result.jsonl',output)
 document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if($('two').hidden)solve();else measure()}}

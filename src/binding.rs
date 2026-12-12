@@ -44,7 +44,7 @@ fn seconds(s: &str) -> Option<u64> {
         .checked_add(format!("{frac:0<3}").parse().ok()?)
 }
 
-fn normalize(unit: &str, x: &str) -> Result<u64, String> {
+pub(crate) fn normalize(unit: &str, x: &str) -> Result<u64, String> {
     let n = match unit {
         "ms" if x.bytes().all(|b| b.is_ascii_digit()) => x.parse().ok(),
         "s" => seconds(x),
@@ -115,7 +115,11 @@ pub(super) fn follow(
                 if before > 1_000_000_000_000 || after > 1_000_000_000_000 {
                     return Err("生成工具的结果超出范围".into());
                 }
-                rows = Some((before, after, handoff::generate(before)));
+                rows = Some((
+                    before,
+                    after,
+                    handoff::generate(crate::judgment::Questions { before }),
+                ));
             }
             "Questions" if inputs == &Set::from(["Predictions".into(), "Ask".into()]) => {
                 if map.get("Ask") != Some(&"minimax") {

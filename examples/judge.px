@@ -1,0 +1,10 @@
+method Q questions
+tau Strict strict
+tau Deadline minute
+observe Original ms 22567 21689
+observe Slow ms 22567 25000
+judge A Q Strict Original
+judge B Q Strict Slow
+judge C Q Deadline Slow
+compare A B
+compare B C

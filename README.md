@@ -33,7 +33,7 @@
 
 ## 用自己的语言写出这个实验
 
-[handoff.px](examples/handoff.px) 里的四种写法分别表示已有、想得到、可补充和依赖关系。箭头左边是产物，右边的条件需要同时具备。这里的 want 只描述一个具体产物，整个项目的愿望仍要靠人判断。
+[handoff.px](examples/handoff.px) 里，declare 列出允许使用的名字，不授予能力。其余四种写法分别表示已有、想得到、可补充和依赖关系。箭头左边是产物，右边的条件需要同时具备。这里的 want 只描述一个具体产物，整个项目的愿望仍要靠人判断。
 
 安装 Rust 和 Cargo 后，在仓库根目录运行。无需模型、Python、Node 或第三方 crate。
 
@@ -50,7 +50,20 @@ cargo test --offline
 可补充 Generator + Timing
 ```
 
-把例子复制一份，删掉 `have Ask` 再运行。预期出现“现有候选不足”。若仍给出可行方案，就找到了一个错误。
+把例子复制一份，删掉 `have Ask` 再运行。预期出现“现有候选不足”。再把规则里的 Ask 改成 Aks，或把 offer Predictions 改成 offer Predicitons。两者应当报行号和未定义名称。只要有 declare 就检查全部名字。旧写法省略 declare 时，have、offer 和规则左端会引入新名字，因此无法识别声明本身的拼错。
+
+## 一份观测，两个判断
+
+运行 `cargo run --offline --quiet -- judge examples/judge.px`。打开[判定样例](examples/judge.px)，只改一行再运行。
+
+| 比较 | 改了什么 | 结果 |
+| --- | --- | --- |
+| A → B | 保持不能变慢，改后从 21.689 秒变到 25 秒 | 通过变拒绝 |
+| B → C | 保持 25 秒，改用最多 60 秒 | 拒绝变通过 |
+
+把 Slow 的改前读数改为 22000，第一行比较会提示问题树需重算。固定版本的 questions 只用改前读数和内置的四种候选规则来生成问题树。判定另读改后耗时和选中的规则。重算提示表示输入变了，即使最终文件碰巧相同也要复核。
+
+[判定器](src/judgment.rs) 支持 method Q questions、tau 名字 判据、observe 名字 单位 改前 改后、judge 名字 方法 判据名 观测名、compare 判定名 判定名。按顺序声明。单位可选 ms 或 s，判据可选 strict、relative、minute、both。命令退出码 0 表示成功计算，包括算出拒绝。它没有记录任何人的签收。
 
 ## 让接手者交出一份可以核对的推导
 
