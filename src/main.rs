@@ -1,4 +1,5 @@
 //! Structural reachability only. No files named in a .px program are executed.
+mod handoff;
 use std::{collections::BTreeSet, env, fs, process::ExitCode};
 
 type Set = BTreeSet<String>;
@@ -88,8 +89,14 @@ impl Case {
 
 fn run() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [cmd, spec, timing] = args.as_slice() {
+        if cmd == "rebuild" {
+            let c = parse(&fs::read_to_string(spec).map_err(|e| e.to_string())?)?;
+            return handoff::rebuild(&c, timing);
+        }
+    }
     if args.len() != 1 {
-        return Err("用法 praxis <file.px>".into());
+        return Err("用法 praxis <file.px> 或 praxis rebuild <file.px> <timing.ms>".into());
     }
     let c = parse(&fs::read_to_string(&args[0]).map_err(|e| e.to_string())?)?;
     println!("目标 {}（只检查声明的依赖）", c.goal);
