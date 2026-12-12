@@ -11,7 +11,7 @@ fn vote(before: u64, after: u64) -> [bool; 4] {
     [relative && minute, minute, relative, after <= before]
 }
 
-fn generate(before: u64) -> Table {
+pub(crate) fn generate(before: u64) -> Table {
     let mut table = Table::new();
     for b in [before, 59000, 61000] {
         let mut edges = [b, b * 11 / 10, 60000];
@@ -38,7 +38,7 @@ fn object(items: impl Iterator<Item = (String, String)>) -> String {
     format!("{{{body}}}")
 }
 
-fn predictions(b: u64, a: u64, t: &Table) -> String {
+pub(crate) fn predictions(b: u64, a: u64, t: &Table) -> String {
     let votes = object(
         MODELS
             .iter()
@@ -60,7 +60,7 @@ fn predictions(b: u64, a: u64, t: &Table) -> String {
 }
 
 // Search all separating probes; minimize the longest answer path.
-fn ask(table: &Table, ids: &[usize]) -> Option<(usize, String)> {
+pub(crate) fn ask(table: &Table, ids: &[usize]) -> Option<(usize, String)> {
     if let &[id] = ids {
         return Some((
             0,
