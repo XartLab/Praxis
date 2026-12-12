@@ -1,0 +1,139 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'none'">
+<title>Praxis · PX 本地试验台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f0;color:#1c302e;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1180px;margin:auto;padding:0 4% 38px}header,nav,.row,.logo{display:flex;align-items:center;gap:10px}header,.row{justify-content:space-between;flex-wrap:wrap}
+header{padding:21px 0;border-bottom:1px solid #ccd4cf}.logo{font:700 25px Georgia;letter-spacing:-.7px}small,.hint,footer{color:#536764;font-size:13px;letter-spacing:0;font-weight:400;font-family:system-ui,sans-serif}
+#state{font:12px monospace;color:#0a705e}nav{margin:24px 0 15px;gap:5px;flex-wrap:wrap}
+button,select,input{font:inherit;font-size:14px;padding:8px 14px;border:1px solid #d6ded9;border-radius:8px;background:white;color:inherit;cursor:pointer}
+button:hover,select:hover{border-color:#0f766a}button:active{transform:translateY(1px)}nav button{background:none;border-color:transparent;color:#536764}
+nav button.on,.go{background:#105c50;color:white;border-color:#105c50}h1{font-size:clamp(24px,3vw,34px);letter-spacing:-1px;margin:0 0 3px;line-height:1.4}
+p{margin:5px 0 15px}h2{font-size:16px;margin:0}.grid{display:grid;grid-template-columns:1.06fr 1fr;gap:18px;margin:22px 0}
+article{min-width:0;background:#fff;border:1px solid #dce2dc;border-radius:15px;padding:22px;box-shadow:0 3px 8px #233a3005}
+textarea,pre,code{font:14px/1.65 Consolas,"Liberation Mono",monospace}textarea{display:block;border:none;background:#163330;color:#ecfff0;resize:vertical;width:100%;padding:15px;border-radius:10px;margin:14px 0;tab-size:2}textarea:focus,button:focus-visible,input:focus,select:focus{outline:3px solid #68b5a5}
+pre{margin:9px 0;white-space:pre-wrap;overflow-wrap:anywhere}code{color:#10685a}
+#routes{display:grid;gap:8px;margin:12px 0}#routes button{text-align:left;padding:10px 12px;font:14px/1.6 monospace;overflow-wrap:anywhere}
+#routes button.on{border-color:#478c7e;background:#e9f5ef;color:#084e42}
+#term{color:#153531;background:#f3f6f4;border:1px solid #dfe7e2;margin:8px 0}
+.note{background:#e8f4ee;color:#10594a;padding:12px 15px;border-radius:9px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}.note.bad{background:#fff0e2;color:#8c4214}.note.idle{background:#f3f4f0;color:#566462}
+details{margin-top:14px}summary{cursor:pointer;color:#0b665b;font-size:14px}footer{margin-top:22px;padding-top:15px;border-top:1px solid #d4dbd5}
+[hidden]{display:none!important}.actions{display:flex;gap:8px;flex-wrap:wrap}label{display:block;font-size:14px;margin:14px 0}select,input{width:100%;margin-top:6px}input{cursor:text}.pair{display:flex;gap:12px}.pair label{flex:1;min-width:0}.pair input{font:18px monospace}table{border-collapse:collapse;width:100%;font-size:14px}th,td{padding:9px 0;text-align:left;border-bottom:1px solid #e6ebe7}th{color:#576966;font-weight:500}
+#matrix{margin:12px 0}#matrix td:last-child{font-weight:bold}#report{margin-top:15px}.ok{color:#13745d}.no{color:#ab501b}
+@media(max-width:790px){.grid{grid-template-columns:1fr}article{padding:16px}header{padding:14px 0}nav{margin:16px 0}.logo small{display:none}nav button{padding:7px 9px}textarea{font-size:13px}}
+</style>
+<main>
+<header><div class="logo"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#105c50"/><path d="M10 26V10h11a5 5 0 0 1 0 10H10" fill="none" stroke="#fcfff2" stroke-width="3"/><circle cx="24" cy="26" r="3" fill="#cfe877"/></svg>Praxis <small>PX 本地试验台　/　0.3 预览版</small></div><div id="state">正在加载本地内核…</div></header>
+<nav><button id="tab1" class="on">01　推导交接方案</button><button id="tab2">02　运行与对照</button></nav>
+<section id="one">
+<h1>原作者离开后，哪些东西必须留下？</h1>
+<p>你手里有提问工具 Ask。想得到问题树 Questions，上游可以交接预测表，或交接计时记录和生成工具。</p>
+<div class="grid"><article>
+<div class="row"><h2>规格　<code>handoff.px</code></h2><button id="reset">还原示例</button></div>
+<textarea id="spec" aria-label="编辑 PX 规格" spellcheck="false" rows="11" maxlength="8192"></textarea>
+<div class="actions"><button class="go" id="solve">查找方案</button><button id="remove">拿走 Ask</button><button id="save">导出 .px</button></div>
+<details open><summary>这四个写法是什么意思？</summary>
+<table><tr><td><code>have</code></td><td>接手者已经有的条件</td></tr><tr><td><code>want</code></td><td>希望产出的具体结果</td></tr><tr><td><code>offer</code></td><td>可以补充的条件</td></tr><tr><td><code>C &lt;- A B</code></td><td>同时有 A 和 B，就可以得到 C</td></tr></table></details>
+</article><article>
+<div class="row"><h2 id="count">可选方案</h2><small>点击方案，查看推导</small></div><div id="routes"></div>
+<div class="row"><h2>推导</h2><div class="actions"><button id="cut">删掉首行</button><button id="check">检查推导</button></div></div>
+<textarea id="term" aria-label="编辑 PX 推导" rows="5" spellcheck="false" maxlength="8192"></textarea>
+<div id="feedback" role="status" class="note"></div>
+<details open><summary>第一次试，怎么知道程序有没有用？</summary>
+<p class="hint">选第二条路径，删掉首行，再检查推导。程序应该指出缺少哪一项。再点左侧“拿走 Ask”，两条路径都会消失。这里检查的是条件能否推出目标，没有运行外部工具。</p></details>
+<div class="row"><button id="saveTerm">导出推导</button><button id="next" class="go">运行计时样例 →</button></div>
+</article></div>
+</section>
+<section id="two" hidden>
+<h1>更换工具，旧结果还能沿用吗？</h1>
+<p>本页独立运行内置的计时重建样例。第一页的自定义草稿会保留，不会在这里执行。</p>
+<div class="grid"><article>
+<div class="row"><h2>实验输入</h2><button id="restore">恢复原值</button></div>
+<label>输入与生成工具<select id="mode"><option value="ms">毫秒输入 · 毫秒工具</option><option value="s">秒输入 · 秒工具</option><option value="mismatch">故意错配 · 毫秒交给秒工具</option><option value="fault">模拟故障 · 工具多乘 1000</option></select></label>
+<div class="pair"><label>改前 <span class="unit">ms</span><input id="before" inputmode="decimal" value="22567" maxlength="24"></label><label>改后 <span class="unit">ms</span><input id="after" inputmode="decimal" value="21689" maxlength="24"></label></div>
+<div class="actions"><button id="measure" class="go">运行实验</button><button id="slow">改后调到 25 秒</button></div>
+<details open><summary>本次绑定</summary><pre id="bind"></pre></details>
+<details><summary>查看实际运行的推导</summary><pre id="used"></pre></details>
+</article>
+<article><h2>与历史样本对照</h2><p class="hint">基准为 22.567 秒 → 21.689 秒。下表是四种候选要求对本次耗时的判断。</p>
+<div id="report" role="status" class="note"></div><div id="matrix"></div>
+<div id="detail" hidden><details><summary>查看问题树和完整输出</summary><pre id="raw"></pre></details><button id="export">导出结果 .jsonl</button></div>
+</article></div>
+<p class="hint">数据取自 Grasp #323 的一次历史记录。这里重新计算候选规则的结果，不会重新运行门禁。工具校准不能证明输入数据的实际来源或单位。</p>
+</section>
+<footer>本地离线运行　·　不会上传内容　·　关闭前请导出想保留的修改　·　Ctrl / ⌘ + Enter 运行当前页</footer>
+</main>
+<script>
+const S=/*SAMPLES*/, $=x=>document.getElementById(x), encoder=new TextEncoder(),decoder=new TextDecoder()
+let wasm,output=''
+function execute(code,...args){
+ if(!wasm)throw Error('本地内核未加载，请下载后用 Edge 或 Chrome 打开。')
+ if(args.some(a=>a.includes('\0')))throw Error('不支持空字符')
+ const bytes=encoder.encode(args.join('\0')),start=wasm.reserve_input(bytes.length)
+ new Uint8Array(wasm.memory.buffer,start,bytes.length).set(bytes)
+ const at=wasm.evaluate(code),str=decoder.decode(new Uint8Array(wasm.memory.buffer,at,wasm.result_len()))
+ if(str[0]!='+')throw Error(str.slice(1))
+ return str.slice(1)
+}
+function notice(id,msg,type=''){const n=$(id);n.textContent=msg;n.className='note '+type}
+function save(name,text){const url=URL.createObjectURL(new Blob([text+'\n'],{type:'text/plain;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000)}
+function tab(two){$('two').hidden=!two;$('one').hidden=two;$('tab1').classList.toggle('on',!two);$('tab2').classList.toggle('on',two);window.scrollTo(0,0)}
+$('tab1').onclick=()=>tab(false);$('tab2').onclick=$('next').onclick=()=>tab(true)
+function check(){
+ try{const text=execute(1,$('spec').value,$('term').value);notice('feedback','推导成立 · 未执行\n'+text)}
+ catch(e){notice('feedback',e.message,'bad')}
+}
+function solve(){
+ $('routes').replaceChildren();$('count').textContent='可选方案'
+ try{
+ const [goal,count,...rows]=execute(0,$('spec').value).split('\0')
+ $('count').textContent=goal+' · '+count+' 条路径'+(count>24?'（前 24 条）':'')
+ if(!+count){$('term').value='';notice('feedback','现有条件不足。检查每条规则右边有没有无法取得的物件。','bad');return}
+ for(let i=0;i<rows.length;i+=2){
+ const b=document.createElement('button');b.textContent=String(i/2+1).padStart(2,'0')+'　'+(rows[i]||'已有条件足够')
+ b.onclick=()=>{for(const el of $('routes').children)el.classList.toggle('on',el===b);$('term').value=rows[i+1];check()}
+ $('routes').append(b)
+ }
+ $('routes').firstElementChild.click()
+ }catch(e){notice('feedback',e.message,'bad')}
+}
+function reset(){$('spec').value=S['handoff.px'];solve()}
+$('solve').onclick=solve;$('reset').onclick=reset;$('check').onclick=check
+$('remove').onclick=()=>{$('spec').value=$('spec').value.replace(/^\s*have\s+Ask\s*$/m,'');solve()}
+$('save').onclick=()=>save('case.px',$('spec').value);$('saveTerm').onclick=()=>save('case.proof.px',$('term').value)
+$('spec').oninput=()=>{$('routes').replaceChildren();$('count').textContent='规格已改';notice('feedback','请重新查找方案，或检查现有推导。','idle')}
+$('term').oninput=()=>notice('feedback','推导已改，请重新检查。','idle')
+$('cut').onclick=()=>{const t=$('term');t.value=t.value.split('\n').slice(1).join('\n');t.oninput()}
+function unused(){output='';$('matrix').replaceChildren();$('detail').hidden=true;$('raw').textContent='';notice('report','输入已改，等待运行。','idle')}
+function measure(){
+ unused()
+ try{
+ const inputs=[$('before').value.trim(),$('after').value.trim()]
+ if(inputs.some(v=>!v||/\s/.test(v)))throw Error('每个输入框需要一个数值。')
+ output=execute(2,S['handoff.px'],S['rebuild.proof.px'],$('bind').textContent,inputs.join(' '))
+ const lines=output.split('\n'),prior=S.baseline.split('\n')
+ const [a,b]=lines.map(x=>JSON.parse(x))
+ const same=lines.map((x,i)=>x===prior[i])
+ notice('report','预测表'+(same[0]?'相同':'变化')+'　/　问题树'+(same[1]?'相同':'变化')+'\n区分四种要求最多需要 '+b.tree.depth+' 问。',same.every(Boolean)?'':'idle')
+ const table=document.createElement('table')
+ for(const [k,v] of Object.entries({strict:'不能变慢',relative:'最多慢 10%',minute:'最多 60 秒',both:'同时满足 10% 和 60 秒'})){
+ const tr=table.insertRow();tr.insertCell().textContent=v;const cell=tr.insertCell(),ok=a.historical.votes[k];cell.textContent=ok?'通过':'拒绝';cell.className=ok?'ok':'no'}
+ $('matrix').append(table);$('detail').hidden=false;$('raw').textContent=[a,b].map(v=>JSON.stringify(v,null,2)).join('\n')
+ }catch(e){notice('report',e.message,'bad')}
+}
+function setup(){
+ const mode=$('mode').value,seconds=mode==='s'
+ $('before').value=seconds?'22.567':'22567';$('after').value=seconds?'21.689':'21689'
+ document.querySelectorAll('.unit').forEach(n=>n.textContent=seconds?'s':'ms')
+ $('bind').textContent=S['units/'+mode+'.px'];$('used').textContent=S['rebuild.proof.px'];measure()
+}
+$('before').oninput=$('after').oninput=unused;$('measure').onclick=measure;$('mode').onchange=setup
+$('restore').onclick=()=>{$('mode').value='ms';setup()}
+$('slow').onclick=()=>{$('after').value=$('mode').value==='s'?'25':'25000';measure()}
+$('export').onclick=()=>save('result.jsonl',output)
+document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if($('two').hidden)solve();else measure()}}
+try{
+ wasm=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('WASM_B64'),c=>c.charCodeAt(0)))).exports
+ $('state').textContent='●  Rust / WASM · 离线就绪';reset();setup()
+}catch(e){$('state').textContent='加载失败';notice('feedback',e.message,'bad')}
+</script></html>

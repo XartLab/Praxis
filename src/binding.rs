@@ -93,7 +93,11 @@ fn convert(unit: &str, tool: &str, text: &str) -> Result<[u64; 2], String> {
     Ok(actual)
 }
 
-fn follow(support: &proof::Support, config: &str, data: &str) -> Result<[String; 2], String> {
+pub(super) fn follow(
+    support: &proof::Support,
+    config: &str,
+    data: &str,
+) -> Result<[String; 2], String> {
     let map = bindings(config)?;
     let required: Set = support.given.union(&support.assumed).cloned().collect();
     let supplied: Set = map.keys().map(|x| x.to_string()).collect();

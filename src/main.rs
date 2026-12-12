@@ -2,6 +2,8 @@
 mod binding;
 mod handoff;
 mod proof;
+#[cfg(target_arch = "wasm32")]
+mod web;
 use std::{collections::BTreeSet, env, fs, process::ExitCode};
 
 type Set = BTreeSet<String>;

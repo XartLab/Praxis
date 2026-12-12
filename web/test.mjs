@@ -1,0 +1,29 @@
+// Run after node web/build.mjs. Exercises the actual embedded binary.
+import {readFileSync} from 'node:fs'
+import assert from 'node:assert/strict'
+const html=readFileSync('target/Praxis.html','utf8')
+const bytes=Buffer.from(html.match(/atob\('([A-Za-z0-9+/=]+)'\)/)[1],'base64')
+const module=new WebAssembly.Module(bytes)
+assert.deepEqual(WebAssembly.Module.imports(module),[])
+const px=new WebAssembly.Instance(module).exports
+function call(op,...parts){
+ const data=Buffer.from(parts.join('\0'))
+ const p=px.reserve_input(data.length)
+ new Uint8Array(px.memory.buffer,p,data.length).set(data)
+ const start=px.evaluate(op)
+ return Buffer.from(px.memory.buffer,start,px.result_len()).toString()
+}
+const read=p=>readFileSync(p,'utf8').trim().replaceAll('\r\n','\n')
+const spec=read('examples/handoff.px')
+const [goal,n,first,proof,second,rebuild]=call(0,spec).split('\0')
+assert.deepEqual([goal,n,first,second],['+Questions','2','Predictions','Generator + Timing'])
+for(const term of [proof,rebuild])assert.ok(call(1,spec,term).startsWith('+'))
+assert.match(call(1,spec,rebuild.split('\n').slice(1).join('\n')),/^-.*缺少/)
+assert.equal(call(0,spec.replace('have Ask','')),'+Questions\x000')
+assert.equal(call(0,'have A\nwant A'),'+A\x001\0\0')
+assert.match(call(0,'want A\nA <- B\nB <- A'),/^\+A\x000$/)
+for(const [id,input] of [['ms','22567 21689'],['s','22.567 21.689']]){
+ assert.equal(call(2,spec,rebuild,read('examples/units/'+id+'.px'),input),'+'+read('proof/rust.jsonl'))
+}
+for(const id of ['fault','mismatch'])assert.ok(call(2,spec,rebuild,read('examples/units/'+id+'.px'),'22567 21689').startsWith('-'))
+console.log('Offline WASM checks passed')
