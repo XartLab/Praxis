@@ -35,7 +35,7 @@ ael.Component("language") {
     uses = [ref.component("project"), ref.component("proof"), ref.component("timing")]
 }
 impl.Bind(ref.component("language")) {
-    owns = [impl.glob("src/labels.rs"), impl.glob("src/main.rs")]
+    owns = [impl.glob("src/labels.rs"), impl.glob("src/main.rs"), impl.glob("src/usage.rs")]
 }
 
 ael.Component("playground") {
@@ -80,6 +80,16 @@ impl.Bind(ref.component("timing")) {
     owns = [impl.glob("src/binding.rs"), impl.glob("src/handoff.rs"), impl.glob("src/judgment.rs")]
 }
 
+ael.Operation(ref.component("language"), "intervene") {
+    title = "按用途复核"
+    statement = "只改变列出的前提，比较每一用途的条件是否仍然充分。"
+    calls = [ref.component("language").operation("search")]
+}
+impl.Bind(ref.component("language").operation("intervene")) {
+    code = [impl.symbol("run", file = "src/usage.rs")]
+    verified_by = [impl.file("examples/tdx.px"), impl.file("tests/intervene.rs")]
+}
+
 ael.Operation(ref.component("language"), "search") {
     title = "计算最小补充集合"
     statement = "预算不足时显式返回错误，避免误报没有可行方案。"
@@ -92,7 +102,7 @@ impl.Bind(ref.component("language").operation("search")) {
 ael.Operation(ref.component("playground"), "dispatch") {
     title = "分派浏览器请求"
     statement = "在 WASM 内调用 PX 搜索、核对、运行及判定。"
-    calls = [ref.component("language").operation("search"), ref.component("proof").operation("check"), ref.component("timing").operation("follow")]
+    calls = [ref.component("language").operation("intervene"), ref.component("language").operation("search"), ref.component("proof").operation("check"), ref.component("timing").operation("follow")]
 }
 impl.Bind(ref.component("playground").operation("dispatch")) {
     code = [impl.symbol("dispatch", file = "src/web.rs")]
