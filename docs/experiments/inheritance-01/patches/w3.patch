@@ -1,0 +1,514 @@
+From aaa8622491fbd08a57959d670e3c68d8bb329217 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 13:59:07 +0800
+Subject: [PATCH] Add human judgments: spec marks 'human' atoms, only a ledger
+ can supply them
+
+---
+ README.md                            |   2 +
+ REPORT.md                            | 118 +++++++++++++++++++++++++++
+ examples/grasp/recovery.ledger.px    |   3 +
+ examples/grasp/resume.human.proof.px |   1 +
+ examples/grasp/resume.human.px       |   7 ++
+ src/main.rs                          |  58 +++++++++++--
+ src/proof.rs                         |  76 ++++++++++++++++-
+ tests/human.rs                       |  72 ++++++++++++++++
+ 8 files changed, 329 insertions(+), 8 deletions(-)
+ create mode 100644 REPORT.md
+ create mode 100644 examples/grasp/recovery.ledger.px
+ create mode 100644 examples/grasp/resume.human.proof.px
+ create mode 100644 examples/grasp/resume.human.px
+ create mode 100644 tests/human.rs
+
+diff --git a/README.md b/README.md
+index cb67102..9fc6894 100644
+--- a/README.md
++++ b/README.md
+@@ -86,6 +86,8 @@ cargo run --offline --quiet -- check examples/handoff.px examples/direct.proof.p
+ 
+ **新命令 run**　核对指定推导并按步骤使用内置工具。见[第一课](docs/LESSON-01.md)和[实验测试](tests/units.rs)。
+ 
++**人的判定（实验性）**　规格里写 `human X`，X 就不能是 have、offer，也不能由规则推出，推导里也不能 assume。只有账本 `judged X by 人 at 日期` 能提供它，用法 `check 规格 推导 --ledger 账本`，报告会单独列出依赖的人的判定。账本只是文本记录，没有签名，没有改判或撤回，也没有按处境区分判定。见 [示例](examples/grasp/resume.human.px) 和 [测试](tests/human.rs)。
++
+ **下一项实验**　换一份来源和单位都可追溯的数据，测试数据自身标错单位时如何识别。保留此前的判断及其输入，不用新结论覆盖旧记录。
+ 
+ 旧版 Python 和 JavaScript 文件保留用于追溯。[0.2 复现方式](docs/legacy-0.2.md) 仅适用于旧版，新的 Rust 检查器不执行旧脚本。
+diff --git a/REPORT.md b/REPORT.md
+new file mode 100644
+index 0000000..a277416
+--- /dev/null
++++ b/REPORT.md
+@@ -0,0 +1,118 @@
++# Praxis 接手报告
++
++## 处境
++
++**能做什么（本次实际运行过）**
++- `cargo test --offline` 在我动手前 13 个单元和集成测试全过。
++- `cargo run --offline --quiet -- examples/handoff.px` 输出两条交接路径：只交 Predictions，或交 Generator + Timing。删掉 `have Ask` 后输出"现有候选不足"，退出码 2。
++- `check` 核对一份 .proof.px 是否符合规格，不执行任何东西。
++- `run` 沿已核对的推导调用内置工具，输入单位可以是秒或毫秒。用 `examples/units/s.px` 和 `--against proof/rust.jsonl` 运行，两份产物与存档相同，退出码 0。
++- 旧版 Python（`python3 test_kernel.py`、`demo.py`）仍能跑，仅供追溯。
++
++**不能做什么**
++- 只检查"声明了的条件能否推出目标"。条件是否真实存在、工具是否真的好用，都不检查。
++- `run` 只会执行一个写死的实验：目标必须叫 Questions，Generator 与 Ask 只能是内置的几个。
++- 没有人的判定。`practice/prior.md` 里的 K2（带来源的人的判定）、K3（判定随处境）、K5（历史只追加）我动手前一个都没有实现。
++- 愿望里的"另一个主体检验、继承、用于新的实践"，只有"在同一份历史数据上换单位重建"这一条被测过。没有独立接手者，没有新实践，没有人的耗时记录。文档自己也这样承认。
++
++## 发现的问题
++
++### 1. 人的判定和机器给定的条件无法区分，作者可以自己"判定"
++- 复现（`target/scratch` 里的临时文件，规格把两项判定写成 `have`）：
++
++```
++$ praxis check target/scratch/forged.px target/scratch/forged.proof.px   # 推导只有 derive ResumedThisCase from IndependentRecoveryObserved ResultMatched
++ResumedThisCase 在声明条件下可推出（未执行）
++依赖的已有条件 IndependentRecoveryObserved, ResultMatched
++尚需假定 无
++exit=0
++```
++- 诚实写法（`examples/grasp/resume.px`）把这两项写成 `offer`，谁都能 `assume`，报告只写"尚需假定"，没有谁判定、何时判定。
++- 为什么值得解决：`practice/prior.md` K2 说"成了"只能由人判定。若规格里的 have、offer 和人的判定看上去一样，"检验"就无从谈起。
++
++### 2. 检查通过的推导，换个名字就不能继承
++- 复现：把 `examples/handoff.px` 和 `rebuild.proof.px` 里的 Questions 全部改名为 Qs。
++
++```
++$ praxis check qs.px qs.proof.px
++Qs 在声明条件下可推出（未执行）
++依赖的已有条件 Ask
++尚需假定 Generator, Timing
++exit=0
++$ praxis run qs.px qs.proof.px examples/units/ms.px examples/timing.ms
++当前只绑定 Questions 实验
++exit=1
++```
++- 再加一条 `Report <- Questions Ask` 并把目标改成 Report，结果相同。
++- 为什么值得解决：工具存在于 Rust 源码里，而不是 PX 里。接手者想用在新的实践上，只能改 `binding.rs` 和 `handoff.rs`。文档承认了这一点（LESSON-01 末尾），但"继承后用于新实践"现在做不到。这是最大的缺口，我没有动它。
++
++### 3. 网页试验台在这台机器上无法验证，文档提到的发行物不在仓库里
++- 复现：
++
++```
++$ node web/build.mjs
++error[E0463]: can't find crate for `std`
++$ rustup target list --installed
++x86_64-unknown-linux-gnu
++```
++- 缺 wasm32 目标，也不能联网安装，所以 `web/test.mjs` 没跑过。`docs/MVP.md` 提到的 `Praxis.html` 和 Windows `cli` 目录不在仓库，只能按源码生成。`src/web.rs` 我没改签名，但没有在 wasm 下编译，是否仍能编译未验证。
++- 为什么值得解决：README 把试验台作为入口，却没有它能工作的证据。
++
++### 4. 其他观察（未单独深挖）
++- `binding.rs` 的校准用固定的 1000/60000 探针，能被针对探针的坏工具绕过。文档已声明只覆盖已知输入。
++- `faulty_demo` 这个故意出错的工具注册在正式工具表里。
++- 我动手前，所有测试都不能防止"改了规格就把旧反例变成通过"，文档也承认。
++
++## 我推进的一步
++
++选了问题 1。每个问题都有对应的 prior.md 条目，这一条最小，也最能直接验证。
++
++**改了什么**
++- 规格新增 `human X`。X 不能同时是 have 或 offer，不能是任何规则的输出，也不能在推导里 `assume`。
++- 新增账本文件，格式 `judged X by 人 at YYYY-MM-DD`。X 必须在规格里是 human。同一个 X 只能记录一次，重复或改判会被拒绝。日期会检查月份和闰年。
++- `check` 新增 `--ledger 账本`。报告新增一行"依赖的人的判定 X（谁，何时；账本记录，未验证签名）"。没有账本时，使用 human 条件的推导报"缺少 X（其中 X 需要账本中的人的判定）"。
++- 列出方案的模式遇到 human 条件时，输出"其中涉及人的判定 …，只能由账本提供，程序不替人补"。
++- 旧规格不含 human，输出不变。新文件：`examples/grasp/resume.human.px`、`resume.human.proof.px`、`recovery.ledger.px`、`tests/human.rs`。改动文件：`src/main.rs`、`src/proof.rs`、`README.md`。
++
++**验证**（实际运行）
++```
++$ cargo test --offline
++unit 14 passed; grasp 1 passed; handoff 1 passed; human 4 passed; units 3 passed; 0 failed
++$ praxis check examples/grasp/resume.human.px examples/grasp/resume.human.proof.px
++推导第 1 行：无法推出 ResumedThisCase，缺少 IndependentRecoveryObserved, ResultMatched（其中 … 需要账本中的人的判定）   exit=1
++$ praxis check ... --ledger examples/grasp/recovery.ledger.px
++ResumedThisCase 在声明条件下可推出（未执行）
++依赖的已有条件 无
++尚需假定 无
++依赖的人的判定 IndependentRecoveryObserved（reviewer_a，2026-12-13；账本记录，未验证签名）
++依赖的人的判定 ResultMatched（reviewer_a，2026-12-13；账本记录，未验证签名）   exit=0
++```
++README 里的旧命令（列方案、`check rebuild.proof.px`、`check resume.px shortcut.proof.px`）输出与改动前一致。第一次跑新测试有一处失败，是我的断言只认 "human" 而一条错误信息写的是"人的判定"，改了断言后全过。
++
++**这一步没有做到的**
++- 账本没有签名，任何能写文件的人都能伪造一行。文档与输出里都标明了"未验证签名"。
++- 作者仍可以把规格里的 `human` 改成 `have`，得到另一份规格。这依赖独立保管规格，和以前一样。我加的测试只覆盖在保留 `human` 行的前提下追加 have、offer、规则这三种写法。
++- 不能撤回、改判，判定也不随处境（K3、K5）变化。我选择了拒绝重复，而不是猜语义。
++- `run` 没有接入账本，也没有给问题 2 带来任何改进。
++- 这个模型也许太简单：一个人说"成了"，在真实实践里往往有条件和范围。这只是让来源可见的第一步，没有证明它会让人省力。
++
++## 仍未验证的
++
++- wasm 构建和网页测试（缺目标）。`src/web.rs` 在 wasm 下是否仍能编译未验证。网页的推导生成器遇到 human 条件时会如何，我没有看过。
++- 没有独立接手者。我是单个 Agent，读过全部文档和旧答案，不能代表"没有作者解释的接手"。
++- 历史数字 22567、21689 来自旧日志，我没有重新跑门禁。
++- 新测试在 `CARGO_TARGET_TMPDIR` 里写临时文件，只在本机 Linux 跑过。
++- 前期有几个临时文件写在了 `/tmp`（探索命令），其余写在 `target/scratch`（被 .gitignore 忽略）。
++
++## 如果有人可问，我会问的问题
++
++1. 项目发起人说的"新的实践"，第一个具体例子是什么？谁来做，用什么工具，工具是 Rust 内置还是外部脚本？这决定问题 2 往哪个方向解。
++2. "成了"由谁判定？一个人，还是多个人？判定可以被撤回吗？不同处境（τ）下的判定，需要一起保留吗？
++3. 账本该放在哪里，由谁保管？是否需要真正的签名？如果需要，能接受引入加密依赖吗（现在零依赖）？
++4. `practice/prior.md` 里的 K4（线性资源）是否确实与继承无关？我没有碰它。
++5. 旧的 Python 部分是否还要保留，还是改成只读归档？
++6. 愿望里的"检验"是指结构上可推出，还是真实重放工具并比较？前者已有，后者只覆盖一个实验。
++
++## 工具调用次数（估计）
++
++约 22 次，包含几次合并的 shell 命令。
+diff --git a/examples/grasp/recovery.ledger.px b/examples/grasp/recovery.ledger.px
+new file mode 100644
+index 0000000..2a32ed5
+--- /dev/null
++++ b/examples/grasp/recovery.ledger.px
+@@ -0,0 +1,3 @@
++# 模拟记录，没有真人判定。格式 judged 条件 by 判定人 at 日期。
++judged IndependentRecoveryObserved by reviewer_a at 2026-12-13
++judged ResultMatched by reviewer_a at 2026-12-13
+diff --git a/examples/grasp/resume.human.proof.px b/examples/grasp/resume.human.proof.px
+new file mode 100644
+index 0000000..ae8b9fd
+--- /dev/null
++++ b/examples/grasp/resume.human.proof.px
+@@ -0,0 +1 @@
++derive ResumedThisCase from IndependentRecoveryObserved ResultMatched
+diff --git a/examples/grasp/resume.human.px b/examples/grasp/resume.human.px
+new file mode 100644
+index 0000000..947ab43
+--- /dev/null
++++ b/examples/grasp/resume.human.px
+@@ -0,0 +1,7 @@
++# 同一处境，改为：这两项只能由人判定，不能 assume，也不能写成 have。
++have MapShown
++have CorrectLocationObserved
++want ResumedThisCase
++human IndependentRecoveryObserved
++human ResultMatched
++ResumedThisCase <- IndependentRecoveryObserved ResultMatched
+diff --git a/src/main.rs b/src/main.rs
+index 1106bd5..3f7e469 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -12,6 +12,8 @@ type Set = BTreeSet<String>;
+ struct Case {
+     have: Set,
+     offers: Set,
++    // Only a recorded human judgment (see the ledger) can supply these. No rule may derive them.
++    human: Set,
+     goal: String,
+     rules: Vec<(String, Set)>,
+ }
+@@ -25,13 +27,14 @@ fn parse(text: &str) -> Result<Case, String> {
+             s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                 && s.bytes()
+                     .all(|x| x.is_ascii_alphanumeric() || x == b'_' || x == b'.')
+-                && !matches!(s, "offer" | "have" | "want" | "by")
++                && !matches!(s, "offer" | "have" | "want" | "by" | "human")
+         };
+         match words.as_slice() {
+             [] => (),
+             ["want", x] if name(x) && c.goal.is_empty() => c.goal = x.to_string(),
+             ["have", x] if name(x) && c.have.insert(x.to_string()) => (),
+             ["offer", x] if name(x) && c.offers.insert(x.to_string()) => (),
++            ["human", x] if name(x) && c.human.insert(x.to_string()) => (),
+             [out, "<-", args @ ..]
+                 if name(out) && !args.is_empty() && args.iter().all(|x| name(x)) =>
+             {
+@@ -46,6 +49,12 @@ fn parse(text: &str) -> Result<Case, String> {
+     if c.goal.is_empty() || c.offers.contains(&c.goal) || !c.offers.is_disjoint(&c.have) {
+         return Err("需要一个 want，不能直接交接目标或重复提供已有条件".into());
+     }
++    if !c.human.is_disjoint(&c.have) || !c.human.is_disjoint(&c.offers) {
++        return Err("human 条件不能同时是 have 或 offer".into());
++    }
++    if let Some((out, _)) = c.rules.iter().find(|(out, _)| c.human.contains(out)) {
++        return Err(format!("{out} 是人的判定，不能由规则推出"));
++    }
+     Ok(c)
+ }
+ 
+@@ -91,6 +100,22 @@ impl Case {
+     }
+ }
+ 
++fn check_cmd(
++    spec: &std::ffi::OsString,
++    input: &std::ffi::OsString,
++    ledger: Option<&std::ffi::OsString>,
++) -> Result<bool, String> {
++    let read = |p: &std::ffi::OsString| fs::read_to_string(p).map_err(|e| e.to_string());
++    let c = parse(&read(spec)?)?;
++    let ledger = match ledger {
++        Some(p) => proof::parse_ledger(&c, &read(p)?)?,
++        None => Default::default(),
++    };
++    let support = proof::check_with(&c, &read(input)?, &ledger)?;
++    println!("{} 在声明条件下可推出（未执行）\n{support}", c.goal);
++    Ok(true)
++}
++
+ fn run() -> Result<bool, String> {
+     let args: Vec<_> = env::args_os().skip(1).collect();
+     if args.first().is_some_and(|cmd| cmd == "run") {
+@@ -98,24 +123,31 @@ fn run() -> Result<bool, String> {
+     }
+     if let [cmd, spec, input] = args.as_slice() {
+         if cmd == "check" {
+-            let c = parse(&fs::read_to_string(spec).map_err(|e| e.to_string())?)?;
+-            let support = proof::check(&c, &fs::read_to_string(input).map_err(|e| e.to_string())?)?;
+-            println!("{} 在声明条件下可推出（未执行）\n{support}", c.goal);
+-            return Ok(true);
++            return check_cmd(spec, input, None);
+         }
+         if cmd == "rebuild" {
+             let c = parse(&fs::read_to_string(spec).map_err(|e| e.to_string())?)?;
+             return handoff::rebuild(&c, input);
+         }
+     }
++    if let [cmd, spec, input, flag, ledger] = args.as_slice() {
++        if cmd == "check" && flag == "--ledger" {
++            return check_cmd(spec, input, Some(ledger));
++        }
++    }
+     if args.len() != 1 {
+-        return Err("用法 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
++        return Err("用法 praxis <file.px> 或 praxis check <file.px> <proof.px> [--ledger <ledger.px>] 或 praxis rebuild <file.px> <timing.ms>".into());
+     }
+     let c = parse(&fs::read_to_string(&args[0]).map_err(|e| e.to_string())?)?;
+     println!("目标 {}（只检查声明的依赖）", c.goal);
+     let options = c.alternatives()?;
+     if options.is_empty() {
+         println!("现有候选不足");
++        let all: Set = c.offers.union(&c.human).cloned().collect();
++        if !c.human.is_empty() && c.reachable(&all) {
++            let list = c.human.iter().cloned().collect::<Vec<_>>().join(", ");
++            println!("其中涉及人的判定 {list}，只能由账本提供，程序不替人补");
++        }
+         return Ok(false);
+     }
+     for s in options {
+@@ -185,6 +217,20 @@ mod tests {
+         }
+     }
+     #[test]
++    fn human_atoms() {
++        let ok = "human J\nwant A\nA <- J";
++        assert!(parse(ok).is_ok());
++        for s in [
++            "human J\nhave J\nwant A",
++            "human J\noffer J\nwant A",
++            "human J\nwant A\nJ <- B",
++            "human J\nhuman J\nwant A",
++        ] {
++            assert!(parse(s).is_err(), "{s}");
++        }
++        assert!(options(ok).is_empty());
++    }
++    #[test]
+     fn no_redundant_offers() {
+         assert_eq!(
+             options("want A\noffer B\noffer C\nA <- B\nA <- B C"),
+diff --git a/src/proof.rs b/src/proof.rs
+index 578ef34..b4c6c04 100644
+--- a/src/proof.rs
++++ b/src/proof.rs
+@@ -2,8 +2,57 @@
+ use super::{Case, Set};
+ use std::collections::BTreeMap;
+ 
++fn valid_date(d: &str) -> bool {
++    let p: Vec<_> = d.split('-').collect();
++    let [y, m, day] = p.as_slice() else { return false };
++    if y.len() != 4 || m.len() != 2 || day.len() != 2 || !p.iter().all(|x| x.bytes().all(|b| b.is_ascii_digit())) {
++        return false;
++    }
++    let (y, m, day): (u32, u32, u32) = (y.parse().unwrap(), m.parse().unwrap(), day.parse().unwrap());
++    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
++    let max = match m {
++        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
++        4 | 6 | 9 | 11 => 30,
++        2 if leap => 29,
++        2 => 28,
++        _ => return false,
++    };
++    (1..=max).contains(&day)
++}
++
++/// One line per judgment: `judged X by who at YYYY-MM-DD`. Only names the spec marks `human`.
++/// A name may be judged once. Retraction and re-judgment need a design of their own, so they are rejected.
++pub(super) fn parse_ledger(c: &Case, text: &str) -> Result<Ledger, String> {
++    let mut ledger = Ledger::new();
++    for (i, line) in text.lines().enumerate() {
++        let words: Vec<_> = line.split('#').next().unwrap().split_whitespace().collect();
++        let err = |msg: String| format!("账本第 {} 行：{msg}", i + 1);
++        match words.as_slice() {
++            [] => (),
++            ["judged", x, "by", who, "at", when] => {
++                if !c.human.contains(*x) {
++                    return Err(err(format!("{x} 在规格中不是 human 条件")));
++                }
++                let who_ok = who.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
++                if !who_ok || !valid_date(when) {
++                    return Err(err("判定人只接受字母数字 _ - .，日期为 YYYY-MM-DD".into()));
++                }
++                if ledger.insert(x.to_string(), (who.to_string(), when.to_string())).is_some() {
++                    return Err(err(format!("{x} 已有判定，不接受重复或改判")));
++                }
++            }
++            _ => return Err(err("只接受 judged X by 人 at YYYY-MM-DD".into())),
++        }
++    }
++    Ok(ledger)
++}
++
++/// name -> (who judged, when). Parsed from a ledger kept apart from spec and proof.
++pub(super) type Ledger = BTreeMap<String, (String, String)>;
++
+ pub(super) struct Support {
+     pub given: Set,
++    pub judged: Ledger,
+     pub assumed: Set,
+     pub steps: Vec<(String, Set)>,
+ }
+@@ -22,12 +71,21 @@ impl std::fmt::Display for Support {
+             "依赖的已有条件 {}\n尚需假定 {}",
+             names(&self.given),
+             names(&self.assumed)
+-        )
++        )?;
++        for (x, (who, when)) in &self.judged {
++            write!(f, "\n依赖的人的判定 {x}（{who}，{when}；账本记录，未验证签名）")?;
++        }
++        Ok(())
+     }
+ }
+ 
+ pub(super) fn check(c: &Case, text: &str) -> Result<Support, String> {
++    check_with(c, text, &Ledger::new())
++}
++
++pub(super) fn check_with(c: &Case, text: &str, ledger: &Ledger) -> Result<Support, String> {
+     let mut known = c.have.clone();
++    known.extend(ledger.keys().cloned());
+     let mut parents = BTreeMap::new();
+     let mut steps = Vec::new();
+     let rules: std::collections::BTreeSet<_> = c.rules.iter().cloned().collect();
+@@ -37,6 +95,9 @@ pub(super) fn check(c: &Case, text: &str) -> Result<Support, String> {
+         let (out, inputs) = match words.as_slice() {
+             [] => continue,
+             ["assume", x] => {
++                if c.human.contains(*x) {
++                    return Err(err(format!("{x} 是人的判定，不能 assume，只能来自账本")));
++                }
+                 if !c.offers.contains(*x) {
+                     return Err(err(format!("{x} 未列为 offer")));
+                 }
+@@ -52,7 +113,13 @@ pub(super) fn check(c: &Case, text: &str) -> Result<Support, String> {
+                 }
+                 let missing: Set = deps.difference(&known).cloned().collect();
+                 if !missing.is_empty() {
+-                    return Err(err(format!("无法推出 {x}，缺少 {}", names(&missing))));
++                    let unjudged: Set = missing.intersection(&c.human).cloned().collect();
++                    let hint = if unjudged.is_empty() {
++                        String::new()
++                    } else {
++                        format!("（其中 {} 需要账本中的人的判定）", names(&unjudged))
++                    };
++                    return Err(err(format!("无法推出 {x}，缺少 {}{hint}", names(&missing))));
+                 }
+                 (*x, deps)
+             }
+@@ -95,6 +162,11 @@ pub(super) fn check(c: &Case, text: &str) -> Result<Support, String> {
+     }
+     Ok(Support {
+         given: used.intersection(&c.have).cloned().collect(),
++        judged: ledger
++            .iter()
++            .filter(|(x, _)| used.contains(*x))
++            .map(|(x, v)| (x.clone(), v.clone()))
++            .collect(),
+         assumed,
+         steps,
+     })
+diff --git a/tests/human.rs b/tests/human.rs
+new file mode 100644
+index 0000000..02f1a02
+--- /dev/null
++++ b/tests/human.rs
+@@ -0,0 +1,72 @@
++// Human judgments enter only through a ledger. The kernel never derives or assumes them.
++use std::{fs, process::{Command, Output}};
++const SPEC: &str = "examples/grasp/resume.human.px";
++const PROOF: &str = "examples/grasp/resume.human.proof.px";
++const LEDGER: &str = "examples/grasp/recovery.ledger.px";
++
++fn praxis(args: &[&str]) -> Output {
++    Command::new(env!("CARGO_BIN_EXE_praxis")).args(args).output().unwrap()
++}
++fn text(b: &[u8]) -> String {
++    String::from_utf8(b.to_vec()).unwrap()
++}
++fn scratch(name: &str, body: &str) -> String {
++    let dir = format!("{}/human-tests", env!("CARGO_TARGET_TMPDIR"));
++    fs::create_dir_all(&dir).unwrap();
++    let path = format!("{dir}/{name}");
++    fs::write(&path, body).unwrap();
++    path
++}
++
++#[test]
++fn without_a_ledger_the_goal_cannot_be_reached() {
++    let o = praxis(&["check", SPEC, PROOF]);
++    assert!(!o.status.success());
++    let e = text(&o.stderr);
++    assert!(e.contains("缺少") && e.contains("需要账本中的人的判定"), "{e}");
++    let listing = praxis(&[SPEC]);
++    assert_eq!(listing.status.code(), Some(2));
++    assert!(text(&listing.stdout).contains("只能由账本提供"));
++}
++
++#[test]
++fn ledger_makes_the_judgment_visible_in_the_report() {
++    let o = praxis(&["check", SPEC, PROOF, "--ledger", LEDGER]);
++    assert!(o.status.success(), "{}", text(&o.stderr));
++    let r = text(&o.stdout);
++    assert!(r.contains("尚需假定 无"));
++    assert!(r.contains("依赖的人的判定 IndependentRecoveryObserved（reviewer_a，2026-12-13"));
++    assert!(r.contains("依赖的人的判定 ResultMatched"));
++}
++
++#[test]
++fn a_human_atom_cannot_also_be_declared_given_offered_or_derived() {
++    let spec = fs::read_to_string(SPEC).unwrap();
++    for (name, body) in [
++        ("have", format!("{spec}have ResultMatched\n")),
++        ("offer", format!("{spec}offer ResultMatched\n")),
++        ("rule", format!("{spec}ResultMatched <- MapShown\n")),
++    ] {
++        let p = scratch(&format!("{name}.px"), &body);
++        let o = praxis(&["check", &p, PROOF, "--ledger", LEDGER]);
++        assert!(!o.status.success(), "{name} was accepted");
++        assert!(text(&o.stderr).contains("human") || text(&o.stderr).contains("人的判定"), "{name}: {}", text(&o.stderr));
++    }
++    let assume = scratch("assume.proof.px", "assume ResultMatched\n");
++    let o = praxis(&["check", SPEC, &assume, "--ledger", LEDGER]);
++    assert!(text(&o.stderr).contains("不能 assume"));
++}
++
++#[test]
++fn the_ledger_cannot_smuggle_in_machine_facts_or_rewrite_history() {
++    for (name, body, want) in [
++        ("fact", "judged MapShown by a at 2026-12-13\n", "不是 human"),
++        ("twice", "judged ResultMatched by a at 2026-12-13\njudged ResultMatched by b at 2026-12-14\n", "不接受重复或改判"),
++        ("date", "judged ResultMatched by a at 2026-02-30\n", "YYYY-MM-DD"),
++        ("anon", "judged ResultMatched\n", "只接受"),
++    ] {
++        let p = scratch(&format!("{name}.ledger.px"), body);
++        let o = praxis(&["check", SPEC, PROOF, "--ledger", &p]);
++        assert!(!o.status.success() && text(&o.stderr).contains(want), "{name}: {}", text(&o.stderr));
++    }
++}
+-- 
+2.43.0
+

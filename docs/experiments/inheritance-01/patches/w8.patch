@@ -1,0 +1,198 @@
+From 960880cb65fc7b795def26c2e770a300ac7e906b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 13:58:47 +0800
+Subject: [PATCH] Make the question generator separate the four rules for any
+ before reading
+
+---
+ REPORT.md       | 116 ++++++++++++++++++++++++++++++++++++++++++++++++
+ docs/HANDOFF.md |   2 +
+ src/handoff.rs  |  30 ++++++++++++-
+ 3 files changed, 147 insertions(+), 1 deletion(-)
+ create mode 100644 REPORT.md
+
+diff --git a/REPORT.md b/REPORT.md
+new file mode 100644
+index 0000000..c7cf30a
+--- /dev/null
++++ b/REPORT.md
+@@ -0,0 +1,116 @@
++## 处境
++
++Praxis 0.3-dev，Rust 单 crate，约 970 行。能做的事：
++- 读 `.px`（have/offer/want/规则），枚举无冗余的"可补充"方案，上限 12 个 offer（`src/main.rs`）。
++- `check`：对照规格核验一份 `.proof.px` 推导，只做结构检查，不执行任何工具（`src/proof.rs`）。
++- `rebuild`/`run`：只对一个硬编码的计时实验生效。先从两个计时读数生成"四条候选规则 x 情境"的预测表，再用 minimax 选出最少提问次数的问题树。`run` 另外做 ms/s 单位绑定和校准（`src/handoff.rs`、`src/binding.rs`）。
++- 旧版 Python/JS 只为追溯而保留。`web/` 是 WASM 页面。
++
++不能做的事：
++- 名字只是不透明的字符串。"Generator 存在、能运行、单位正确"、"人接受了结果"都不在系统里。
++- `run` 只支持目标 `Questions` 和两条规则，换别的规格就报错。
++- 没有任何记录显示另一个主体用它做过新工作。文档自己也承认没有测量人的耗时。
++
++验证：改动前 `cargo test --offline` 共 18 个测试全过（13 个单元测试、grasp 1、handoff 1、units 3）。`python3 test_kernel.py` 的 5 个旧测试也通过。
++
++## 发现的问题
++
++### 1. 改前读数不小于 54546 ms 时，继承来的生成工具直接失效（已修复）
++
++复现（改动前的二进制，`$T` 为临时目录）：
++```
++printf '61000 61000\n' > $T/w.ms
++praxis run examples/handoff.px examples/rebuild.proof.px examples/units/ms.px $T/w.ms
++praxis rebuild examples/handoff.px $T/w.ms
++```
++实际输出：
++```
++无法区分全部规则      exit=1
++候选无法完全区分      exit=1
++```
++扫描结果：54545 正常，54546、55000、59000、60000、70000、120000 全部失败。
++
++原因：题库只用改前读数和两条固定基线 59000、61000。要区分 `both` 与 `minute`，需要一个"在一分钟内但增幅超过 10%"的情境，这要求基线不超过 54545 ms。
++
++这个失败正好落在 WHY.md 自己举的"门禁改前改后都是 61 秒"的例子上。继承来的方法一遇到新实践就不可用，而且报错没有说明原因。
++
++### 2. 数据单位只能靠标签，"未知"无法表达
++
++复现：
++```
++printf '50 60\n' > $T/m.txt      # 实际是毫秒
++praxis run examples/handoff.px examples/rebuild.proof.px examples/units/s.px $T/m.txt
++```
++输出：成功，按 50 秒和 60 秒生成预测表和问题树，`exit=0`，没有任何警告。
++
++写 `bind Timing unknown` 得到 `单位不匹配：Timing 声明 unknown，Generator 要求 s`，也就是只会当成不匹配，没法把"未知"当作一个值传递下去。
++
++AGENTS.md 要求"真实输入单位未知时应保留未知"，目前没有实现。校准只验证工具，不验证数据。这是文档点名的下一项工作，我没有动它。
++
++### 3. 愿望本身在 PX 里被轻易"达成"
++
++复现：`praxis practice/prior.px`，再对三个 offer 写一份 assume/derive 推导，用 `check` 检查。
++
++输出：
++```
++目标 Inheritance（只检查声明的依赖）
++可补充 EventHistory + TauIndexedJudgment + TrackedHumanAxioms
++```
++`check` 对该推导也返回 exit 0，并报告"Inheritance 在声明条件下可推出"。
++
++`practice/prior.px` 自己的注释写着：内核最多推出"保住了"，"成了"只能由人判定（K2），而 PX 0.3 无法表达这条（K6）。PX 里没有"谁提供这个条件"、"何时、依据什么"、"是否由人判定"的字段。于是 offer 一个人类判断和 offer 一个工具在语法上没有区别，输出也就成了 WHY 说要质疑的"依赖齐全即宣告实现"。
++
++我没有修这条，这是语言设计问题，应由发起人决定。
++
++### 4. 网页/WASM 部分在本环境无法验证
++
++复现：`cargo check --offline --target wasm32-unknown-unknown`
++
++输出：`can't find crate for core ... consider downloading the target with rustup target add wasm32-unknown-unknown`（编译失败）。
++
++`src/web.rs` 带 `cfg(wasm32)`，普通 `cargo test` 根本不编译它。MVP.md 提到的 `Praxis.html`、`cli/` 发行包不在仓库里，`target/Praxis.html` 也不存在。因此网页部分是否可用，我没有证据。
++
++## 我推进的一步
++
++选了问题 1。
++
++改了什么：
++- `src/handoff.rs`：`generate` 先用原有的三条基线出题。如果 `ask` 发现这样无法分开四条规则，就再补一条 20000 ms 的基线（`SEPARATING_BASELINE`）。已能区分的输入（包括存档的 22567）题库不变，所以与存档仍逐字节相同。
++- 没有碰可达性算法，也没有给样例写专用逻辑。
++- 新增两个单元测试：
++  - `every_baseline_can_separate_the_four_rules`：对一系列读数（1 到 200000 步长 97、54540 到 54550、59990 到 61010、1e6、22567000、1e12）检查都能生成区分问题树。
++  - `archived_baseline_keeps_its_table`：22567 的题库里没有 `20000->` 情境。
++- `docs/HANDOFF.md` 末尾加了一段说明和手算例子。
++
++验证：
++- 去掉修复（把条件改成恒真）后，新测试失败：`no separating question for before = [54612, 54709, 54806, 54903, 55000]`。
++- 恢复修复后 `cargo test --offline` 全过：单元 15、grasp 1、handoff 1、units 3，共 20 个，约 1 秒。
++- 61000 61000、120000 130000、54546 54546 现在都能输出问题树（只看了输出开头，depth 2）。
++- `run ... examples/timing.ms --against proof/rust.jsonl` 输出"预测表：与对照相同"、"问题树：与对照相同"，退出码 0。
++
++这一步只扩大了生成器对新读数的覆盖，没有扩大"别人能继承"的证据。
++
++提交：在本地 git commit，没有 push。
++
++## 仍未验证的
++
++- 20000 ms 这条补充基线是否对应人真正关心的情境。我只验证了它在数学上能区分四条规则。
++- 单位问题（2）只是复现，没有修。
++- WASM 构建、`web/test.mjs`、MVP.md 里的 Windows 发行包都没有运行。
++- 没有任何独立接手者或真人参与，没有测量准备、解释和返工时间。
++- 200000 以内只抽样扫描，没有穷举；超出范围的读数只测了几个点。
++- 我读完了所有 Rust 源码，但没有读 `produce/`、`consume/`、`inspect/` 的旧脚本，也没有读 `docs/legacy-0.2.md`。
++
++## 如果有人可问，我会问的问题
++
++1. 发起人说的"另一个主体"具体是谁：另一个人、另一个 Agent，还是换了工具链的同一个人？这决定 `have` 该怎么写。
++2. 59000/61000 这两条基线和 60000 一分钟线，是门禁的真实业务约束，还是实验用的合成值？
++3. 20000 这类补充情境，由谁来决定是否合理？
++4. `offer` 需要区分"人的判定"和"工具产物"吗？prior.px 的 K2/K6 是否认为这应进入语法？
++5. 单位未知时，期望的行为是拒绝、带着"未知"继续，还是向人提问？
++6. 网页版是否有已发布的 Praxis.html 和 Windows 包可以对照？
++7. "别人能继续工作"的验收，计划由哪位独立接手者、用哪一组新计时来做？
++
++## 工具调用次数（估计）
++
++约 17 次。
+diff --git a/docs/HANDOFF.md b/docs/HANDOFF.md
+index cd7d202..d816456 100644
+--- a/docs/HANDOFF.md
++++ b/docs/HANDOFF.md
+@@ -42,3 +42,5 @@ cargo test --offline --test handoff
+ 本轮由同一助手参考旧实现重写，过程中能看到旧答案。没有独立接手者参与，没有测量人的总耗时。干净目录减少了意外读取旧文件的机会，不提供安全隔离。
+ 
+ 后续的 [run 实验](LESSON-01.md) 让这两步沿已核对的推导执行并替换计时入口。这里只记录 rebuild 的原始实验。
++
++**改前读数不小于 54546 毫秒时**　此前生成工具只用改前读数和 59000、61000 两条模拟基线，四条规则无法分开，run 与 rebuild 都报错退出。现在遇到这种情况会补一条 20000 毫秒的模拟基线，题库因此多出以 20000-> 开头的情境。22567 的输出没有变化，仍与存档逐字节相同。手算：改前 61000 时，relative 与 minute 的分歧只能靠 20000→23000 这类情境显示（61000 本身两者都拒绝）。这只修复了生成器的覆盖，没有说明 20000 是人会关心的情境，也没有真人试验。
+diff --git a/src/handoff.rs b/src/handoff.rs
+index 6981859..4e365c3 100644
+--- a/src/handoff.rs
++++ b/src/handoff.rs
+@@ -11,9 +11,21 @@ fn vote(before: u64, after: u64) -> [bool; 4] {
+     [relative && minute, minute, relative, after <= before]
+ }
+ 
++// A baseline at which all four rules disagree somewhere. Added only when the
++// other baselines cannot separate them, so earlier outputs stay byte-identical.
++const SEPARATING_BASELINE: u64 = 20000;
++
+ pub(crate) fn generate(before: u64) -> Table {
++    let table = scenarios(&[before, 59000, 61000]);
++    if ask(&table, &[0, 1, 2, 3]).is_some() {
++        return table;
++    }
++    scenarios(&[before, 59000, 61000, SEPARATING_BASELINE])
++}
++
++fn scenarios(baselines: &[u64]) -> Table {
+     let mut table = Table::new();
+-    for b in [before, 59000, 61000] {
++    for &b in baselines {
+         let mut edges = [b, b * 11 / 10, 60000];
+         edges.sort();
+         for pair in edges.windows(2) {
+@@ -140,6 +152,22 @@ mod tests {
+         assert_eq!(vote(20000, 22001), [false, true, false, false]);
+     }
+     #[test]
++    fn every_baseline_can_separate_the_four_rules() {
++        let bad: Vec<u64> = (1..=200_000u64)
++            .step_by(97)
++            .chain(54_540..=54_550)
++            .chain(59_990..=61_010)
++            .chain([1_000_000, 22_567_000, 1_000_000_000_000])
++            .filter(|&b| ask(&generate(b), &[0, 1, 2, 3]).is_none())
++            .take(5)
++            .collect();
++        assert!(bad.is_empty(), "no separating question for before = {bad:?}");
++    }
++    #[test]
++    fn archived_baseline_keeps_its_table() {
++        assert!(generate(22567).keys().all(|k| !k.starts_with("20000->")));
++    }
++    #[test]
+     fn indistinguishable() {
+         let mut t = generate(22567);
+         t.retain(|k, _| k.starts_with("22567->"));
+-- 
+2.43.0
+

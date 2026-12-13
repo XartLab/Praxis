@@ -1,0 +1,119 @@
+From 96cfd7373443039b01c4f5720d32c87090bc3085 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 13:58:16 +0800
+Subject: [PATCH] Keep the question generator separable for baselines near one
+ minute
+
+generate() relied on two fixed baselines (59000, 61000) that cannot tell
+'both' from 'minute' once before*1.1 reaches 60000 ms, so rebuild/run failed
+for before >= 54546 ms. Add a 50000 ms synthetic baseline in that case only;
+the archived 22567 table is unchanged. Add property-style and CLI tests.
+---
+ docs/HANDOFF.md |  2 ++
+ src/handoff.rs  | 33 ++++++++++++++++++++++++++++++++-
+ tests/units.rs  | 26 ++++++++++++++++++++++++++
+ 3 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/docs/HANDOFF.md b/docs/HANDOFF.md
+index cd7d202..ea0153f 100644
+--- a/docs/HANDOFF.md
++++ b/docs/HANDOFF.md
+@@ -37,6 +37,8 @@ cargo test --offline --test handoff
+ 
+ 预测表与问题树的内容逐字节匹配 [旧表](../proof/Predictions.v1.json) 和 [旧树](../proof/rebuilt.json) 的 value 字段。旧记录的 id 包含上游和脚本信息，新输出没有复用这些 id。只比较产物内容，不主张生产过程相同。对照测试依赖旧存档的固定序列化格式。
+ 
++**改前读数不低于约 54.5 秒时**　两条模拟基线（59000、61000）无法区分“最多慢 10%”与“同时最多慢 10% 且不超一分钟”，旧版会报“候选无法完全区分”。现在此时另加一条 50000 的模拟基线。22567 的预测表不受影响。这只是补全出题用的模拟情境，不说明这四条候选覆盖了人的要求。
++
+ **旧版 rebuild 的局限**　该命令核对 .px 中两条规则的签名，然后调用写好的两个函数。静态推导能处理其他规则，实际执行只支持这一个例子。删除规则会阻止执行，但新增一条规则不会自动长出新工具。以后需要逐条绑定可执行工具、输入单位和验证方法。
+ 
+ 本轮由同一助手参考旧实现重写，过程中能看到旧答案。没有独立接手者参与，没有测量人的总耗时。干净目录减少了意外读取旧文件的机会，不提供安全隔离。
+diff --git a/src/handoff.rs b/src/handoff.rs
+index 6981859..4134ae8 100644
+--- a/src/handoff.rs
++++ b/src/handoff.rs
+@@ -11,9 +11,17 @@ fn vote(before: u64, after: u64) -> [bool; 4] {
+     [relative && minute, minute, relative, after <= before]
+ }
+ 
++// "both" and "minute" differ only when a change stays within 60 s yet exceeds +10%.
++// That needs a baseline below 54546 ms, so add one when `before` is not already small.
++const SMALL_BASELINE: u64 = 50000;
++
+ pub(crate) fn generate(before: u64) -> Table {
+     let mut table = Table::new();
+-    for b in [before, 59000, 61000] {
++    let mut baselines = vec![before, 59000, 61000];
++    if before * 11 / 10 >= 60000 {
++        baselines.push(SMALL_BASELINE);
++    }
++    for b in baselines {
+         let mut edges = [b, b * 11 / 10, 60000];
+         edges.sort();
+         for pair in edges.windows(2) {
+@@ -140,6 +148,29 @@ mod tests {
+         assert_eq!(vote(20000, 22001), [false, true, false, false]);
+     }
+     #[test]
++    fn every_baseline_yields_a_separating_tree() {
++        let probe = |b: u64| ask(&generate(b), &[0, 1, 2, 3]).is_some();
++        let edges = [1, 54_545, 59_000, 60_000, 61_000, 66_000, 66_667];
++        let near = edges
++            .iter()
++            .flat_map(|&e: &u64| e.saturating_sub(2).max(1)..=e + 2);
++        let bad: Vec<_> = (1..=130_000)
++            .step_by(251)
++            .chain(near)
++            .filter(|&b| !probe(b))
++            .collect();
++        assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(5)]);
++        for b in [1_000_000, 123_456_789, 1_000_000_000_000] {
++            assert!(probe(b), "{b}");
++        }
++    }
++    #[test]
++    fn archived_baseline_keeps_its_rows() {
++        let t = generate(22567);
++        assert!(t.keys().all(|k| !k.starts_with("50000->")));
++        assert!(generate(61500).keys().any(|k| k.starts_with("50000->")));
++    }
++    #[test]
+     fn indistinguishable() {
+         let mut t = generate(22567);
+         t.retain(|k, _| k.starts_with("22567->"));
+diff --git a/tests/units.rs b/tests/units.rs
+index 8ddc934..c3886b7 100644
+--- a/tests/units.rs
++++ b/tests/units.rs
+@@ -58,3 +58,29 @@ fn changed_observation_does_not_change_the_questions() {
+         "预测表：与对照不同\n问题树：与对照相同\n"
+     );
+ }
++
++#[test]
++fn a_gate_near_one_minute_still_gets_questions() {
++    let dir = std::env::temp_dir().join(format!("praxis-near-minute-{}", std::process::id()));
++    std::fs::create_dir(&dir).unwrap();
++    let data = dir.join("timing.s");
++    std::fs::write(&data, "61.5 60.0").unwrap();
++    let r = Command::new(env!("CARGO_BIN_EXE_praxis"))
++        .args([
++            "run",
++            "examples/handoff.px",
++            "examples/rebuild.proof.px",
++            "examples/units/s.px",
++        ])
++        .arg(&data)
++        .output()
++        .unwrap();
++    std::fs::remove_dir_all(dir).unwrap();
++    assert_eq!(
++        r.status.code(),
++        Some(0),
++        "{}",
++        String::from_utf8_lossy(&r.stderr)
++    );
++    assert!(String::from_utf8(r.stdout).unwrap().contains("50000->"));
++}
+-- 
+2.43.0
+
