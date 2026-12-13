@@ -1,0 +1,26 @@
+# Praxis 的先前认识（冻结前、看代码前的理论讨论），用 PX 0.3 表达。
+# 运行：cargo run --offline --quiet -- practice/prior.px
+
+# K1 只信小内核。Agent 相当于 Lean 的 tactic，是不受信任的自动化，产出必须过内核。
+have KernelOnlyTrust
+# K7 接手者已有的能力也是继承条件。
+have ReceiverCondition
+
+# 目标：另一个主体能检验、继承并修改一项已形成的方法。
+want Inheritance
+
+# K2 人的实践判定作为带签名、带时间、可追踪的公理进入系统；内核最多推出"保住了"，"成了"只能由人判定。
+offer TrackedHumanAxioms
+# K3 判定以 to-be（τ）为索引。同一份实践痕迹在新的 τ 下重新检查可以得出不同结论，这是语义，不是错误。
+offer TauIndexedJudgment
+# K5 历史按事件溯源理解：痕迹不可改，解释在新的 τ 下重新计算。
+offer EventHistory
+# K4 实践会消耗条件（时间、算力、注意力），需要线性资源；目前认为与继承目标无直接关系。
+offer LinearResources
+
+Inheritance <- KernelOnlyTrust ReceiverCondition HeldNotRealized SituatedJudgment
+HeldNotRealized <- TrackedHumanAxioms
+SituatedJudgment <- TauIndexedJudgment EventHistory
+
+# K6 约束（PX 0.3 无法表达，只能写成注释）：形式化只能是实践的资源，不能取代实践；
+# 不要把理由和故事填进语法，避免变成填表（Winograd & Flores 的 Coordinator 教训）。

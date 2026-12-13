@@ -1,0 +1,175 @@
+From 5f1066038b3280601eb420a8b156e494d7869dd0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 13:57:49 +0800
+Subject: [PATCH] Let timing data name its own unit and reject a mislabeled
+ source against the binding
+
+Untagged data is still accepted but the run now says the unit was not cross-checked.
+---
+ AGENTS.md                         |  2 +-
+ docs/LESSON-01.md                 |  3 ++-
+ examples/units/mislabeled.ms      |  2 ++
+ examples/units/tagged.s           |  2 ++
+ examples/units/untagged-23-22.txt |  1 +
+ src/binding.rs                    | 38 +++++++++++++++++++++++++++++--
+ tests/units.rs                    | 23 ++++++++++++++++++-
+ 7 files changed, 66 insertions(+), 5 deletions(-)
+ create mode 100644 examples/units/mislabeled.ms
+ create mode 100644 examples/units/tagged.s
+ create mode 100644 examples/units/untagged-23-22.txt
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 65db307..cee75cd 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -12,7 +12,7 @@
+ 
+ ## 下一次可独立验证的工作
+ 
+-换工具的第一轮实验已完成，见[第一课](docs/LESSON-01.md)。目前 run 使用内置工具，rebuild 保留用于对照。下一轮考察数据来源及单位能否独立核对，先构造声明一致但来源误标的反例。真实输入单位未知时应保留未知。不要把样例专用逻辑写进可达性算法。
++换工具的第一轮实验已完成，见[第一课](docs/LESSON-01.md)。目前 run 使用内置工具，rebuild 保留用于对照。数据文件现在可自带 `unit` 首行，与绑定交叉核对（见 [第一课](docs/LESSON-01.md) 末节）；没有首行的数据仍只能信绑定。下一步是让真实采集环节写出这一行，并测试两处同时写错的情形。真实输入单位未知时应保留未知。不要把样例专用逻辑写进可达性算法。
+ 
+ 接手测试应换一个此前没有参与的人或 Agent，另给一组计时，记录准备、补充解释和返工时间。新结果必须单独保存，保留原始对照。若用户指定了别的目标，以最新目标为准。
+ 
+diff --git a/docs/LESSON-01.md b/docs/LESSON-01.md
+index 27d3213..c0b723c 100644
+--- a/docs/LESSON-01.md
++++ b/docs/LESSON-01.md
+@@ -51,6 +51,7 @@ cargo run --offline --quiet -- run examples/handoff.px examples/rebuild.proof.px
+ 
+ ## 这一课不能推出什么
+ 
+-- 数据文件里只有数值，绑定是人给的。若真实单位和绑定一起写错，程序不能凭两个数恢复真相。校准只覆盖两个已知输入，也不能保证任意工具正确。
++- 数据文件可以在首行写 `unit s` 或 `unit ms`（见 [tagged.s](../examples/units/tagged.s)）。这是数据记录者的声明，与绑定里使用者的声明相互独立，不一致时 run 拒绝（[mislabeled.ms](../examples/units/mislabeled.ms) 配 ms 绑定）。没有首行的旧文件仍按绑定解读，标准错误流会写“未核对”。[untagged-23-22.txt](../examples/units/untagged-23-22.txt) 若实为秒，配 ms 绑定会被照单全收。首行本身也只是一句声明，两处同时写错照样通过。
++- 数据文件里的数值本身不含单位，绑定是人给的。若真实单位和绑定一起写错，程序不能凭两个数恢复真相。校准只覆盖两个已知输入，也不能保证任意工具正确。
+ - 本次按行比较产物文本，不推断规则或人的愿望是否改变。问题树与旧记录相同，也许四种候选本身就没包含人的新要求。
+ - [运行器](../src/binding.rs) 根据[检查器](../src/proof.rs)返回的已核对步骤调用内置工具。目前只支持这两条生成和提问规则，直接交表的推导可检查但尚不可由 run 执行。没有任意脚本执行或通用单位类型系统。
+diff --git a/examples/units/mislabeled.ms b/examples/units/mislabeled.ms
+new file mode 100644
+index 0000000..544874d
+--- /dev/null
++++ b/examples/units/mislabeled.ms
+@@ -0,0 +1,2 @@
++unit s
++23 22
+diff --git a/examples/units/tagged.s b/examples/units/tagged.s
+new file mode 100644
+index 0000000..3907684
+--- /dev/null
++++ b/examples/units/tagged.s
+@@ -0,0 +1,2 @@
++unit s
++22.567 21.689
+diff --git a/examples/units/untagged-23-22.txt b/examples/units/untagged-23-22.txt
+new file mode 100644
+index 0000000..e3d907c
+--- /dev/null
++++ b/examples/units/untagged-23-22.txt
+@@ -0,0 +1 @@
++23 22
+diff --git a/src/binding.rs b/src/binding.rs
+index dd4058f..e661fa7 100644
+--- a/src/binding.rs
++++ b/src/binding.rs
+@@ -54,6 +54,24 @@ fn normalize(unit: &str, x: &str) -> Result<u64, String> {
+         .ok_or_else(|| format!("Timing 输入无效，单位 {unit}，精度限于整毫秒"))
+ }
+ 
++// A data file may open with `unit ms` or `unit s`. That is the data's own claim,
++// written where the numbers were recorded, separate from the binding's claim.
++fn split_unit(text: &str) -> Result<(Option<&str>, &str), String> {
++    let (head, rest) = text.split_once('\n').unwrap_or((text, ""));
++    match head.split('#').next().unwrap().split_whitespace().collect::<Vec<_>>().as_slice() {
++        ["unit", u @ ("ms" | "s")] => Ok((Some(u), rest)),
++        ["unit", ..] => Err("数据首行 unit 只接受 ms 或 s".into()),
++        _ => Ok((None, text)),
++    }
++}
++
++pub(super) fn unit_note(unit: &str, data: &str) -> String {
++    match split_unit(data) {
++        Ok((Some(_), _)) => format!("单位：数据自带标注与绑定一致（{unit}）"),
++        _ => format!("单位：数据未标注，按绑定声明的 {unit} 解读，未核对"),
++    }
++}
++
+ fn measure(unit: &str, tool: &str, text: &str) -> Result<[u64; 2], String> {
+     let expected = match tool {
+         "milliseconds" | "faulty_demo" => "ms",
+@@ -75,7 +93,11 @@ fn measure(unit: &str, tool: &str, text: &str) -> Result<[u64; 2], String> {
+     if observed != expected_ms {
+         return Err(format!("Generator 校准失败：输入 {probe} {unit}，应得到 {expected_ms:?} ms，实际得到 {observed:?} ms"));
+     }
+-    convert(unit, tool, text)
++    let (tag, body) = split_unit(text)?;
++    if let Some(t) = tag.filter(|t| *t != unit) {
++        return Err(format!("单位冲突：数据自称 {t}，绑定声明 {unit}"));
++    }
++    convert(unit, tool, body)
+ }
+ 
+ fn convert(unit: &str, tool: &str, text: &str) -> Result<[u64; 2], String> {
+@@ -149,7 +171,11 @@ pub(super) fn run(args: &[OsString]) -> Result<bool, String> {
+     if c.goal != "Questions" {
+         return Err("当前只绑定 Questions 实验".into());
+     }
+-    let result = follow(&checked, &read(config)?, &read(input)?)?;
++    let (config, input) = (read(config)?, read(input)?);
++    let result = follow(&checked, &config, &input)?;
++    if let Some(unit) = bindings(&config)?.get("Timing") {
++        eprintln!("{}", unit_note(unit, &input));
++    }
+     let mut same = true;
+     if let Some(path) = baseline {
+         let prior = read(path)?;
+@@ -178,6 +204,14 @@ pub(super) fn run(args: &[OsString]) -> Result<bool, String> {
+ mod tests {
+     use super::*;
+     #[test]
++    fn unit_header() {
++        assert_eq!(split_unit("unit s\n1 2"), Ok((Some("s"), "1 2")));
++        assert_eq!(split_unit("unit ms # why\n1 2").unwrap().0, Some("ms"));
++        assert_eq!(split_unit("1 2"), Ok((None, "1 2")));
++        assert!(split_unit("unit h\n1 2").is_err());
++        assert!(split_unit("unit\n1 2").is_err());
++    }
++    #[test]
+     fn exact_seconds() {
+         for (x, n) in [("1", 1000), ("0.001", 1), ("0.01", 10), ("1.2", 1200)] {
+             assert_eq!(seconds(x), Some(n));
+diff --git a/tests/units.rs b/tests/units.rs
+index 8ddc934..1dd3f92 100644
+--- a/tests/units.rs
++++ b/tests/units.rs
+@@ -55,6 +55,27 @@ fn changed_observation_does_not_change_the_questions() {
+     assert_eq!(lines.next(), baseline.next());
+     assert_eq!(
+         String::from_utf8(r.stderr).unwrap(),
+-        "预测表：与对照不同\n问题树：与对照相同\n"
++        "单位：数据未标注，按绑定声明的 ms 解读，未核对\n预测表：与对照不同\n问题树：与对照相同\n"
+     );
+ }
++
++#[test]
++fn data_that_names_its_unit_is_cross_checked() {
++    let r = run("s", "examples/units/tagged.s");
++    assert_eq!(r.status.code(), Some(0));
++    assert_eq!(r.stdout, include_bytes!("../proof/rust.jsonl"));
++    assert!(String::from_utf8(r.stderr).unwrap().contains("数据自带标注与绑定一致"));
++}
++
++#[test]
++fn mislabeled_source_is_rejected_only_when_the_data_names_its_unit() {
++    // The same two numbers: tagged as seconds they conflict with an ms binding.
++    let r = run("ms", "examples/units/mislabeled.ms");
++    assert_eq!(r.status.code(), Some(1));
++    assert!(r.stdout.is_empty());
++    assert!(String::from_utf8(r.stderr).unwrap().contains("单位冲突：数据自称 s，绑定声明 ms"));
++    // Untagged, nothing can contradict the binding. It is accepted and says so.
++    let r = run("ms", "examples/units/untagged-23-22.txt");
++    assert_eq!(r.status.code(), Some(2));
++    assert!(String::from_utf8(r.stderr).unwrap().contains("未核对"));
++}
+-- 
+2.43.0
+

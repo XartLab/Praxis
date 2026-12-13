@@ -1,0 +1,212 @@
+From 38611390ece5f3328d940feffa8f1b78513256c6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 13:59:20 +0800
+Subject: [PATCH] Keep asking when candidates are provably equivalent: mark
+ indistinguishable leaves instead of refusing slow gates
+
+---
+ docs/HANDOFF.md | 11 +++++++-
+ src/binding.rs  |  3 +-
+ src/handoff.rs  | 73 ++++++++++++++++++++++++++++++++++++++++++-------
+ tests/units.rs  | 19 +++++++++++++
+ 4 files changed, 94 insertions(+), 12 deletions(-)
+
+diff --git a/docs/HANDOFF.md b/docs/HANDOFF.md
+index cd7d202..4b7d717 100644
+--- a/docs/HANDOFF.md
++++ b/docs/HANDOFF.md
+@@ -10,10 +10,19 @@
+ | 哪几样东西必须一起给 | offer 与 want | [alternatives](../src/main.rs) 枚举无冗余组合 | 如果只给 Timing 也能推到 Questions，推导有误 |
+ | 是否真有可读的计时记录 | [timing.ms](../examples/timing.ms) 的两个正整数，单位毫秒 | [rebuild](../src/handoff.rs) 打开文件并解析 | 移走文件或写入 seconds，必须失败且不能输出成功产物 |
+ | 用什么生成预测表 | Predictions ← Timing Generator | [generate、vote](../src/handoff.rs) 生成情境，分别计算四条规则的回答 | 把改前计时换为 20000，题库应出现 20000→21000 |
+-| 用什么生成问题树 | Questions ← Predictions Ask | [ask](../src/handoff.rs) 枚举可区分候选的问题，选最坏提问次数最小的树 | 只保留 22567 这一条基线，四种解释无法分开 |
++| 用什么生成问题树 | Questions ← Predictions Ask | [ask](../src/handoff.rs) 枚举可区分候选的问题，选最坏提问次数最小的树 | 只保留 22567 这一条基线，问题树出现 indistinguishable 叶子，不再假装分开 |
+ | 如何知道复建是否成功 | [本次两行输出](../proof/rust.jsonl) | [独立对照测试](../tests/handoff.rs) 等生成进程退出后读取旧记录 | 两行必须分别与旧表、旧树的 value 字节相同 |
+ | 交接有没有给人省事 | 尚无测量 | 人记录准备、解释与返工时间 | 若总投入上升，重建成功也不足以支持省事的结论 |
+ 
++## 改前读数超过 54545 毫秒时
++
++更早的版本在改前读数不小于 54546 毫秒时拒绝出题（rebuild 报“候选无法完全区分”，run 报“无法区分全部规则”），包括 [WHY](WHY.md) 里设想的 61 秒场景。手算原因：此时 10% 的上限不低于 60 秒，“最多慢 10% 且最多一分钟”与“最多一分钟”对任何改后读数回答都相同。现在 ask 保留它们在同一片叶子里，标为 indistinguishable，并向标准错误流提示。其余候选照常分开。
++
++    echo "61000 61000" > slow.ms
++    cargo run --offline --quiet -- run examples/handoff.px examples/rebuild.proof.px examples/units/ms.px slow.ms
++
++测试 `unresolved_groups_match_brute_force` 用逐个改后读数穷举的办法独立核对叶子分组。它核对的是已声明的四条候选规则和固定的两条模拟基线，不是人的真实要求。这个改动没有让提问工具学到新规则，只是不再因一对等价候选而丢掉其余结论。
++
+ ## 自己手算一次
+ 
+ 假定你要求门禁同时满足“最多慢 10%”和“最多一分钟”。下列问题都只是假设。
+diff --git a/src/binding.rs b/src/binding.rs
+index dd4058f..d95c624 100644
+--- a/src/binding.rs
++++ b/src/binding.rs
+@@ -122,7 +122,7 @@ pub(super) fn follow(
+                     return Err("未注册的 Ask".into());
+                 }
+                 let (_, _, t) = rows.as_ref().ok_or("当前运行器需要现场生成 Predictions")?;
+-                let (_, tree) = handoff::ask(t, &[0, 1, 2, 3]).ok_or("无法区分全部规则")?;
++                let (_, tree) = handoff::ask(t, &[0, 1, 2, 3]);
+                 answers = Some(format!(r#"{{"synthetic":true,"tree":{tree},"unit":"ms"}}"#));
+             }
+             _ => return Err(format!("没有实现规则 {out} <- {inputs:?}")),
+@@ -171,6 +171,7 @@ pub(super) fn run(args: &[OsString]) -> Result<bool, String> {
+         }
+     }
+     println!("{}\n{}", result[0], result[1]);
++    handoff::warn_unresolved(&result[1]);
+     Ok(same)
+ }
+ 
+diff --git a/src/handoff.rs b/src/handoff.rs
+index 6981859..ec547fa 100644
+--- a/src/handoff.rs
++++ b/src/handoff.rs
+@@ -59,16 +59,17 @@ pub(crate) fn predictions(b: u64, a: u64, t: &Table) -> String {
+     )
+ }
+ 
+-// Search all separating probes; minimize the longest answer path.
+-pub(crate) fn ask(table: &Table, ids: &[usize]) -> Option<(usize, String)> {
++// Search all separating probes; minimize the longest answer path. Candidates that no
++// probe separates stay together in one leaf marked "indistinguishable", never a guess.
++pub(crate) fn ask(table: &Table, ids: &[usize]) -> (usize, String) {
+     if let &[id] = ids {
+-        return Some((
++        return (
+             0,
+             format!(
+                 r#"{{"depth":0,"possible":["{}"],"state":"one_remaining"}}"#,
+                 MODELS[id]
+             ),
+-        ));
++        );
+     }
+     let mut best = None;
+     for (key, row) in table {
+@@ -76,9 +77,7 @@ pub(crate) fn ask(table: &Table, ids: &[usize]) -> Option<(usize, String)> {
+         if yes.is_empty() || no.is_empty() {
+             continue;
+         }
+-        let (Some((y, left)), Some((n, right))) = (ask(table, &yes), ask(table, &no)) else {
+-            continue;
+-        };
++        let ((y, left), (n, right)) = (ask(table, &yes), ask(table, &no));
+         let depth = 1 + y.max(n);
+         if best.as_ref().is_some_and(|(d, _)| *d <= depth) {
+             continue;
+@@ -86,7 +85,24 @@ pub(crate) fn ask(table: &Table, ids: &[usize]) -> Option<(usize, String)> {
+         let json = format!(r#"{{"depth":{depth},"no":{right},"question":"{key}","yes":{left}}}"#);
+         best = Some((depth, json));
+     }
+-    best
++    best.unwrap_or_else(|| {
++        let names: Vec<_> = ids.iter().map(|&i| format!(r#""{}""#, MODELS[i])).collect();
++        (
++            0,
++            format!(
++                r#"{{"depth":0,"possible":[{}],"state":"indistinguishable"}}"#,
++                names.join(",")
++            ),
++        )
++    })
++}
++
++pub(crate) const UNRESOLVED: &str = r#""state":"indistinguishable""#;
++
++pub(crate) fn warn_unresolved(tree: &str) {
++    if tree.contains(UNRESOLVED) {
++        eprintln!("注意：问题树含 indistinguishable 叶子。其中的候选在所生成的全部情境上回答相同，这组问题无法区分它们");
++    }
+ }
+ 
+ pub(super) fn rebuild(c: &Case, path: &OsStr) -> Result<bool, String> {
+@@ -123,9 +139,10 @@ pub(super) fn rebuild(c: &Case, path: &OsStr) -> Result<bool, String> {
+         return Err(bad.into());
+     }
+     let table = generate(b);
+-    let (_, tree) = ask(&table, &[0, 1, 2, 3]).ok_or("候选无法完全区分")?;
++    let (_, tree) = ask(&table, &[0, 1, 2, 3]);
+     println!("{}", predictions(b, a, &table));
+     println!(r#"{{"synthetic":true,"tree":{tree},"unit":"ms"}}"#);
++    warn_unresolved(&tree);
+     Ok(true)
+ }
+ 
+@@ -139,10 +156,46 @@ mod tests {
+         assert_eq!(vote(20000, 22000), [true, true, true, false]);
+         assert_eq!(vote(20000, 22001), [false, true, false, false]);
+     }
++    // Groups of candidates left together in "indistinguishable" leaves.
++    fn groups(tree: &str) -> Vec<Vec<String>> {
++        tree.split(r#""possible":["#)
++            .skip(1)
++            .filter_map(|rest| {
++                let (names, tail) = rest.split_once(']')?;
++                tail.starts_with(&format!(",{UNRESOLVED}")).then(|| {
++                    names.split(',').map(|x| x.trim_matches('"').to_string()).collect()
++                })
++            })
++            .collect()
++    }
++
+     #[test]
+     fn indistinguishable() {
+         let mut t = generate(22567);
+         t.retain(|k, _| k.starts_with("22567->"));
+-        assert!(ask(&t, &[0, 1, 2, 3]).is_none());
++        let (_, tree) = ask(&t, &[0, 1, 2, 3]);
++        assert!(!groups(&tree).is_empty());
++    }
++
++    // Independent oracle: compare candidates over every `after` value, not the table.
++    #[test]
++    fn unresolved_groups_match_brute_force() {
++        let mut bs: Vec<u64> = (1..=300).chain([22567, 54544, 54545, 54546, 54547, 59000]).collect();
++        bs.extend((1000..130000).step_by(997).chain([60000, 61000, 66000, 130000]));
++        for b in bs {
++            let (_, tree) = ask(&generate(b), &[0, 1, 2, 3]);
++            let mut expected: Vec<Vec<String>> = vec![];
++            for i in 0..4 {
++                for j in i + 1..4 {
++                    let same = [b, 59000, 61000].iter().all(|&base| {
++                        (0..=3 * base.max(61000)).all(|a| vote(base, a)[i] == vote(base, a)[j])
++                    });
++                    if same {
++                        expected.push(vec![MODELS[i].into(), MODELS[j].into()]);
++                    }
++                }
++            }
++            assert_eq!(groups(&tree), expected, "before={b}");
++        }
+     }
+ }
+diff --git a/tests/units.rs b/tests/units.rs
+index 8ddc934..5e0d817 100644
+--- a/tests/units.rs
++++ b/tests/units.rs
+@@ -58,3 +58,22 @@ fn changed_observation_does_not_change_the_questions() {
+         "预测表：与对照不同\n问题树：与对照相同\n"
+     );
+ }
++
++#[test]
++fn slow_gate_keeps_asking_and_names_what_it_cannot_separate() {
++    let dir = std::env::temp_dir().join(format!("praxis-slow-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let input = dir.join("slow.ms");
++    std::fs::write(&input, "61000 61000").unwrap();
++    let r = run("ms", input.to_str().unwrap());
++    let out = String::from_utf8(r.stdout).unwrap();
++    let err = String::from_utf8(r.stderr).unwrap();
++    assert_eq!(r.status.code(), Some(2), "{err}");
++    let tree = out.lines().nth(1).unwrap();
++    assert!(tree.contains(r#""possible":["both","minute"],"state":"indistinguishable""#));
++    for kept in ["relative", "strict"] {
++        assert!(tree.contains(&format!(r#""possible":["{kept}"],"state":"one_remaining""#)));
++    }
++    assert!(err.contains("indistinguishable"));
++    std::fs::remove_dir_all(dir).unwrap();
++}
+-- 
+2.43.0
+

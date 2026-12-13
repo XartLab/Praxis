@@ -1,0 +1,321 @@
+From cbd6fae3d19be38bf18b1b85f6d589cf5b7f7492 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 13:58:01 +0800
+Subject: [PATCH] Let timing data state its own unit and cross-check it against
+ the binding
+
+---
+ REPORT.md                   | 116 ++++++++++++++++++++++++++++++++++++
+ docs/LESSON-01.md           |   6 ++
+ examples/units/declared.ms  |   2 +
+ examples/units/declared.s   |   2 +
+ examples/units/mislabeled.s |   2 +
+ src/binding.rs              |  34 ++++++++++-
+ tests/units.rs              |  45 +++++++++++++-
+ 7 files changed, 205 insertions(+), 2 deletions(-)
+ create mode 100644 REPORT.md
+ create mode 100644 examples/units/declared.ms
+ create mode 100644 examples/units/declared.s
+ create mode 100644 examples/units/mislabeled.s
+
+diff --git a/REPORT.md b/REPORT.md
+new file mode 100644
+index 0000000..5576b70
+--- /dev/null
++++ b/REPORT.md
+@@ -0,0 +1,116 @@
++## 处境
++
++读过 README、AGENTS、docs 全部文件、src 五个 Rust 文件、全部测试和样例，以及 git 历史（8 个提交）。以下“能做”的部分我都实际运行过。
++
++**能做**
++- `cargo test --offline`：改动前 13 个单元测试和 3 个集成测试文件全部通过，约 20 秒，其中大部分是编译。
++- PX 是一种很小的声明语言：`have`、`offer`、`want`、`X <- A B`。`cargo run -- file.px` 枚举“无冗余的补充方案”。`check 规格 推导` 核对一份指定推导，只信规格。
++- `rebuild` 和 `run` 用内置工具，从计时数据重建预测表和问题树，并与 `proof/rust.jsonl` 逐字节对照。`run` 还支持毫秒和秒两种单位的绑定，并有单位冲突和换算校准的检查。
++
++**不能做**
++- 项目愿望是让生产能力能被另一个主体检验、继承、再用于新实践，目前只在一个合成的“门禁规则”案例上做到“声明可达”和“同一样本复建”。
++- `run` 只认两条写死的规则（`Predictions <- Timing Generator`、`Questions <- Predictions Ask`）。文档自己承认这一点。
++- 没有任何独立接手者、没有任何耗时测量。文档如实写“未测量”。
++- 仓库没有 CI。网页试验台（`web/`）在这台机器上无法构建，原因是没装 wasm32 目标，见“仍未验证的”。
++- 根目录还有旧的 Python 文件（kernel.py、demo.py、test_kernel.py）。AGENTS.md 说它们仅供追溯。
++
++## 发现的问题
++
++### 1. 数据没有自带单位。绑定和数据一起“声明一致”却标错单位时，结果要么静默错误，要么因无关原因失败
++
++AGENTS.md 把这个列为下一轮实验。
++
++复现命令（均在仓库根目录，改动前的二进制，即 `git stash` 之前的 HEAD 行为）：
++
++```sh
++printf '22 21\n' > /tmp/t1.txt        # 这批读数其实是秒
++cargo run --offline --quiet -- run examples/handoff.px examples/rebuild.proof.px examples/units/ms.px /tmp/t1.txt; echo "exit=$?"
++cargo run --offline --quiet -- run examples/handoff.px examples/rebuild.proof.px examples/units/s.px examples/timing.ms; echo "exit=$?"
++printf '1500 1400\n' > /tmp/t2.txt    # 其实是毫秒
++cargo run --offline --quiet -- run examples/handoff.px examples/rebuild.proof.px examples/units/s.px /tmp/t2.txt; echo "exit=$?"
++```
++
++实际输出：
++- 第一条：退出码 0，标准输出是 `{"historical":{"after":21,"before":22,...` 和 `"question":"22->1000"` 的问题树。22 秒被当成 22 毫秒，没有任何提示。
++- 第二条（把毫秒文件 22567 21689 当秒）：只输出 `无法区分全部规则`，退出码 1。
++- 第三条（1500 1400 毫秒当秒）：同样只输出 `无法区分全部规则`，退出码 1。
++
++第二、三条之所以失败，是因为 22567000 毫秒这样的情境恰好使四条规则的问题无法区分。这是巧合，不是检出了单位错误，报错文字也指向错误的原因。
++
++为什么值得解决：这正是继承者最容易踩的坑。他拿到别人留下的数据，不知道绑定是不是对的。放量级相近的数据时，错误结果看起来完全正常。
++
++### 2. 规格可以扩展，但执行不能。推导通过检查不代表能运行
++
++```sh
++{ cat examples/handoff.px; echo "Report <- Questions"; } | sed 's/want Questions/want Report/' > /tmp/g/ext.px
++printf 'assume Timing\nassume Generator\nderive Predictions from Timing Generator\nderive Questions from Predictions Ask\nderive Report from Questions\n' > /tmp/g/ext.proof.px
++cargo run --offline --quiet -- check /tmp/g/ext.px /tmp/g/ext.proof.px; echo "exit=$?"
++cargo run --offline --quiet -- run /tmp/g/ext.px /tmp/g/ext.proof.px examples/units/ms.px examples/timing.ms; echo "exit=$?"
++```
++
++实际输出：`Report 在声明条件下可推出（未执行）`、`依赖的已有条件 Ask`、`尚需假定 Generator, Timing`，退出码 0。`run` 输出 `当前只绑定 Questions 实验`，退出码 1。此外，`run` 用 `examples/direct.proof.px`（直接交预测表）会报“绑定与推导不符”。
++
++为什么值得解决：继承后“继续用于新实践”需要能给新规则绑定新工具。现在每加一条能力都要改 Rust 源码。这是最大的结构性缺口，但需要设计决定，所以没有顺手动它。
++
++### 3. 规格没有被固定，检查只对传入的规格负责
++
++```sh
++mkdir -p /tmp/g && { cat examples/grasp/resume.px; echo "ResumedThisCase <- MapShown CorrectLocationObserved"; } > /tmp/g/loose.px
++cargo run --offline --quiet -- check /tmp/g/loose.px examples/grasp/shortcut.proof.px; echo "exit=$?"
++```
++
++实际输出：`ResumedThisCase 在声明条件下可推出（未执行）`、`依赖的已有条件 CorrectLocationObserved, MapShown`、`尚需假定 无`，退出码 0。docs/GRASP.md 自己写了这一点，只有一份回归测试守着。这是已知的信任边界，我没有改动，但接手者应该知道，规格与推导由同一人改写时，检查器没有办法发现。
++
++### 4. 小项（均已运行确认）
++- `node web/build.mjs` 在这里失败：`open 'target/Praxis.html'`。原因是没装 wasm32-unknown-unknown，且 Node 是 22，文档要求 24。仓库没有 CI 兜底。
++- 正式工具表里留了 `faulty_demo`（故意放大 1000 倍的演示工具）。
++
++## 我推进的一步
++
++选了问题 1：让数据能自带单位，并与绑定对照。
++
++**改了什么**
++- `src/binding.rs`：新增 `declared_unit`。数据文件可含一行 `unit ms` 或 `unit s`。
++  - 与绑定的 Timing 单位不同则拒绝：`来源单位冲突：数据自带 s，绑定声明 ms`，退出码 1，标准输出为空。
++  - 单位值无效（如 `unit minutes`）、重复或缺值，同样拒绝。
++  - 数据没有这一行时，行为与产物不变，只在标准错误流多写一行 `单位来源：数据未自带单位，仅凭绑定声明，未独立核对`，把“未知”保留下来。
++  - `follow` 的签名没变，所以 `web.rs` 不用改。
++- 新增样例：`examples/units/declared.ms`、`declared.s`、`mislabeled.s`。
++- `tests/units.rs`：新增 2 个测试。原有 `changed_observation...` 里对标准错误流的整串断言，加上了新的“单位来源”一行，这是对旧测试的有意修改。
++- `docs/LESSON-01.md`：补了一节，并写明局限。
++
++**验证（实际运行）**
++```sh
++cargo run --offline --quiet -- run examples/handoff.px examples/rebuild.proof.px examples/units/ms.px examples/units/mislabeled.s   # 退出 1，stdout 0 字节
++cargo run --offline --quiet -- run examples/handoff.px examples/rebuild.proof.px examples/units/ms.px examples/units/declared.ms    # 退出 0，stdout 1106 字节
++cargo test --offline
++```
++- 带声明的两份数据产物与 `proof/rust.jsonl` 完全一致（测试里逐字节断言）。
++- 全部测试通过：13 个单元测试、grasp 1 个、handoff 1 个、units 5 个，共 20 个。
++- 变异检查：把单位对照改成永不触发，`data_that_states_its_unit_is_cross_checked_against_the_binding` 失败，其余仍通过，然后恢复源码，全部再通过。
++
++**这一步没有解决的**
++- 数据没写 `unit` 时，`printf '22 21\n'` 当毫秒仍然静默通过，只多了一行标准错误提示。
++- 数据和它的单位声明可以一起写错。这只是把声明责任移到离仪器更近的一方，不是对读数真实性的验证。
++- 问题 2、3 没有动。
++
++## 仍未验证的
++
++- 网页试验台：没有构建成功，改动后的浏览器行为没有测。`follow` 里的单位对照理论上同样生效，但页面端没有显示新提示，也没有测试覆盖。
++- 第一课等文档里的“人的总投入是否减少”，没有任何数据，我也没有测。
++- 问题 1 中第二、三条失败的真实原因，是我从输出和 `generate` 的逻辑推断的，没有单独断点验证。
++- Windows 发行包（docs/MVP.md 里的 cli 目录）仓库里没有，没验证。
++- 我没有找独立接手者，也没有计时。
++
++## 如果有人可问，我会问的问题
++
++1. 发起人想要的“另一个主体”具体是谁：另一个 Agent、另一个人，还是同一个人换了工具？这决定“检验”的标准。
++2. 下一个真实案例是什么？现在唯一的案例是合成的门禁规则，不能确定设计是否在泛化。
++3. 数据里的单位应该由谁写：采集工具、人，还是绑定？我选了“数据自带，绑定对照”，不知这是否符合实际流程。
++4. 问题 2 的方向：是在 PX 里声明工具签名（输入单位、校准样例），还是把工具留在 Rust 里按注册表绑定？AGENTS.md 说“不执行任意命令”，那么扩展能力的合法途径是什么？
++5. `faulty_demo` 为何放在正式注册表里而不是测试里？
++6. 原作者看到过网页试验台跑通吗？Node 24、wasm 目标这套构建环境是什么？
++
++## 工具调用次数（估计）
++
++约 17 次。
+diff --git a/docs/LESSON-01.md b/docs/LESSON-01.md
+index 27d3213..c1f6fff 100644
+--- a/docs/LESSON-01.md
++++ b/docs/LESSON-01.md
+@@ -54,3 +54,9 @@ cargo run --offline --quiet -- run examples/handoff.px examples/rebuild.proof.px
+ - 数据文件里只有数值，绑定是人给的。若真实单位和绑定一起写错，程序不能凭两个数恢复真相。校准只覆盖两个已知输入，也不能保证任意工具正确。
+ - 本次按行比较产物文本，不推断规则或人的愿望是否改变。问题树与旧记录相同，也许四种候选本身就没包含人的新要求。
+ - [运行器](../src/binding.rs) 根据[检查器](../src/proof.rs)返回的已核对步骤调用内置工具。目前只支持这两条生成和提问规则，直接交表的推导可检查但尚不可由 run 执行。没有任意脚本执行或通用单位类型系统。
++
++## 数据自带单位（后补）
++
++数据文件可以加一行 `unit ms` 或 `unit s`，例如 [declared.s](../examples/units/declared.s)。运行器把它与绑定里的 Timing 单位对照，不一致就拒绝，且不输出产物。[mislabeled.s](../examples/units/mislabeled.s) 声明自己是秒，配上毫秒绑定，在这之前会被当作 22 毫秒静默跑完。
++
++数据没有这一行时照旧运行，产物不变，但标准错误流会写明“数据未自带单位，仅凭绑定声明，未独立核对”。数据和它的声明可能一起写错，这一行只把责任移到离仪器更近的一方，不能证明读数真实。网页试验台共用同一段检查，但没有在浏览器里实测。
+diff --git a/examples/units/declared.ms b/examples/units/declared.ms
+new file mode 100644
+index 0000000..e54ef06
+--- /dev/null
++++ b/examples/units/declared.ms
+@@ -0,0 +1,2 @@
++unit ms
++22567 21689
+diff --git a/examples/units/declared.s b/examples/units/declared.s
+new file mode 100644
+index 0000000..3907684
+--- /dev/null
++++ b/examples/units/declared.s
+@@ -0,0 +1,2 @@
++unit s
++22.567 21.689
+diff --git a/examples/units/mislabeled.s b/examples/units/mislabeled.s
+new file mode 100644
+index 0000000..da55945
+--- /dev/null
++++ b/examples/units/mislabeled.s
+@@ -0,0 +1,2 @@
++unit s
++22 21
+diff --git a/src/binding.rs b/src/binding.rs
+index dd4058f..6d95654 100644
+--- a/src/binding.rs
++++ b/src/binding.rs
+@@ -93,12 +93,36 @@ fn convert(unit: &str, tool: &str, text: &str) -> Result<[u64; 2], String> {
+     Ok(actual)
+ }
+ 
++// A data file may state its own unit on a line `unit ms` or `unit s`. Absent means unknown.
++fn declared_unit(data: &str) -> Result<(Option<&str>, String), String> {
++    let mut unit = None;
++    let mut body = Vec::new();
++    for line in data.lines() {
++        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
++            ["unit", u] if matches!(*u, "ms" | "s") && unit.is_none() => unit = Some(*u),
++            ["unit", ..] => {
++                return Err("数据自带的单位声明无效或重复，只接受一行 unit ms 或 unit s".into())
++            }
++            _ => body.push(line),
++        }
++    }
++    Ok((unit, body.join("\n")))
++}
++
+ pub(super) fn follow(
+     support: &proof::Support,
+     config: &str,
+     data: &str,
+ ) -> Result<[String; 2], String> {
+     let map = bindings(config)?;
++    let (stated, data) = declared_unit(data)?;
++    if let Some(u) = stated.filter(|u| Some(u) != map.get("Timing")) {
++        return Err(format!(
++            "来源单位冲突：数据自带 {u}，绑定声明 {}",
++            map.get("Timing").unwrap_or(&"无")
++        ));
++    }
++    let data = data.as_str();
+     let required: Set = support.given.union(&support.assumed).cloned().collect();
+     let supplied: Set = map.keys().map(|x| x.to_string()).collect();
+     if required != supplied {
+@@ -149,7 +173,15 @@ pub(super) fn run(args: &[OsString]) -> Result<bool, String> {
+     if c.goal != "Questions" {
+         return Err("当前只绑定 Questions 实验".into());
+     }
+-    let result = follow(&checked, &read(config)?, &read(input)?)?;
++    let data = read(input)?;
++    let result = follow(&checked, &read(config)?, &data)?;
++    eprintln!(
++        "单位来源：{}",
++        match declared_unit(&data)?.0 {
++            Some(u) => format!("数据自带 {u}，与绑定一致"),
++            None => "数据未自带单位，仅凭绑定声明，未独立核对".into(),
++        }
++    );
+     let mut same = true;
+     if let Some(path) = baseline {
+         let prior = read(path)?;
+diff --git a/tests/units.rs b/tests/units.rs
+index 8ddc934..5339bc5 100644
+--- a/tests/units.rs
++++ b/tests/units.rs
+@@ -55,6 +55,49 @@ fn changed_observation_does_not_change_the_questions() {
+     assert_eq!(lines.next(), baseline.next());
+     assert_eq!(
+         String::from_utf8(r.stderr).unwrap(),
+-        "预测表：与对照不同\n问题树：与对照相同\n"
++        "单位来源：数据未自带单位，仅凭绑定声明，未独立核对\n预测表：与对照不同\n问题树：与对照相同\n"
+     );
+ }
++
++#[test]
++fn data_that_states_its_unit_is_cross_checked_against_the_binding() {
++    for (binding, path) in [
++        ("ms", "examples/units/declared.ms"),
++        ("s", "examples/units/declared.s"),
++    ] {
++        let r = run(binding, path);
++        assert_eq!(r.status.code(), Some(0));
++        assert_eq!(r.stdout, include_bytes!("../proof/rust.jsonl"));
++        assert!(String::from_utf8(r.stderr)
++            .unwrap()
++            .contains(&format!("数据自带 {binding}，与绑定一致")));
++    }
++    // Declarations agree with each other, but the data says its numbers are seconds.
++    let r = run("ms", "examples/units/mislabeled.s");
++    assert_eq!(r.status.code(), Some(1));
++    assert!(r.stdout.is_empty());
++    assert!(String::from_utf8(r.stderr)
++        .unwrap()
++        .contains("来源单位冲突"));
++}
++
++#[test]
++fn malformed_unit_line_is_rejected() {
++    let dir = std::env::temp_dir().join(format!("praxis-unit-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    for (i, text) in [
++        "unit minutes\n1 2",
++        "unit ms\nunit ms\n1000 2000",
++        "unit\n1000 2000",
++    ]
++    .iter()
++    .enumerate()
++    {
++        let f = dir.join(format!("{i}.txt"));
++        std::fs::write(&f, text).unwrap();
++        let r = run("ms", f.to_str().unwrap());
++        assert_eq!(r.status.code(), Some(1), "{text}");
++        assert!(r.stdout.is_empty());
++    }
++    std::fs::remove_dir_all(dir).unwrap();
++}
+-- 
+2.43.0
+
+From c4dc0def4e2c6430c4d4b6bc755fe72488b5a6bb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 13:58:04 +0800
+Subject: [PATCH] Fix wording in report
+
+---
+ REPORT.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/REPORT.md b/REPORT.md
+index 5576b70..ece226a 100644
+--- a/REPORT.md
++++ b/REPORT.md
+@@ -20,7 +20,7 @@
+ 
+ AGENTS.md 把这个列为下一轮实验。
+ 
+-复现命令（均在仓库根目录，改动前的二进制，即 `git stash` 之前的 HEAD 行为）：
++复现命令（均在仓库根目录，用改动前的代码运行，即提交 5f4b219 的行为）：
+ 
+ ```sh
+ printf '22 21\n' > /tmp/t1.txt        # 这批读数其实是秒
+-- 
+2.43.0
+
