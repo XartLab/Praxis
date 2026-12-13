@@ -1,0 +1,17 @@
+declare High Count Volume Buy Pages R G Direction TotalTen
+have Pages
+have Direction
+have TotalTen
+use R via Pages TotalTen
+offer G
+use High via Pages
+use Count via Pages R
+use Count via Pages G
+use Volume via TotalTen
+use Volume via Pages R
+use Volume via Pages G
+use Buy via Pages R Direction
+use Buy via Pages G Direction
+# TotalTen 指独立同口径分钟总量确认等于 10。无回执，方向可靠。R 与 G 互斥，当前排除 G，切勿同时采纳。
+# R 去掉 P2 前两笔，4 笔、量 10、金额 103、买量 3。G 保留全部，6 笔、量 14、金额 150、买量 4。最高价均为 12。
+# 总量证据撤销时移除 have TotalTen，若无其他证据则两种解释均可能。方向只影响买量。

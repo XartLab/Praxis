@@ -1,0 +1,16 @@
+declare High Count Volume VWAP Pages R G Direction TotalTen TotalFourteen
+have Pages
+have Direction
+offer TotalTen
+offer TotalFourteen
+use R via Pages TotalTen
+use G via Pages TotalFourteen
+use High via Pages
+use Count via Pages R
+use Count via Pages G
+use Volume via Pages R
+use Volume via Pages G
+use VWAP via Pages R
+use VWAP via Pages G
+# TotalTen 和 TotalFourteen 指独立核实的同范围总量，互斥。显示的 10 来自 R 假定，不能用作证据。无回执。
+# R 去掉第二页前两笔，4 笔，量 10，金额 103，VWAP 103/10。G 全留，6 笔，量 14，金额 150，VWAP 75/7。最高均 12，方向无关。
