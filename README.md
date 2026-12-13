@@ -1,6 +1,7 @@
 # Praxis · 人走了，工作还能继续吗？
 
 **[本地试验台 · 两分钟上手](docs/MVP.md)**　用离线网页编辑 PX、核对推导并运行计时样例。
+**[用 PX 查询本项目的工程规格](docs/PROJECT.md)**　从 `cargo run --offline --quiet -- project map` 开始。
 [修改 PX 实现前，查看可选的 AEL 工程检查与四个反例](docs/AEL.md)。运行 PX 本身不需要 AEL。
 
 
