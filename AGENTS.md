@@ -22,6 +22,10 @@
 
 提交前运行 `sh verify.sh`，从 Git 暂存树导出干净目录验收。确认输出树哈希与提交树一致。用 `cargo run --offline -- judge examples/judge.px` 分开核查换读数和换判据。
 
-## 可选的工程检查
+## 工程检查
+
+优先运行 `cargo run --offline --quiet -- project contract <文件>`。工程关系以 project.px 为准，不要手工维护第二份 .ael/system.k。基线和投影更新见 [工程说明](docs/PROJECT.md)，先检查差异再接受。
+
+### 可选的 AEL 对照
 
 修改 PX 实现时，若本机有 AEL 0.2.0，先用 `ael contract <文件>` 查看直接依赖限制和验证位置，改后用 `ael check --strict --depth`。没有 AEL 时可直接阅读 .ael/system.k 并继续 PX 工作。保持 PX 运行路径独立。不要为消除诊断而自动刷新锁文件。可用 `sh verify-ael.sh` 在临时副本中重跑[四个反例](docs/AEL.md)。

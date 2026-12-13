@@ -3,6 +3,8 @@ mod binding;
 mod handoff;
 mod judgment;
 mod labels;
+#[cfg(not(target_arch = "wasm32"))]
+mod project;
 mod proof;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -101,6 +103,10 @@ impl Case {
 
 fn run() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    if args.first().is_some_and(|c| c == "project") {
+        return project::run(&args[1..]);
+    }
     if let [cmd, file] = args.as_slice() {
         if cmd == "judge" {
             println!(

@@ -1,0 +1,52 @@
+# 组件 名称 | 短标题 | 责任
+component language | PX 规格与候选搜索 | 解析 .px 的条件和规则，按集合包含关系给出最小补充方案。main.rs 同时承担 CLI 分派。
+owns language src/main.rs src/labels.rs
+uses language proof timing project
+
+component proof | PX 推导检查器 | 从给定规格独立核对推导，区分已有条件和假定条件。
+owns proof src/proof.rs
+uses proof language
+forbid proof timing proof_before_execution | 检查一份推导时不得借用计时工具的执行结果来补齐前提。
+
+component timing | 计时实验 | 处理计时绑定、单位校准、候选判据、问题树与判定比较。
+owns timing src/binding.rs src/handoff.rs src/judgment.rs
+uses timing language proof
+
+component playground | 离线试验台 | 浏览器通过 WASM 调用同一套 PX 函数。
+owns playground src/web.rs web/build.mjs web/index.html web/test.mjs
+uses playground language proof timing
+
+component project | 工程规格 | 离线查询工程关系和检查文件变化，可选导出 AEL。
+owns project src/project/mod.rs src/project/export.rs
+
+requirement independent_check | 离线核对交接推导 | 接手者能核对指定推导，看到还需假定的条件，无须执行工具或搜索所有替代方案。
+decision proof_before_execution independent_check proof timing | 先核对推导，再运行绑定 | 由调用者传入规格和推导。静态核对只输出依赖，计时实验另行运行。 | 工具本次恰好运行成功，不能说明推导中遗漏的条件已经成立。
+requirement standalone | 独立使用 PX | 没有 AEL 或网络时仍能读取工程规格和核对交接推导。
+decision native_model standalone project | 工程关系只维护一份 | project.px 生成可选的 AEL 规格。 | 两份手写规格可能在演进中给出互相冲突的解释。
+
+# 操作 组件.操作 文件 符号 | 短标题 | 承诺
+operation proof.check src/proof.rs check | 核对指定推导 | 逐步核对规则与已知前提，追溯目标实际依赖。
+satisfies proof.check independent_check
+post proof.check | 给出已有条件与假设，不断言这些假设在现实中成立。
+verify proof.check src/proof.rs#missing_or_forged tests/grasp.rs
+
+operation language.search src/labels.rs Case::alternatives | 计算最小补充集合 | 预算不足时显式返回错误，避免误报没有可行方案。
+verify language.search src/labels.rs#compare_to_exhaustive
+
+operation timing.ask src/handoff.rs ask | 构造判别问题树 | 从题库中选择能区分候选的问题。当前存在无法完全区分时丢弃整棵树的限制。
+verify timing.ask src/handoff.rs#indistinguishable tests/handoff.rs
+
+operation timing.compare src/judgment.rs Judgment::compare | 比较两份判定 | 对比观测和判据，仅按改前毫秒数推断复用条件，不检验问题树是否存在。
+verify timing.compare src/judgment.rs#reuse_depends_on_baseline_not_method_name
+
+operation timing.follow src/binding.rs follow | 运行通过静态核对的计时推导 | 检查绑定与单位，生成预测表和问题树。
+calls timing.follow timing.ask
+verify timing.follow tests/units.rs
+
+operation playground.dispatch src/web.rs dispatch | 分派浏览器请求 | 在 WASM 内调用 PX 搜索、核对、运行及判定。
+calls playground.dispatch language.search proof.check timing.follow
+verify playground.dispatch web/test.mjs
+
+operation project.query src/project/mod.rs run | 查询工程规格 | 从同一份声明回答文件职责、变更影响和验证依据。
+satisfies project.query standalone
+verify project.query tests/project.rs

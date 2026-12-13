@@ -28,6 +28,19 @@
         }
       }
     },
+    "operation.project::query": {
+      "signatures": {
+        "crate::project::run": {
+          "file": "src/project/mod.rs",
+          "signature_hash": "68948de3a9553236d042152b4ffe50543d73973002d4e0aa24d11d481d68e697"
+        }
+      },
+      "verifier_files": {
+        "tests/project.rs": {
+          "content_hash": "afcc063140bae1793089f79110b6eaba511ae83d7e7ee27d9cbcaf4508373f7e"
+        }
+      }
+    },
     "operation.proof::check": {
       "signatures": {
         "crate::proof::check": {
