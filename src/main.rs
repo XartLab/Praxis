@@ -6,6 +6,7 @@ mod labels;
 #[cfg(not(target_arch = "wasm32"))]
 mod project;
 mod proof;
+mod usage;
 #[cfg(target_arch = "wasm32")]
 mod web;
 use std::{collections::BTreeSet, env, fs, process::ExitCode};
@@ -103,6 +104,18 @@ impl Case {
 
 fn run() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [cmd, file, changes @ ..] = args.as_slice() {
+        if cmd == "intervene" {
+            let source = fs::read_to_string(file).map_err(|e| e.to_string())?;
+            let changes = changes
+                .iter()
+                .map(|c| c.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("{}", usage::run(&source, &changes)?);
+            return Ok(true);
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if args.first().is_some_and(|c| c == "project") {
         return project::run(&args[1..]);

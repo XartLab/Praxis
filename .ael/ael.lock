@@ -1,5 +1,21 @@
 {
   "entities": {
+    "operation.language::intervene": {
+      "signatures": {
+        "crate::usage::run": {
+          "file": "src/usage.rs",
+          "signature_hash": "a1e70c6953cffba56e0b8fc2f9e75ac3e59614480a494f7738cb6141cdf473f4"
+        }
+      },
+      "verifier_files": {
+        "examples/tdx.px": {
+          "content_hash": "a689e07028fb567638fc15c83dfcd0bf5777a40248f3229b6f33c2e307434351"
+        },
+        "tests/intervene.rs": {
+          "content_hash": "5b9f2b11d7a0485ee3ce33caef95d4118c0db7beb67c19d0154fb1d6fdf6f197"
+        }
+      }
+    },
     "operation.language::search": {
       "signatures": {
         "crate::labels::Case::alternatives": {
@@ -24,7 +40,7 @@
       },
       "verifier_files": {
         "web/test.mjs": {
-          "content_hash": "343f74450609cf5cd3579a4942e90abefc7f85bf695dc3ec82a2a777c06ae392"
+          "content_hash": "e48bec480e96167cf463200aa0b6dc22f0ef059eeaab152e5ec41db8e390841a"
         }
       }
     },

@@ -90,3 +90,7 @@ compare A C
 [当前实现](../src/judgment.rs) 在声明 method 时只登记一个标记，到 judge 才从观测中取出改前读数，构造 Questions。依赖仍由 Rust 指定。这个比较回答的是“这份产物能否沿用”，没有证明两个方法对所有输入都产生相同结果。将来若允许更换生成器或候选判据集合，就必须把这些依赖也纳入复用检查。
 
 上述例子由 [reuse_depends_on_baseline_not_method_name](../src/judgment.rs) 固定。运行 `cargo test --offline reuse_depends_on_baseline_not_method_name` 可复验。
+
+## 从用途检验工具
+
+[TDX 干预实验](TDX.md) 让同一份分笔同时参与四项活动。调查重复记录时，可以继续找最高价，却暂时无法确认总笔数。每项用途单独承担举证责任。保留独立的数值反例，用来发现规格把无关条件强加给人，或放过本应复核的结果。

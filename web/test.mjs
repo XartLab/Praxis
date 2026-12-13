@@ -28,4 +28,8 @@ for(const [id,input] of [['ms','22567 21689'],['s','22.567 21.689']]){
 for(const id of ['fault','mismatch'])assert.ok(call(2,spec,rebuild,read('examples/units/'+id+'.px'),'22567 21689').startsWith('-'))
 assert.match(call(0,spec.replace('offer Predictions','offer Predicitons')),/^-.*未定义名称 Predicitons/)
 assert.match(call(3,read('examples/judge.px')),/观测相同，τ 变化，问题树可沿用/)
+const tdx=read("examples/tdx.px")
+assert.match(call(4,tdx,"-Seam"),/Volume\t需复核/)
+assert.match(call(4,tdx,"-Seam +MinuteScope"),/\nVolume\t可继续/)
+assert.match(call(4,tdx,"-Sea"),/未持有/)
 console.log('Offline WASM checks passed')

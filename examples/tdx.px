@@ -1,0 +1,19 @@
+# 模拟前提，限于同一批成交记录。只考虑分页重发，另假定没有漏页。
+declare Ticks Coverage Seam Direction Minutes MinuteScope
+declare High Count Volume SignedVolume MinuteTotal
+have Ticks
+have Coverage
+have Seam
+have Direction
+have Minutes
+offer MinuteScope
+
+# 可复用的中间条件
+MinuteTotal <- Minutes MinuteScope
+
+# use 用途 via 输入 [其他前提]，同一用途的多条路径选其一
+use High via Ticks Coverage
+use Count via Ticks Coverage Seam
+use Volume via Ticks Coverage Seam
+use Volume via MinuteTotal
+use SignedVolume via Ticks Coverage Seam Direction

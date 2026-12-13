@@ -21,10 +21,23 @@ details{margin-top:14px}summary{cursor:pointer;color:#0b665b;font-size:14px}foot
 [hidden]{display:none!important}.actions{display:flex;gap:8px;flex-wrap:wrap}label{display:block;font-size:14px;margin:14px 0}select,input{width:100%;margin-top:6px}input{cursor:text}.pair{display:flex;gap:12px}.pair label{flex:1;min-width:0}.pair input{font:18px monospace}table{border-collapse:collapse;width:100%;font-size:14px}th,td{padding:9px 0;text-align:left;border-bottom:1px solid #e6ebe7}th{color:#576966;font-weight:500}
 #matrix{margin:12px 0}#matrix td:last-child{font-weight:bold}#report{margin-top:15px}.ok{color:#13745d}.no{color:#ab501b}
 @media(max-width:790px){.grid{grid-template-columns:1fr}article{padding:16px}header{padding:14px 0}nav{margin:16px 0}.logo small{display:none}nav button{padding:7px 9px}textarea{font-size:13px}}
+
+#three .grid{grid-template-columns:minmax(0,4fr) minmax(0,6fr)}
+#three .choice{display:block;text-align:left;width:100%;padding:12px;margin-top:8px}
+#three .choice[aria-pressed=true]{background:#e3f2eb;border-color:#17705c;color:#095348;font-weight:bold}
+#uses>div{border-top:1px solid #dfe7e2;padding:13px 0}
+#uses b{font-size:16px}
+#uses strong{border-radius:7px;padding:3px 9px;font-size:13px;background:#eef5f0}
+#uses strong.no{background:#fff1df}
+#uses small{display:block;margin-top:4px}
+#three table{width:100%;text-align:right;border-collapse:collapse;font-variant-numeric:tabular-nums}
+#three td,#three th{padding:8px 4px;border-bottom:1px solid #dfe7e2}
+#three td:first-child,#three th:first-child{text-align:left}
+@media(max-width:790px){#three .grid{grid-template-columns:1fr}#three table{font-size:13px}}
 </style>
 <main>
 <header><div class="logo"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#105c50"/><path d="M10 26V10h11a5 5 0 0 1 0 10H10" fill="none" stroke="#fcfff2" stroke-width="3"/><circle cx="24" cy="26" r="3" fill="#cfe877"/></svg>Praxis <small>PX 本地试验台　/　0.3 预览版</small></div><div id="state">正在加载本地内核…</div></header>
-<nav><button id="tab1" class="on">01　推导交接方案</button><button id="tab2">02　运行与对照</button></nav>
+<nav><button id="tab1" class="on">01　推导交接方案</button><button id="tab2">02　运行与对照</button><button id="tab3">03　TDX 用途实验</button></nav>
 <section id="one">
 <h1>原作者离开后，哪些东西必须留下？</h1>
 <p>你手里有提问工具 Ask。想得到问题树 Questions，上游可以交接预测表，或交接计时记录和生成工具。</p>
@@ -62,6 +75,29 @@ details{margin-top:14px}summary{cursor:pointer;color:#0b665b;font-size:14px}foot
 </article></div>
 <p class="hint">数据取自 Grasp #323 的一次历史记录。这里重新计算候选规则的结果，不会重新运行门禁。工具校准不能证明输入数据的实际来源或单位。</p>
 </section>
+
+<section id="three" hidden>
+<h1>分笔可能重复，哪些研究还能继续？</h1>
+<p>同一份 TDX 分笔，两页交界有 8 行完全相同。先假定没有漏页、价格可靠。选择一项变化，观察哪些用途受到影响。</p>
+<div class="grid">
+<article><h2>改变一项依据</h2>
+<button class="choice" data-mode="">基准 · 已确认分页处理正确</button>
+<button class="choice" data-mode="-Seam">① 暂时无法确认重复记录</button>
+<button class="choice" data-mode="-Seam +MinuteScope">② 仍有重复疑问，补入同口径分钟量</button>
+<button class="choice" data-mode="-Direction">对照 · 仅撤掉买卖方向依据</button>
+<button class="choice" data-mode="-Coverage">对照 · 仅撤掉无漏页依据</button>
+<p class="hint" style="margin:15px 0 0">每个场景都从基准重新计算。② 额外假定分钟量独立、覆盖完整，且与研究时段和成交口径相同。</p>
+</article>
+<article><div class="row"><h2>按用途看结果</h2><small id="impact"></small></div>
+<div id="uses" aria-live="polite"></div><div class="note" id="interpret"></div></article>
+</div>
+<article><h2>用两种可能的成交历史，检验这份规格</h2>
+<p class="hint">合成算例。只考虑交界的 8 行是否来自重发。两种解释都能产生相同的两页记录。</p>
+<table><thead><tr><th>解释</th><th>最高价</th><th>笔数</th><th>成交量（手）</th></tr></thead>
+<tbody id="worlds"></tbody></table>
+<p class="hint">价格相同，笔数相差 8 笔，成交量相差 794 手。PX 按声明检查用途，表格单独计算。没有读取实时行情或判定历史个案真相。</p>
+<details><summary>查看 PX 规格与本次干预</summary><pre id="experiment"></pre></details>
+</article></section>
 <footer>本地离线运行　·　不会上传内容　·　关闭前请导出想保留的修改　·　Ctrl / ⌘ + Enter 运行当前页</footer>
 </main>
 <script>
@@ -78,8 +114,39 @@ function execute(code,...args){
 }
 function notice(id,msg,type=''){const n=$(id);n.textContent=msg;n.className='note '+type}
 function save(name,text){const url=URL.createObjectURL(new Blob([text+'\n'],{type:'text/plain;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000)}
-function tab(two){$('two').hidden=!two;$('one').hidden=two;$('tab1').classList.toggle('on',!two);$('tab2').classList.toggle('on',two);window.scrollTo(0,0)}
-$('tab1').onclick=()=>tab(false);$('tab2').onclick=$('next').onclick=()=>tab(true)
+function tab(n){
+ ;['one','two','three'].forEach((id,i)=>{$(id).hidden=n!==i;$('tab'+(i+1)).classList.toggle('on',n===i)})
+ window.scrollTo(0,0)
+}
+$('tab1').onclick=()=>tab(0);$('tab2').onclick=$('next').onclick=()=>tab(1);$('tab3').onclick=()=>tab(2)
+const labels={High:'最高成交价',Volume:'区间总成交量',Count:'成交笔数',SignedVolume:'按买卖方向汇总成交量'}
+const terms={Coverage:'无漏页依据',Seam:'分页重叠处理依据',Direction:'方向可靠性依据',MinuteScope:'同口径独立分钟量'}
+function intervene(mode){
+ document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===mode)))
+ const spec=S['tdx.px'], rows=execute(4,spec,mode).split('\n').map(r=>r.split('\t'))
+ const count=rows.filter(r=>r[1]==='可继续').length
+ $('impact').textContent=count+' / '+rows.length+' 项可继续'
+ $('uses').replaceChildren()
+ for(const [id,state,why] of rows){
+  const row=document.createElement('div'),top=document.createElement('div'),title=document.createElement('b'),status=document.createElement('strong'),detail=document.createElement('small')
+  top.className='row';title.textContent=labels[id];status.textContent=state;status.className=state==='可继续'?'ok':'no'
+  detail.textContent=state==='可继续'?(id==='Volume'&&mode.includes('+MinuteScope')?'改用独立分钟量':'使用现有分笔'):why.replace(/[A-Za-z]+/g,x=>terms[x]||x)
+  top.append(title,status);row.append(top,detail);$('uses').append(row)
+ }
+ $('interpret').textContent=({'':'这是一个假设成立的对照场景。试着撤掉分页依据。','-Seam':'相同行再出现一次，不会抬高最高价。计数和求和却会受影响。','-Seam +MinuteScope':'分钟总量能补回总成交量，无法还原每笔的身份和方向。','-Direction':'买卖方向的不确定性只影响这里的分方向统计。','-Coverage':'如果漏掉的那一页恰好包含最高价，最高价也不能确认。'})[mode]
+ $('experiment').textContent='praxis intervene examples/tdx.px '+mode+'\n\n'+spec
+}
+function startExperiment(){
+ const seam=[100,90,110,95,105,92,98,104].map((size,i)=>[1001+i,size])
+ for(const repeat of [false,true]){
+  const ticks=[[1000,100],...seam,...(repeat?seam:[]),[1009,200]]
+  const row=$('worlds').insertRow()
+  for(const value of [repeat?'两次真实成交序列':'同一序列重发',(Math.max(...ticks.map(t=>t[0]))/100).toFixed(2),ticks.length,ticks.reduce((n,t)=>n+t[1],0)]) row.insertCell().textContent=value
+ }
+ document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>intervene(b.dataset.mode))
+ intervene('-Seam')
+ if(location.hash==='#tdx'||location.pathname.endsWith('Praxis-TDX.html'))tab(2)
+}
 function check(){
  try{const text=execute(1,$('spec').value,$('term').value);notice('feedback','推导成立 · 未执行\n'+text)}
  catch(e){notice('feedback',e.message,'bad')}
@@ -137,9 +204,9 @@ $('before').oninput=$('after').oninput=unused;$('measure').onclick=measure;$('mo
 $('tau').onchange=measure; $('restore').onclick=()=>{$('tau').value='strict';$('mode').value='ms';setup()}
 $('slow').onclick=()=>{$('after').value=$('mode').value==='s'?'25':'25000';measure()}
 $('export').onclick=()=>save('result.jsonl',output)
-document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if($('two').hidden)solve();else measure()}}
+document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(!$('three').hidden)intervene(document.querySelector('[aria-pressed=true]').dataset.mode);else if($('two').hidden)solve();else measure()}}
 try{
  wasm=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('WASM_B64'),c=>c.charCodeAt(0)))).exports
- $('state').textContent='●  Rust / WASM · 离线就绪';reset();setup()
+ $('state').textContent='●  Rust / WASM · 离线就绪';reset();setup();startExperiment()
 }catch(e){$('state').textContent='加载失败';notice('feedback',e.message,'bad')}
 </script></html>

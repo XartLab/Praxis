@@ -57,6 +57,10 @@ fn proof_for(c: &Case, choice: &Set) -> Result<String, String> {
 }
 
 fn dispatch(op: u32, txt: &str) -> Result<String, String> {
+    if op == 4 {
+        let (spec, changes) = txt.split_once('\0').ok_or("缺少干预参数")?;
+        return crate::usage::run(spec, changes);
+    }
     if op == 3 {
         return crate::judgment::run(txt);
     }
