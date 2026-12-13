@@ -1,5 +1,7 @@
 # Praxis · 人走了，工作还能继续吗？
 
+**[两份证据冲突时，哪些工作能继续？](docs/EVOLUTION.md#重新检验-c5)**　运行 `cargo run --offline --quiet -- intervene examples/conflict.px +TotalTen then +TotalFourteen then -TotalTen`，或打开试验台 03 页下方的 C5。
+
 **[PX 怎样修改自己](docs/EVOLUTION.md)**　用两份类型声明和两份构造记录，检查新设计沿用了什么。当前仅 CLI 支持。
 
 **[TDX 干预实验](docs/TDX.md)**　同一份分笔，撤掉分页依据，哪项研究还可以继续？打开试验台第 03 页，或运行 `cargo run --offline --quiet -- intervene examples/tdx.px -Seam`。

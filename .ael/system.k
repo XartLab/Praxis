@@ -101,12 +101,12 @@ impl.Bind(ref.component("language").operation("inspect")) {
 
 ael.Operation(ref.component("language"), "intervene") {
     title = "按用途复核"
-    statement = "只改变列出的前提，比较每一用途的条件是否仍然充分。"
+    statement = "按轮复核用途，暂搁参与已声明冲突的输入，保留独立路径。"
     calls = [ref.component("language").operation("search")]
 }
 impl.Bind(ref.component("language").operation("intervene")) {
     code = [impl.symbol("run", file = "src/usage.rs")]
-    verified_by = [impl.file("examples/tdx.px"), impl.file("tests/intervene.rs")]
+    verified_by = [impl.file("examples/conflict.px"), impl.file("examples/tdx.px"), impl.file("tests/intervene.rs")]
 }
 
 ael.Operation(ref.component("language"), "search") {

@@ -97,7 +97,20 @@ details{margin-top:14px}summary{cursor:pointer;color:#0b665b;font-size:14px}foot
 <tbody id="worlds"></tbody></table>
 <p class="hint">价格相同，笔数相差 8 笔，成交量相差 794 手。PX 按声明检查用途，表格单独计算。没有读取实时行情或判定历史个案真相。</p>
 <details><summary>查看 PX 规格与本次干预</summary><pre id="experiment"></pre></details>
-</article></section>
+</article>
+<article style="margin-top:18px">
+<h2>另一个实验 · 两份总量互相矛盾，哪些结论要暂停？</h2>
+<p class="hint">独立算例 C5。假定只有两种历史，重发时 4 笔共 10 手，真实重复时 6 笔共 14 手，最高价都是 12。勾选同一时段、同一口径的独立读数，再撤掉任意一份。</p>
+<div class="row">
+<label><input id="ten" type="checkbox" checked> 总量 10 手</label>
+<label><input id="fourteen" type="checkbox" checked> 总量 14 手</label>
+<label><input id="guard" type="checkbox" checked> 启用互斥约束</label>
+</div>
+<div class="note" aria-live="polite" id="resultC5"></div>
+<table><thead><tr><th>用途</th><th>PX 判定</th></tr></thead><tbody id="tableC5"></tbody></table>
+<details><summary>查看本轮实际运行的 PX</summary><pre id="sourceC5"></pre></details>
+</article>
+</section>
 <footer>本地离线运行　·　不会上传内容　·　关闭前请导出想保留的修改　·　Ctrl / ⌘ + Enter 运行当前页</footer>
 </main>
 <script>
@@ -136,7 +149,25 @@ function intervene(mode){
  $('interpret').textContent=({'':'这是一个假设成立的对照场景。试着撤掉分页依据。','-Seam':'相同行再出现一次，不会抬高最高价。计数和求和却会受影响。','-Seam +MinuteScope':'分钟总量能补回总成交量，无法还原每笔的身份和方向。','-Direction':'买卖方向的不确定性只影响这里的分方向统计。','-Coverage':'如果漏掉的那一页恰好包含最高价，最高价也不能确认。'})[mode]
  $('experiment').textContent='praxis intervene examples/tdx.px '+mode+'\n\n'+spec
 }
+function c5(){
+ const ten=$('ten').checked, fourteen=$('fourteen').checked, guard=$('guard').checked
+ const spec=S['conflict.px'].split('\n').filter(l=>!l.startsWith('#')&&(guard||!l.startsWith('forbid '))).join('\n')
+ const args=[ten&&'+TotalTen',fourteen&&'+TotalFourteen'].filter(Boolean).join(' ')
+ const titles={High:'最高价',Volume:'成交量',Count:'笔数',VWAP:'成交量加权均价'}
+ $('tableC5').replaceChildren()
+ for(const line of execute(4,spec,args).split('\n')){
+  const [id,state]=line.split('\t')
+  if(!titles[id])continue
+  const row=$('tableC5').insertRow()
+  row.insertCell().textContent=titles[id]
+  row.insertCell().textContent=state
+ }
+ $('resultC5').textContent=ten&&fourteen?(guard?'暂搁两份读数。最高价有独立依据，仍可使用。':'已关闭约束。两条路径同时放行，笔数却有两个答案。'):ten||fourteen?'在限定的两种历史中，这份读数排除了一种解释。':'只有最高价不依赖这两份读数。'
+ $('sourceC5').textContent='干预 '+(args||'无')+'\n\n'+spec
+}
 function startExperiment(){
+ for(const id of ['ten','fourteen','guard'])$(id).onchange=c5
+ c5()
  const seam=[100,90,110,95,105,92,98,104].map((size,i)=>[1001+i,size])
  for(const repeat of [false,true]){
   const ticks=[[1000,100],...seam,...(repeat?seam:[]),[1009,200]]
@@ -145,7 +176,8 @@ function startExperiment(){
  }
  document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>intervene(b.dataset.mode))
  intervene('-Seam')
- if(location.hash==='#tdx'||location.pathname.endsWith('Praxis-TDX.html'))tab(2)
+ if(location.pathname.endsWith('Praxis-C5.html')){tab(2);$('tableC5').closest('article').scrollIntoView()}
+ else if(location.hash==='#tdx'||location.pathname.endsWith('Praxis-TDX.html'))tab(2)
 }
 function check(){
  try{const text=execute(1,$('spec').value,$('term').value);notice('feedback','推导成立 · 未执行\n'+text)}

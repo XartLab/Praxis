@@ -51,9 +51,9 @@ operation project.query src/project/mod.rs run | 查询工程规格 | 从同一�
 satisfies project.query standalone
 verify project.query tests/project.rs
 
-operation language.intervene src/usage.rs run | 按用途复核 | 只改变列出的前提，比较每一用途的条件是否仍然充分。
+operation language.intervene src/usage.rs run | 按用途复核 | 按轮复核用途，暂搁参与已声明冲突的输入，保留独立路径。
 calls language.intervene language.search
-verify language.intervene tests/intervene.rs examples/tdx.px
+verify language.intervene tests/intervene.rs examples/tdx.px examples/conflict.px
 
 operation language.inspect src/construct.rs check | 检查构造项 | 按用户类型核对字段与引用，列出目标依赖。
 verify language.inspect tests/evolution.rs examples/evolution/base.px examples/evolution/first.px

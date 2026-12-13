@@ -68,3 +68,40 @@ fn repair_only_what_the_new_input_supports() {
         assert_eq!(run(edits).status.code(), Some(1))
     }
 }
+
+#[test]
+fn revisit_c5_without_rewriting_the_experiment() {
+    let original = include_str!("../docs/experiments/use-02/raw/C5/case.px");
+    assert!(include_str!("../examples/conflict.px").ends_with(original));
+    let simulate = |path: &str, changes: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_praxis"))
+            .args(["intervene", path])
+            .args(changes.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let both = "+TotalTen +TotalFourteen";
+    let file = "examples/conflict.px";
+    assert!(simulate("docs/experiments/use-02/raw/C5/case.px", both).contains("Count\t新增可用"));
+    let contested = simulate(file, both);
+    assert!(contested.contains("High\t可继续"));
+    for goal in ["Count", "Volume", "VWAP", "R", "G"] {
+        assert!(contested.contains(&format!("{goal}\t依据冲突")));
+    }
+    assert!(simulate(file, "").contains("Count\t仍缺条件"));
+    for (one, yes, no) in [("TotalTen", "R", "G"), ("TotalFourteen", "G", "R")] {
+        let single = simulate(file, &format!("+{one}"));
+        assert!(single.contains(&format!("{yes}\t新增可用")));
+        assert!(single.contains(&format!("{no}\t仍缺条件\t无")));
+        assert!(single.contains("Count\t新增可用"));
+        let replay = simulate(file, &format!("{both} then -{one}"));
+        assert!(replay.contains("Count\t重新可用"));
+        assert!(replay.contains(&format!("{no}\t重新可用")));
+    }
+}
