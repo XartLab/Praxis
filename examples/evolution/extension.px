@@ -1,0 +1,2 @@
+type Revision extends Design previous:Design
+type Proposal extends Revision test:Text

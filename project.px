@@ -1,6 +1,6 @@
 # 组件 名称 | 短标题 | 责任
 component language | PX 规格与候选搜索 | 解析 .px 的条件和规则，按集合包含关系给出最小补充方案。main.rs 同时承担 CLI 分派。
-owns language src/main.rs src/labels.rs src/usage.rs
+owns language src/main.rs src/construct.rs src/schema.rs src/evolution.rs src/labels.rs src/usage.rs
 uses language proof timing project
 
 component proof | PX 推导检查器 | 从给定规格独立核对推导，区分已有条件和假定条件。
@@ -54,3 +54,10 @@ verify project.query tests/project.rs
 operation language.intervene src/usage.rs run | 按用途复核 | 只改变列出的前提，比较每一用途的条件是否仍然充分。
 calls language.intervene language.search
 verify language.intervene tests/intervene.rs examples/tdx.px
+
+operation language.inspect src/construct.rs check | 检查构造项 | 按用户类型核对字段与引用，列出目标依赖。
+verify language.inspect tests/evolution.rs examples/evolution/base.px examples/evolution/first.px
+
+operation language.extend src/evolution.rs extend | 复查历史扩展 | 复查旧项并要求新增项引用指定旧项，不认证基线来源。
+calls language.extend language.inspect
+verify language.extend tests/evolution.rs examples/evolution/extension.px examples/evolution/next.px

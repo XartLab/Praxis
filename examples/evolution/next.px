@@ -1,0 +1,4 @@
+let conflict = Evidence source=docs/experiments/use-02/raw/C5/case.px observation=同时提供两个互斥总量却仍报告笔数可用
+let candidate = Proposal previous=original because=conflict choice=在用途局部检查冲突 test=两个总量并存时保留最高价并暂停笔数
+let mismatch = Evidence source=tests/evolution.rs observation=同名的观察不能充当要求交付的设计
+let typed = Revision previous=horn because=mismatch choice=保留旧搜索语言并增加外部指定类型的构造检查
