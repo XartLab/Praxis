@@ -35,7 +35,7 @@ ael.Component("language") {
     uses = [ref.component("project"), ref.component("proof"), ref.component("timing")]
 }
 impl.Bind(ref.component("language")) {
-    owns = [impl.glob("src/labels.rs"), impl.glob("src/main.rs"), impl.glob("src/usage.rs")]
+    owns = [impl.glob("src/construct.rs"), impl.glob("src/evolution.rs"), impl.glob("src/labels.rs"), impl.glob("src/main.rs"), impl.glob("src/schema.rs"), impl.glob("src/usage.rs")]
 }
 
 ael.Component("playground") {
@@ -78,6 +78,25 @@ ael.Component("timing") {
 }
 impl.Bind(ref.component("timing")) {
     owns = [impl.glob("src/binding.rs"), impl.glob("src/handoff.rs"), impl.glob("src/judgment.rs")]
+}
+
+ael.Operation(ref.component("language"), "extend") {
+    title = "复查历史扩展"
+    statement = "复查旧项并要求新增项引用指定旧项，不认证基线来源。"
+    calls = [ref.component("language").operation("inspect")]
+}
+impl.Bind(ref.component("language").operation("extend")) {
+    code = [impl.symbol("extend", file = "src/evolution.rs")]
+    verified_by = [impl.file("examples/evolution/extension.px"), impl.file("examples/evolution/next.px"), impl.file("tests/evolution.rs")]
+}
+
+ael.Operation(ref.component("language"), "inspect") {
+    title = "检查构造项"
+    statement = "按用户类型核对字段与引用，列出目标依赖。"
+}
+impl.Bind(ref.component("language").operation("inspect")) {
+    code = [impl.symbol("check", file = "src/construct.rs")]
+    verified_by = [impl.file("examples/evolution/base.px"), impl.file("examples/evolution/first.px"), impl.file("tests/evolution.rs")]
 }
 
 ael.Operation(ref.component("language"), "intervene") {

@@ -1,11 +1,14 @@
 //! Structural reachability only. No files named in a .px program are executed.
 mod binding;
+mod construct;
+mod evolution;
 mod handoff;
 mod judgment;
 mod labels;
 #[cfg(not(target_arch = "wasm32"))]
 mod project;
 mod proof;
+mod schema;
 mod usage;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -104,6 +107,32 @@ impl Case {
 
 fn run() -> Result<bool, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    let read = |path: &std::ffi::OsString| {
+        fs::read_to_string(path).map_err(|e| format!("{} {e}", path.to_string_lossy()))
+    };
+    let name = |s: &std::ffi::OsString| s.clone().into_string().map_err(|_| "名称不是 UTF-8");
+    if let [cmd, spec, terms, target] = args.as_slice() {
+        if cmd == "inspect" {
+            let schema = schema::parse(&read(spec)?)?;
+            let trace = construct::check(&schema, &read(terms)?, &name(target)?)?;
+            println!("构造与引用检查通过（未验证内容真实性）\n{}", trace.trace);
+            return Ok(true);
+        }
+    }
+    if let [cmd, spec, terms, target, extension, additions, next] = args.as_slice() {
+        if cmd == "extend" {
+            let result = evolution::extend(
+                &read(spec)?,
+                &read(terms)?,
+                &name(target)?,
+                &read(extension)?,
+                &read(additions)?,
+                &name(next)?,
+            )?;
+            println!("仅核对所给文件的结构，未验证历史来源与内容真实性。\n{result}");
+            return Ok(true);
+        }
+    }
     if let [cmd, file, changes @ ..] = args.as_slice() {
         if cmd == "intervene" {
             let source = fs::read_to_string(file).map_err(|e| e.to_string())?;
@@ -145,7 +174,7 @@ fn run() -> Result<bool, String> {
         }
     }
     if args.len() != 1 {
-        return Err("用法 praxis judge <case.px> 或 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
+        return Err("用法 praxis inspect <schema> <terms> <id:Type> 或 praxis extend <schema> <terms> <id:Type> <extra-schema> <extra-terms> <next:Type> 或 praxis judge <case.px> 或 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
     }
     let c = parse(&fs::read_to_string(&args[0]).map_err(|e| e.to_string())?)?;
     println!("目标 {}（只检查声明的依赖）", c.goal);

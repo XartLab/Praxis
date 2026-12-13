@@ -1,5 +1,7 @@
 # Praxis · 人走了，工作还能继续吗？
 
+**[PX 怎样修改自己](docs/EVOLUTION.md)**　用两份类型声明和两份构造记录，检查新设计沿用了什么。当前仅 CLI 支持。
+
 **[TDX 干预实验](docs/TDX.md)**　同一份分笔，撤掉分页依据，哪项研究还可以继续？打开试验台第 03 页，或运行 `cargo run --offline --quiet -- intervene examples/tdx.px -Seam`。
 
 **[本地试验台 · 两分钟上手](docs/MVP.md)**　用离线网页编辑 PX、核对推导并运行计时样例。

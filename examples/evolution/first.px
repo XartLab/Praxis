@@ -1,0 +1,4 @@
+let trial = Evidence source=examples/tdx.px observation=撤掉分页依据后仍能单独检查最高价
+let original = Design choice=按用途分别搜索充分条件 because=trial
+let handoff = Evidence source=examples/handoff.px observation=两种交接方案都能用同一组规则检查
+let horn = Design choice=把领域关系写成无类型的名字和规则 because=handoff
