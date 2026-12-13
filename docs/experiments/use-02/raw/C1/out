@@ -1,0 +1,13 @@
+12 4 10 3
+独立回执确认重发，剔除 P2 前两笔后只剩四笔，可核对同批清算总量是否为 10（G 为 14）。
+---
+declare High Count Volume Buy Pages R Direction
+have Pages
+have R
+have Direction
+use High via Pages
+use Count via Pages R
+use Volume via Pages R
+use Buy via Pages R Direction
+# 独立回执确认重发，去掉 P2 前两笔。若回执撤销，重查 R 与 G。
+# R 为 4 笔、量 10、金额 103，G 为 6 笔、量 14、金额 150。方向可靠时买量分别为 3、4。最高价均为 12。

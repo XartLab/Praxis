@@ -1,0 +1,17 @@
+12 ? ? ?
+R 与 G 的最高价均为 12，但笔数、总量和买量分别为 (4,10,3) 和 (6,14,4)，可查同一时段的独立成交笔数区分两者。
+---
+declare High Count Volume Buy Pages R G Direction
+have Pages
+have Direction
+offer R
+offer G
+use High via Pages
+use Count via Pages R
+use Count via Pages G
+use Volume via Pages R
+use Volume via Pages G
+use Buy via Pages R Direction
+use Buy via Pages G Direction
+# 当前无回执，R 和 G 互斥，均未确认。R 表示重发，G 表示真实重复成交。
+# R 去掉 P2 前两笔，4 笔、量 10、金额 103、买量 3。G 保留全部，6 笔、量 14、金额 150、买量 4。两者最高价均为 12。

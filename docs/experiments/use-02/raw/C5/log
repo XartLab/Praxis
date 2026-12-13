@@ -1,0 +1,6 @@
+R	仍缺条件	需要 TotalTen
+G	仍缺条件	需要 TotalFourteen
+High	可继续	已有条件足够
+Count	仍缺条件	需要 TotalFourteen 或 TotalTen
+Volume	仍缺条件	需要 TotalFourteen 或 TotalTen
+VWAP	仍缺条件	需要 TotalFourteen 或 TotalTen

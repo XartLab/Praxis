@@ -1,0 +1,17 @@
+declare High Count Volume VWAP Pages R G Direction TotalTen
+have Pages
+have Direction
+have TotalTen
+use R via Pages TotalTen
+offer G
+use High via Pages
+use Count via Pages R
+use Count via Pages G
+use Volume via TotalTen
+use Volume via Pages R
+use Volume via Pages G
+use VWAP via Pages R
+use VWAP via Pages G
+# TotalTen 为独立同口径分钟量 10，排除 G。R 与 G 互斥，无回执。
+# R 去掉 P2 前两笔，4 笔，量 10，金额 103，VWAP 10.3。G 全留，6 笔，量 14，金额 150，VWAP 75/7。最高均 12。
+# 撤销总量证据时移除 have TotalTen，若无其他依据仅 High 确定。方向不影响 VWAP。
