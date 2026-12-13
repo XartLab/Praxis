@@ -133,6 +133,26 @@ mod tests {
         );
     }
     #[test]
+    fn reuse_depends_on_baseline_not_method_name() {
+        let out = run("method Q questions
+method P questions
+tau Strict strict
+observe First ms 22567 25000
+observe Alias s 22.567 25
+observe Changed ms 22000 25000
+judge A Q Strict First
+judge B P Strict Alias
+judge C Q Strict Changed
+compare A B
+compare A C
+")
+        .unwrap();
+        assert!(out.contains("A → B  观测相同，τ 相同，问题树可沿用"));
+        assert!(out.contains("A → C  观测变化，τ 相同，问题树需重算"));
+        assert_eq!(out.matches("拒绝").count(), 3);
+    }
+
+    #[test]
     fn reject_invalid_terms() {
         for bad in ["Strict Q Slow", "Q Unknown Slow", "Q Strict A"] {
             assert!(run(&SAMPLE.replace("Q Strict Slow", bad)).is_err())

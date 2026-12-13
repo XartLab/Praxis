@@ -63,3 +63,30 @@
 ## 计时实验的边界
 
 τ 在这个实验中只表示当前选用的判据。方法可以同时考虑四种可能的标准，人这次采用哪一种，并不改变提问工具需要区分的范围。若候选标准本身改变，必须重新验证方法。当前还不能跨程序版本推断复用，也没有形式化完整的 To-Be。
+
+## Q 和 P 为什么能沿用同一棵问题树
+
+在当前计时实验里，名字用来引用声明和追踪判定来源。**复用问题树看生成它所依赖的值，名字不参与比较。** 这样，接手者改名不会让已有工作失效，沿用旧名也不能掩盖输入变化。
+
+```text
+method Q questions
+method P questions
+tau Strict strict
+observe First ms 22567 25000
+observe Alias s 22.567 25
+observe Changed ms 22000 25000
+judge A Q Strict First
+judge B P Strict Alias
+judge C Q Strict Changed
+compare A B
+compare A C
+```
+
+- A 和 B 使用不同名字，改前读数换算后都是 22567 毫秒，问题树可沿用。
+- A 和 C 都写 Q，判定也都拒绝。但改前读数从 22567 变成 22000 毫秒，问题树需重算。
+
+这里的“可沿用”有前提。同一次运行中，只有一种 questions 实现，候选判据集合固定。生成器只读取改前毫秒数，所以该值相同就足以复用。值变化时保守地要求重算，重算后仍可能得到相同的树。compare 不生成或读取旧树，也不检查它是否存在。
+
+[当前实现](../src/judgment.rs) 在声明 method 时只登记一个标记，到 judge 才从观测中取出改前读数，构造 Questions。依赖仍由 Rust 指定。这个比较回答的是“这份产物能否沿用”，没有证明两个方法对所有输入都产生相同结果。将来若允许更换生成器或候选判据集合，就必须把这些依赖也纳入复用检查。
+
+上述例子由 [reuse_depends_on_baseline_not_method_name](../src/judgment.rs) 固定。运行 `cargo test --offline reuse_depends_on_baseline_not_method_name` 可复验。
