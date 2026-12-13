@@ -55,3 +55,26 @@ fn require_design_and_isolate_its_history() {
     let trace = String::from_utf8(out.stdout).unwrap();
     assert!(trace.contains("let mismatch") && !trace.contains("let conflict"));
 }
+
+#[test]
+fn trace_c5_back_to_original_design() {
+    let out = Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .current_dir("examples/evolution")
+        .args([
+            "extend",
+            "base.px",
+            "first.px",
+            "original:Design",
+            "extension.px",
+            "next.px",
+            "c5result:TrialResult",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let trace = String::from_utf8(out.stdout).unwrap();
+    for item in ["original", "conflict", "candidate", "replay", "c5result"] {
+        assert!(trace.contains(&format!("let {item} =")));
+    }
+    assert!(!trace.contains("let typed"));
+}

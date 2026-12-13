@@ -2,3 +2,5 @@ let conflict = Evidence source=docs/experiments/use-02/raw/C5/case.px observatio
 let candidate = Proposal previous=original because=conflict choice=在用途局部检查冲突 test=两个总量并存时保留最高价并暂停笔数
 let mismatch = Evidence source=tests/evolution.rs observation=同名的观察不能充当要求交付的设计
 let typed = Revision previous=horn because=mismatch choice=保留旧搜索语言并增加外部指定类型的构造检查
+let replay = Evidence source=tests/intervene.rs observation=原件仍放行，追加互斥约束后笔数暂停，撤回任一读数后恢复，最高价始终可用
+let c5result = TrialResult proposal=candidate result=replay limit=只检查显式约束，不判断哪份证据真实

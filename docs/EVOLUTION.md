@@ -1,6 +1,6 @@
 # 接手时如何复查一次设计变化
 
-在仓库根运行。第二条命令复查本次 PX 的设计选择，第三条复查一个尚未实现的提议。
+在仓库根运行。第二条命令复查本次 PX 的设计选择，第三条复查当时提出的设计。
 
 ```sh
 cargo build --offline
@@ -29,4 +29,32 @@ target/debug/praxis intervene examples/tdx.px -Seam
 target/debug/praxis intervene docs/experiments/use-02/raw/C5/case.px +TotalTen +TotalFourteen
 ```
 
-前者保住 High。后者仍把 Count 判为新增可用。这个反例是提议的依据，尚未修好。试验文字即使改成胡话也能过类型检查。PX 不读取 source 指向的材料，也无法识别有人在运行前改写了基线。复核时另从 Git 取回原件。两段历史是本轮回写，原始 C5 材料保留在 45a96f3。
+前者保住 High。后者仍把 Count 判为新增可用。这是当时的反例，原件没有声明互斥。新实验保留原件作对照。试验文字即使改成胡话也能过类型检查。PX 不读取 source 指向的材料，也无法识别有人在运行前改写了基线。复核时另从 Git 取回原件。两段历史是本轮回写，原始 C5 材料保留在 45a96f3。
+
+## 重新检验 C5
+
+[新样例](../examples/conflict.px) 在原始规格前加了一条有效声明。两个总量都声称独立、同口径、同范围。若口径不同，就没有根据添加这条约束。
+
+```px
+forbid TotalTen TotalFourteen
+```
+
+在仓库根运行以下命令，第二条追溯这轮实验的设计依据。
+
+```sh
+target/debug/praxis intervene examples/conflict.px +TotalTen then +TotalFourteen then -TotalTen
+target/debug/praxis extend examples/evolution/base.px examples/evolution/first.px original:Design examples/evolution/extension.px examples/evolution/next.px c5result:TrialResult
+```
+
+| 手头的独立读数 | 最高价 | 笔数 | 原因 |
+|---|---|---|---|
+| 无 | 可用 | 缺条件 | 两种候选历史都有最高价 12 |
+| 10 手 | 可用 | 可用 | 仅在两种历史穷尽可能性的假设下，可推出 4 笔 |
+| 10 和 14 手 | 可用 | 依据冲突 | 同时暂搁两份读数，保留独立路径 |
+| 撤掉 10 手 | 可用 | 重新可用 | 现在只剩支持 6 笔的读数 |
+
+表里的数值来自[手算用的两种历史](experiments/use-02/raw/C5/case.px)。intervene 只检查用途的支持条件。再撤掉 14 手，笔数会回到缺条件。每个 then 开启下一轮，上一轮结果保留在输出中，命令不覆写文件。
+
+forbid 只适用于 intervene，至少列两个不同的、不能由规则推出的 have 或 offer 输入。列三个名字表示三者不能全在，允许任意两个同时成立。发生冲突时先暂搁所有触发组的输入，重新搜索每种用途的可行路径。若原本有路径，且暂搁后全部失效，才报告依据冲突。独立路径可以保住原用途。补充建议排除会触发新冲突的组合，撤回证据需要显式干预。多个冲突重叠时，这种处理可能过于保守。
+
+[回归测试](../tests/intervene.rs)同时运行新旧规格。[演进记录](../examples/evolution/next.px)追加了一项试验结果。记录的类型检查不会执行测试，样例也不会自行判断外部读数的独立性。
