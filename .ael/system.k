@@ -35,7 +35,7 @@ ael.Component("language") {
     uses = [ref.component("project"), ref.component("proof"), ref.component("timing")]
 }
 impl.Bind(ref.component("language")) {
-    owns = [impl.glob("src/construct.rs"), impl.glob("src/evolution.rs"), impl.glob("src/labels.rs"), impl.glob("src/main.rs"), impl.glob("src/schema.rs"), impl.glob("src/usage.rs")]
+    owns = [impl.glob("src/challenge.rs"), impl.glob("src/construct.rs"), impl.glob("src/evolution.rs"), impl.glob("src/labels.rs"), impl.glob("src/main.rs"), impl.glob("src/schema.rs"), impl.glob("src/usage.rs")]
 }
 
 ael.Component("playground") {
@@ -78,6 +78,15 @@ ael.Component("timing") {
 }
 impl.Bind(ref.component("timing")) {
     owns = [impl.glob("src/binding.rs"), impl.glob("src/handoff.rs"), impl.glob("src/judgment.rs")]
+}
+
+ael.Operation(ref.component("language"), "challenge") {
+    title = "寻找有条件的反例"
+    statement = "对固定字段逐项寻找反例，另列撤去单个前提的结果和候选观测。"
+}
+impl.Bind(ref.component("language").operation("challenge")) {
+    code = [impl.symbol("run", file = "src/challenge.rs")]
+    verified_by = [impl.file("examples/challenge/baseline.px"), impl.file("examples/challenge/bounded.px"), impl.file("examples/challenge/query.px"), impl.file("examples/challenge/schema.px"), impl.file("examples/challenge/wider.px"), impl.file("tests/challenge.rs")]
 }
 
 ael.Operation(ref.component("language"), "extend") {

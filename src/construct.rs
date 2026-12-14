@@ -10,11 +10,15 @@ pub(crate) struct Checked {
     pub(crate) trace: String,
 }
 
-pub(crate) fn check(schema: &Schema, text: &str, target: &str) -> Result<Checked, String> {
-    let (target, expected) = target
-        .split_once(':')
-        .filter(|(id, ty)| name(id) && name(ty))
-        .ok_or("目标应写成 名字:类型")?;
+pub(crate) struct Record<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) values: BTreeMap<&'a str, &'a str>,
+    line: &'a str,
+    refs: Vec<&'a str>,
+}
+
+pub(crate) fn records<'a>(schema: &Schema, text: &'a str) -> Result<Vec<Record<'a>>, String> {
     let mut known = BTreeMap::<&str, &str>::new();
     let mut terms = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -40,6 +44,7 @@ pub(crate) fn check(schema: &Schema, text: &str, target: &str) -> Result<Checked
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        let mut values = BTreeMap::new();
         let mut refs = Vec::new();
         for arg in args {
             let (field, value) = arg
@@ -49,6 +54,7 @@ pub(crate) fn check(schema: &Schema, text: &str, target: &str) -> Result<Checked
             let expected = missing
                 .remove(field)
                 .ok_or_else(|| err(format!("{kind} 未定义或重复填写字段 {field}")))?;
+            values.insert(field, value);
             if expected == "Text" {
                 continue;
             }
@@ -66,23 +72,37 @@ pub(crate) fn check(schema: &Schema, text: &str, target: &str) -> Result<Checked
             return Err(err(format!("{id} 缺少字段 {field}")));
         }
         known.insert(id, kind);
-        terms.push((*id, line, refs));
+        terms.push(Record {
+            id,
+            kind,
+            values,
+            line,
+            refs,
+        });
     }
-    if !known.contains_key(target) {
-        return Err(format!("未构造目标 {target}"));
-    }
+    Ok(terms)
+}
 
-    if !schema.fits(known[target], expected) {
-        return Err(format!(
-            "{target} 需要 {expected}，实际为 {}",
-            known[target]
-        ));
+pub(crate) fn check(schema: &Schema, text: &str, target: &str) -> Result<Checked, String> {
+    let (target, expected) = target
+        .split_once(':')
+        .filter(|(id, ty)| name(id) && name(ty))
+        .ok_or("目标应写成 名字:类型")?;
+    let terms = records(schema, text)?;
+    let actual = terms
+        .iter()
+        .find(|r| r.id == target)
+        .ok_or_else(|| format!("未构造目标 {target}"))?
+        .kind;
+    if !schema.fits(actual, expected) {
+        return Err(format!("{target} 需要 {expected}，实际为 {actual}"));
     }
+    let all = terms.iter().map(|r| r.id.to_owned()).collect();
     let mut dependencies = BTreeSet::new();
     // Every edge goes backwards. One reverse pass suffices even for shared dependencies.
     let mut needed = BTreeSet::from([target]);
     let mut trace = Vec::new();
-    for (id, line, refs) in terms.into_iter().rev() {
+    for Record { id, line, refs, .. } in terms.into_iter().rev() {
         if needed.remove(id) {
             dependencies.insert(id.to_owned());
             needed.extend(refs);
@@ -92,7 +112,7 @@ pub(crate) fn check(schema: &Schema, text: &str, target: &str) -> Result<Checked
     trace.reverse();
     Ok(Checked {
         id: target.to_owned(),
-        all: known.into_keys().map(str::to_owned).collect(),
+        all,
         dependencies,
         trace: trace.join("\n"),
     })

@@ -1,6 +1,6 @@
 # 组件 名称 | 短标题 | 责任
 component language | PX 规格与候选搜索 | 解析 .px 的条件和规则，按集合包含关系给出最小补充方案。main.rs 同时承担 CLI 分派。
-owns language src/main.rs src/construct.rs src/schema.rs src/evolution.rs src/labels.rs src/usage.rs
+owns language src/main.rs src/challenge.rs src/construct.rs src/schema.rs src/evolution.rs src/labels.rs src/usage.rs
 uses language proof timing project
 
 component proof | PX 推导检查器 | 从给定规格独立核对推导，区分已有条件和假定条件。
@@ -61,3 +61,6 @@ verify language.inspect tests/evolution.rs examples/evolution/base.px examples/e
 operation language.extend src/evolution.rs extend | 复查历史扩展 | 复查旧项并要求新增项引用指定旧项，不认证基线来源。
 calls language.extend language.inspect
 verify language.extend tests/evolution.rs examples/evolution/extension.px examples/evolution/next.px
+
+operation language.challenge src/challenge.rs run | 寻找有条件的反例 | 对固定字段逐项寻找反例，另列撤去单个前提的结果和候选观测。
+verify language.challenge tests/challenge.rs examples/challenge/schema.px examples/challenge/query.px examples/challenge/baseline.px examples/challenge/bounded.px examples/challenge/wider.px

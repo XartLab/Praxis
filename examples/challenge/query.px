@@ -1,0 +1,4 @@
+anchor G:History
+given pages volume
+ask count high amount
+probe receipt direction
