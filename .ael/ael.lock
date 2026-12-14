@@ -1,5 +1,33 @@
 {
   "entities": {
+    "operation.language::challenge": {
+      "signatures": {
+        "crate::challenge::run": {
+          "file": "src/challenge.rs",
+          "signature_hash": "13bb9bb4b54b8de32d3335f5ec5459f558449732a0d61a9e5a58e44a506faaf0"
+        }
+      },
+      "verifier_files": {
+        "examples/challenge/baseline.px": {
+          "content_hash": "9e9e2f4840a75c47ac92e28d48d95ead80813bb92a95a9b2a907f4d3d5711d8a"
+        },
+        "examples/challenge/bounded.px": {
+          "content_hash": "ab3d1cbe0991822b0863a320e8c9bdfee2a6f1dc8ea4c1ffe129e0497dd7a1a1"
+        },
+        "examples/challenge/query.px": {
+          "content_hash": "e5012e60e57a636dc7e86ae7b541f43650a3ab3a3b90326d120dd9feef44af50"
+        },
+        "examples/challenge/schema.px": {
+          "content_hash": "47aeb8544ba4bc6cfd0ca81a0548e1d04c23186af0371452f030ee0c3d2671c4"
+        },
+        "examples/challenge/wider.px": {
+          "content_hash": "9f0c4b0f975b65878e08e3ae9998f5241723023a860e8dae839bdb68a0203232"
+        },
+        "tests/challenge.rs": {
+          "content_hash": "73de7aeb186be6a02c4e2255322ecf52b125c924f0376147c9b638321bb9e140"
+        }
+      }
+    },
     "operation.language::extend": {
       "signatures": {
         "crate::evolution::extend": {
@@ -12,7 +40,7 @@
           "content_hash": "0b09637ce5094b967dfdafce518ee9336c616458808b1734c10df21f1d41adf6"
         },
         "examples/evolution/next.px": {
-          "content_hash": "79e920dd9635cd752a915f4e933b4de77a0ac9bbf9e5455b878648ab108b6251"
+          "content_hash": "5d5cdbee89c1706cd818acd11a7741a7147ee9be8ec32747ee642c34282d2f68"
         },
         "tests/evolution.rs": {
           "content_hash": "8567223a47552469cf1f445f07c4cad0f700a637cbb734b4b8ec67fe464bc3be"

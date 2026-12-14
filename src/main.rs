@@ -1,5 +1,6 @@
 //! Structural reachability only. No files named in a .px program are executed.
 mod binding;
+mod challenge;
 mod construct;
 mod evolution;
 mod handoff;
@@ -111,6 +112,21 @@ fn run() -> Result<bool, String> {
         fs::read_to_string(path).map_err(|e| format!("{} {e}", path.to_string_lossy()))
     };
     let name = |s: &std::ffi::OsString| s.clone().into_string().map_err(|_| "名称不是 UTF-8");
+    if let [cmd, spec, query, files @ ..] = args.as_slice() {
+        if cmd == "challenge" {
+            if files.is_empty() {
+                return Err("需要至少一份候选记录".into());
+            }
+            let records = files
+                .iter()
+                .map(read)
+                .collect::<Result<Vec<_>, _>>()?
+                .join("\n");
+            let (clear, report) = challenge::run(&read(spec)?, &read(query)?, &records)?;
+            println!("{report}");
+            return Ok(clear);
+        }
+    }
     if let [cmd, spec, terms, target] = args.as_slice() {
         if cmd == "inspect" {
             let schema = schema::parse(&read(spec)?)?;
@@ -174,7 +190,7 @@ fn run() -> Result<bool, String> {
         }
     }
     if args.len() != 1 {
-        return Err("用法 praxis inspect <schema> <terms> <id:Type> 或 praxis extend <schema> <terms> <id:Type> <extra-schema> <extra-terms> <next:Type> 或 praxis judge <case.px> 或 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
+        return Err("用法 praxis challenge <schema> <query> <records>... 或 praxis inspect <schema> <terms> <id:Type> 或 praxis extend <schema> <terms> <id:Type> <extra-schema> <extra-terms> <next:Type> 或 praxis judge <case.px> 或 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
     }
     let c = parse(&fs::read_to_string(&args[0]).map_err(|e| e.to_string())?)?;
     println!("目标 {}（只检查声明的依赖）", c.goal);

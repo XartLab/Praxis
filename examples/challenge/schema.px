@@ -1,0 +1,1 @@
+type History pages:Text volume:Text count:Text high:Text amount:Text receipt:Text direction:Text
