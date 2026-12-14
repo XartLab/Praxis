@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+jobs:
+  # The repository's own acceptance script, on a clean export of the tree.
+  verify:
+    runs-on: cp
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh verify.sh
+
+  # The optional AEL comparison and its four counterexamples (docs/AEL.md).
+  ael:
+    runs-on: cp
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh verify-ael.sh
+
+  # The same tests on Windows itself.
+  windows:
+    runs-on: cp-win
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --offline
