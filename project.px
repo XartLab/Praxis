@@ -1,6 +1,6 @@
 # 组件 名称 | 短标题 | 责任
 component language | PX 规格与候选搜索 | 解析 .px 的条件和规则，按集合包含关系给出最小补充方案。main.rs 同时承担 CLI 分派。
-owns language src/main.rs src/challenge.rs src/construct.rs src/schema.rs src/evolution.rs src/labels.rs src/usage.rs
+owns language src/main.rs src/collect.rs src/challenge.rs src/construct.rs src/schema.rs src/evolution.rs src/labels.rs src/usage.rs
 uses language proof timing project
 
 component proof | PX 推导检查器 | 从给定规格独立核对推导，区分已有条件和假定条件。
@@ -44,7 +44,7 @@ calls timing.follow timing.ask
 verify timing.follow tests/units.rs
 
 operation playground.dispatch src/web.rs dispatch | 分派浏览器请求 | 在 WASM 内调用 PX 搜索、核对、运行及判定。
-calls playground.dispatch language.search language.intervene proof.check timing.follow
+calls playground.dispatch language.collect language.lookup language.search language.intervene proof.check timing.follow
 verify playground.dispatch web/test.mjs
 
 operation project.query src/project/mod.rs run | 查询工程规格 | 从同一份声明回答文件职责、变更影响和验证依据。
@@ -64,3 +64,11 @@ verify language.extend tests/evolution.rs examples/evolution/extension.px exampl
 
 operation language.challenge src/challenge.rs run | 寻找有条件的反例 | 对固定字段逐项寻找反例，另列撤去单个前提的结果和候选观测。
 verify language.challenge tests/challenge.rs examples/challenge/schema.px examples/challenge/query.px examples/challenge/baseline.px examples/challenge/bounded.px examples/challenge/wider.px tests/pr_acceptance.rs docs/experiments/pr-01/ab.px docs/experiments/pr-01/ac.px docs/experiments/pr-01/query.px docs/experiments/pr-01/schema.px docs/experiments/pr-01/records.px
+
+operation language.collect src/collect.rs plan | 生成采集方案 | 从有限候选构造包含极小的观测组合和独立查询表。
+calls language.collect language.search
+verify language.collect tests/collect.rs examples/collect/research.px examples/collect/high.px examples/collect/fraction.px examples/collect/options.px examples/collect/policies.px examples/collect/interview.px examples/collect/identify.px
+
+operation language.lookup src/collect.rs lookup | 使用交接表 | 根据手边已有的观测逐项给出答案，在预算内重算剩余需求。
+calls language.lookup language.search
+verify language.lookup tests/collect.rs examples/collect/research.table.px examples/collect/interview.table.px

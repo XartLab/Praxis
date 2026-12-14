@@ -37,7 +37,7 @@ details{margin-top:14px}summary{cursor:pointer;color:#0b665b;font-size:14px}foot
 </style>
 <main>
 <header><div class="logo"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#105c50"/><path d="M10 26V10h11a5 5 0 0 1 0 10H10" fill="none" stroke="#fcfff2" stroke-width="3"/><circle cx="24" cy="26" r="3" fill="#cfe877"/></svg>Praxis <small>PX 本地试验台　/　0.3 预览版</small></div><div id="state">正在加载本地内核…</div></header>
-<nav><button id="tab1" class="on">01　推导交接方案</button><button id="tab2">02　运行与对照</button><button id="tab3">03　TDX 用途实验</button></nav>
+<nav><button id="tab1" class="on">01　推导交接方案</button><button id="tab2">02　运行与对照</button><button id="tab3">03　TDX 用途实验</button><button id="tab4">04　设计采集方案</button></nav>
 <section id="one">
 <h1>原作者离开后，哪些东西必须留下？</h1>
 <p>你手里有提问工具 Ask。想得到问题树 Questions，上游可以交接预测表，或交接计时记录和生成工具。</p>
@@ -111,6 +111,31 @@ details{margin-top:14px}summary{cursor:pointer;color:#0b665b;font-size:14px}foot
 <details><summary>查看本轮实际运行的 PX</summary><pre id="sourceC5"></pre></details>
 </article>
 </section>
+<section id="four" hidden>
+<h1>下一次采集，值得多取什么？</h1>
+<p>同样两页分笔，独立总量都是 14 手。现在手上还有一份独立成交金额。试试改变研究问题，或加入一种原先没想到的成交历史。</p>
+<div class="grid">
+<article>
+<h2>01　设定研究范围</h2>
+<label>想得到什么<select id="purpose"><option value="research">笔数和最高价</option><option value="high">只要最高价</option></select></label>
+<label>如何解释两页记录<select id="range9"><option value="old">原有 6 种历史</option><option value="new" selected>再加入一笔漏记的 11.75 × 4</option></select></label>
+<div id="plan9" class="note"></div>
+<p class="hint">原有范围包括 6 笔都真实，或交界两笔重发且另漏一笔 4 手，漏单价格为 9 至 13 的整数。</p>
+</article>
+<article>
+<h2>02　用手头的数据继续</h2>
+<div class="pair">
+<label>独立金额<select id="amount9"><option value="">未取得</option><option selected>150</option><option>139</option><option>143</option><option>147</option><option>151</option><option>155</option><option>160</option></select></label>
+<label>分页回执<select id="receipt9"><option value="">未取得</option><option value="resend">确认重发</option><option value="genuine">确认都是真实成交</option></select></label>
+</div>
+<pre class="note" aria-live="polite" id="answer9"></pre>
+<button class="go" id="save9">导出可查询的 PX 表</button>
+</article></div>
+<article><h2>为什么金额 150 会有两种解释？</h2>
+<p>六笔都真实时，金额是 150。若交界两笔重发，四笔的金额是 103。再加一笔漏记的 11.75 × 4，金额也恰好是 150。两种历史的最高价都是 12。</p>
+<p class="hint">仅为合成实验。假定独立金额、总量、分页回执准确且口径相同。只在列出的候选内推算。没有接入行情。</p>
+<details><summary>查看本次生成的查询表</summary><pre id="table9"></pre></details>
+</article></section>
 <footer>本地离线运行　·　不会上传内容　·　关闭前请导出想保留的修改　·　Ctrl / ⌘ + Enter 运行当前页</footer>
 </main>
 <script>
@@ -128,7 +153,7 @@ function execute(code,...args){
 function notice(id,msg,type=''){const n=$(id);n.textContent=msg;n.className='note '+type}
 function save(name,text){const url=URL.createObjectURL(new Blob([text+'\n'],{type:'text/plain;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000)}
 function tab(n){
- ;['one','two','three'].forEach((id,i)=>{$(id).hidden=n!==i;$('tab'+(i+1)).classList.toggle('on',n===i)})
+ ;['one','two','three','four'].forEach((id,i)=>{$(id).hidden=n!==i;$('tab'+(i+1)).classList.toggle('on',n===i)})
  window.scrollTo(0,0)
 }
 $('tab1').onclick=()=>tab(0);$('tab2').onclick=$('next').onclick=()=>tab(1);$('tab3').onclick=()=>tab(2)
@@ -165,6 +190,20 @@ function c5(){
  $('resultC5').textContent=ten&&fourteen?(guard?'暂搁两份读数。最高价有独立依据，仍可使用。':'已关闭约束。两条路径同时放行，笔数却有两个答案。'):ten||fourteen?'在限定的两种历史中，这份读数排除了一种解释。':'只有最高价不依赖这两份读数。'
  $('sourceC5').textContent='干预 '+(args||'无')+'\n\n'+spec
 }
+function collect9(){
+ const files=['baseline','bounded','wider'].map(x=>S['challenge/'+x+'.px'])
+ if($('range9').value==='new')files.push(S['collect/fraction.px'])
+ const table=execute(5,S['challenge/schema.px'],S['collect/'+$('purpose').value+'.px'],files.join('\n'))
+ const args=['pages=P','volume=14']
+ for(const key of ['amount','receipt'])if($(key+'9').value)args.push(key+'='+$(key+'9').value)
+ const translate=x=>x.replaceAll('amount','独立金额').replaceAll('receipt','分页回执').replaceAll('count','笔数').replaceAll('high','最高价').replace('样本内匹配','符合的历史').replaceAll('# 可采集','可补充').replaceAll('Fraction','漏记 11.75').replaceAll('Missing','漏记 ').replace(/\bG\b/g,'六笔真实')
+ $('plan9').textContent=translate(table.split('\n')[1]).replace('可补充','覆盖全部候选需要')
+ $('table9').textContent=table
+ $('answer9').textContent=translate(execute(6,table,...args))
+ $('save9').onclick=()=>save('collection.table.px',table)
+}
+for(const id of ['purpose','range9','amount9','receipt9'])$(id).onchange=collect9
+$('tab4').onclick=()=>tab(3)
 function startExperiment(){
  for(const id of ['ten','fourteen','guard'])$(id).onchange=c5
  c5()
@@ -236,9 +275,9 @@ $('before').oninput=$('after').oninput=unused;$('measure').onclick=measure;$('mo
 $('tau').onchange=measure; $('restore').onclick=()=>{$('tau').value='strict';$('mode').value='ms';setup()}
 $('slow').onclick=()=>{$('after').value=$('mode').value==='s'?'25':'25000';measure()}
 $('export').onclick=()=>save('result.jsonl',output)
-document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(!$('three').hidden)intervene(document.querySelector('[aria-pressed=true]').dataset.mode);else if($('two').hidden)solve();else measure()}}
+document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(!$('four').hidden)collect9();else if(!$('three').hidden)intervene(document.querySelector('[aria-pressed=true]').dataset.mode);else if($('two').hidden)solve();else measure()}}
 try{
  wasm=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('WASM_B64'),c=>c.charCodeAt(0)))).exports
- $('state').textContent='●  Rust / WASM · 离线就绪';reset();setup();startExperiment()
+ $('state').textContent='●  Rust / WASM · 离线就绪';reset();setup();startExperiment();collect9();if(location.hash==='#collect'||location.pathname.includes('Praxis-Collect'))tab(3)
 }catch(e){$('state').textContent='加载失败';notice('feedback',e.message,'bad')}
 </script></html>

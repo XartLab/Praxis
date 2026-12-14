@@ -1,5 +1,6 @@
 # Praxis · 人走了，工作还能继续吗？
 
+**[从研究问题生成采集方案](docs/COLLECT.md)**　打开离线试验台第 04 页，比较增加一种历史和改变研究用途会怎样影响采集。
 **[PR 验收实验](docs/experiments/pr-01/README.md)**　运行 `cargo test --offline --test pr_acceptance`，检查两位评审发现的问题及两个刻意注入错误的对照用例。
 **[能推翻哪一句？](docs/CHALLENGE.md)**　用同样的观测找不同的答案，再看哪一项新观测值得核实。
 **[两份证据冲突时，哪些工作能继续？](docs/EVOLUTION.md#重新检验-c5)**　运行 `cargo run --offline --quiet -- intervene examples/conflict.px +TotalTen then +TotalFourteen then -TotalTen`，或打开试验台 03 页下方的 C5。

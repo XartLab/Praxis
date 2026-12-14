@@ -35,7 +35,7 @@ ael.Component("language") {
     uses = [ref.component("project"), ref.component("proof"), ref.component("timing")]
 }
 impl.Bind(ref.component("language")) {
-    owns = [impl.glob("src/challenge.rs"), impl.glob("src/construct.rs"), impl.glob("src/evolution.rs"), impl.glob("src/labels.rs"), impl.glob("src/main.rs"), impl.glob("src/schema.rs"), impl.glob("src/usage.rs")]
+    owns = [impl.glob("src/challenge.rs"), impl.glob("src/collect.rs"), impl.glob("src/construct.rs"), impl.glob("src/evolution.rs"), impl.glob("src/labels.rs"), impl.glob("src/main.rs"), impl.glob("src/schema.rs"), impl.glob("src/usage.rs")]
 }
 
 ael.Component("playground") {
@@ -89,6 +89,16 @@ impl.Bind(ref.component("language").operation("challenge")) {
     verified_by = [impl.file("docs/experiments/pr-01/ab.px"), impl.file("docs/experiments/pr-01/ac.px"), impl.file("docs/experiments/pr-01/query.px"), impl.file("docs/experiments/pr-01/records.px"), impl.file("docs/experiments/pr-01/schema.px"), impl.file("examples/challenge/baseline.px"), impl.file("examples/challenge/bounded.px"), impl.file("examples/challenge/query.px"), impl.file("examples/challenge/schema.px"), impl.file("examples/challenge/wider.px"), impl.file("tests/challenge.rs"), impl.file("tests/pr_acceptance.rs")]
 }
 
+ael.Operation(ref.component("language"), "collect") {
+    title = "生成采集方案"
+    statement = "从有限候选构造包含极小的观测组合和独立查询表。"
+    calls = [ref.component("language").operation("search")]
+}
+impl.Bind(ref.component("language").operation("collect")) {
+    code = [impl.symbol("plan", file = "src/collect.rs")]
+    verified_by = [impl.file("examples/collect/fraction.px"), impl.file("examples/collect/high.px"), impl.file("examples/collect/identify.px"), impl.file("examples/collect/interview.px"), impl.file("examples/collect/options.px"), impl.file("examples/collect/policies.px"), impl.file("examples/collect/research.px"), impl.file("tests/collect.rs")]
+}
+
 ael.Operation(ref.component("language"), "extend") {
     title = "复查历史扩展"
     statement = "复查旧项并要求新增项引用指定旧项，不认证基线来源。"
@@ -118,6 +128,16 @@ impl.Bind(ref.component("language").operation("intervene")) {
     verified_by = [impl.file("docs/experiments/pr-01/groups.px"), impl.file("examples/conflict.px"), impl.file("examples/tdx.px"), impl.file("tests/intervene.rs"), impl.file("tests/pr_acceptance.rs")]
 }
 
+ael.Operation(ref.component("language"), "lookup") {
+    title = "使用交接表"
+    statement = "根据手边已有的观测逐项给出答案，在预算内重算剩余需求。"
+    calls = [ref.component("language").operation("search")]
+}
+impl.Bind(ref.component("language").operation("lookup")) {
+    code = [impl.symbol("lookup", file = "src/collect.rs")]
+    verified_by = [impl.file("examples/collect/interview.table.px"), impl.file("examples/collect/research.table.px"), impl.file("tests/collect.rs")]
+}
+
 ael.Operation(ref.component("language"), "search") {
     title = "计算最小补充集合"
     statement = "预算不足时显式返回错误，避免误报没有可行方案。"
@@ -130,7 +150,7 @@ impl.Bind(ref.component("language").operation("search")) {
 ael.Operation(ref.component("playground"), "dispatch") {
     title = "分派浏览器请求"
     statement = "在 WASM 内调用 PX 搜索、核对、运行及判定。"
-    calls = [ref.component("language").operation("intervene"), ref.component("language").operation("search"), ref.component("proof").operation("check"), ref.component("timing").operation("follow")]
+    calls = [ref.component("language").operation("collect"), ref.component("language").operation("intervene"), ref.component("language").operation("lookup"), ref.component("language").operation("search"), ref.component("proof").operation("check"), ref.component("timing").operation("follow")]
 }
 impl.Bind(ref.component("playground").operation("dispatch")) {
     code = [impl.symbol("dispatch", file = "src/web.rs")]

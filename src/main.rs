@@ -1,6 +1,7 @@
 //! Structural reachability only. No files named in a .px program are executed.
 mod binding;
 mod challenge;
+mod collect;
 mod construct;
 mod evolution;
 mod handoff;
@@ -112,7 +113,7 @@ fn run() -> Result<bool, String> {
     };
     let name = |s: &std::ffi::OsString| s.clone().into_string().map_err(|_| "名称不是 UTF-8");
     if let [cmd, spec, query, files @ ..] = args.as_slice() {
-        if cmd == "challenge" {
+        if cmd == "challenge" || cmd == "collect" {
             if files.is_empty() {
                 return Err("需要至少一份候选记录".into());
             }
@@ -121,6 +122,10 @@ fn run() -> Result<bool, String> {
                 .map(read)
                 .collect::<Result<Vec<_>, _>>()?
                 .join("\n");
+            if cmd == "collect" {
+                println!("{}", collect::plan(&read(spec)?, &read(query)?, &records)?);
+                return Ok(true);
+            }
             let (clear, report) = challenge::run(&read(spec)?, &read(query)?, &records)?;
             println!("{report}");
             return Ok(clear);
@@ -149,6 +154,12 @@ fn run() -> Result<bool, String> {
         }
     }
     if let [cmd, file, changes @ ..] = args.as_slice() {
+        if cmd == "lookup" {
+            let values = changes.iter().map(name).collect::<Result<Vec<_>, _>>()?;
+            let (full, result) = collect::lookup(&read(file)?, &values)?;
+            println!("{result}");
+            return Ok(full);
+        }
         if cmd == "intervene" {
             let source = fs::read_to_string(file).map_err(|e| e.to_string())?;
             let changes = changes
@@ -189,7 +200,7 @@ fn run() -> Result<bool, String> {
         }
     }
     if args.len() != 1 {
-        return Err("用法 praxis challenge <schema> <query> <records>... 或 praxis inspect <schema> <terms> <id:Type> 或 praxis extend <schema> <terms> <id:Type> <extra-schema> <extra-terms> <next:Type> 或 praxis judge <case.px> 或 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
+        return Err("用法 praxis lookup <table> <字段=值>... 或 praxis collect <schema> <query> <records>... 或 praxis challenge <schema> <query> <records>... 或 praxis inspect <schema> <terms> <id:Type> 或 praxis extend <schema> <terms> <id:Type> <extra-schema> <extra-terms> <next:Type> 或 praxis judge <case.px> 或 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
     }
     let c = parse(&fs::read_to_string(&args[0]).map_err(|e| e.to_string())?)?;
     println!("目标 {}（只检查声明的依赖）", c.goal);
