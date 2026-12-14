@@ -143,11 +143,14 @@ impl Experiment {
         let mut rows = vec![];
         for g in &self.goals {
             clean.goal.clone_from(g);
-            let mut options = clean.alternatives()?;
-            if options.first().is_some_and(Set::is_empty) {
+            // Check current support before spending the repair enumeration budget.
+            if clean.reachable(&Set::new()) {
                 rows.push((Status::Ready, "已有条件足够".into()));
                 continue;
             }
+            let mut options = clean
+                .alternatives()
+                .map_err(|_| "补充方案搜索超出预算，未能完成本轮干预，请缩小候选范围")?;
             // Adding an offer must not complete another forbidden set, even if it
             // overlaps an already disputed group. Keep the original held input here.
             options.retain(|extra| {
@@ -157,7 +160,7 @@ impl Experiment {
                 })
             });
             c.goal.clone_from(g);
-            if !active.is_empty() && c.alternatives()?.first().is_some_and(Set::is_empty) {
+            if !active.is_empty() && c.reachable(&Set::new()) {
                 let mut why = format!("本轮暂搁 {reason}");
                 if !options.is_empty() {
                     why.push_str(&format!("；另一路径{}", explain(options)))

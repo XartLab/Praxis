@@ -85,7 +85,6 @@ fn parse(text: &str) -> Result<Case, String> {
     Ok(c)
 }
 
-#[cfg(test)]
 impl Case {
     fn reachable(&self, extra: &Set) -> bool {
         let mut known: Set = self.have.union(extra).cloned().collect();
