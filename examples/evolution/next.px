@@ -8,3 +8,7 @@ let limitC5 = Evidence source=examples/challenge/bounded.px observation=允许�
 let finite = Proposal previous=candidate because=limitC5 choice=对固定观测寻找不同答案并区分撤去前提 test=核对哪些结论仍有依据以及回执能解决哪些分歧
 let compare = Evidence source=tests/challenge.rs observation=候选漏单价格9至12时最高价一致，加入13时出现反例
 let challengeResult = TrialResult proposal=finite result=compare limit=有限候选来自实验者，不能证明现实可能性已穷尽
+let reuse = Evidence source=examples/collect/fraction.px observation=两种历史金额相同，最高价一致，笔数不同
+let design = Proposal previous=finite because=reuse choice=用目标差异反推观测组合并生成可带走的表 test=缩小问题能否省掉一次观测
+let handover = Evidence source=tests/collect.rs observation=只问最高价可省回执，只问61秒情境可省一道固定问题
+let production = TrialResult proposal=design result=handover limit=候选空间和可用观测由人或Agent提供，尚未测量实际劳动节省

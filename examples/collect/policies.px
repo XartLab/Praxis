@@ -1,0 +1,5 @@
+# 目标情境 61→61 秒。备选问题分别是 22.567→23，59→61，22.567→25 秒。
+let Both = Policy context=timing name=both next=no shortRise=yes longRise=no beyond=no
+let Minute = Policy context=timing name=minute next=no shortRise=yes longRise=no beyond=yes
+let Relative = Policy context=timing name=relative next=yes shortRise=yes longRise=yes beyond=no
+let Strict = Policy context=timing name=strict next=yes shortRise=no longRise=no beyond=no

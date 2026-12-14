@@ -3,7 +3,7 @@ use crate::{construct, schema};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Keep simple values compact. Delimiters and controls cannot impersonate a witness.
-fn show(value: &str) -> String {
+pub(crate) fn show(value: &str) -> String {
     if value
         .chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
@@ -14,7 +14,31 @@ fn show(value: &str) -> String {
     }
 }
 
-pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String), String> {
+pub(crate) struct Scope<'a> {
+    pub(crate) schema: schema::Schema,
+    pub(crate) records: Vec<construct::Record<'a>>,
+    pub(crate) anchor: usize,
+    pub(crate) kind: &'a str,
+    pub(crate) given: Vec<String>,
+    pub(crate) ask: Vec<String>,
+    pub(crate) probes: Vec<String>,
+}
+impl Scope<'_> {
+    pub(crate) fn peers(&self) -> Vec<&construct::Record<'_>> {
+        let base = &self.records[self.anchor];
+        self.records
+            .iter()
+            .filter(|r| {
+                self.schema.fits(r.kind, self.kind)
+                    && self
+                        .given
+                        .iter()
+                        .all(|k| r.values[k.as_str()] == base.values[k.as_str()])
+            })
+            .collect()
+    }
+}
+pub(crate) fn scope<'a>(spec: &str, query: &'a str, text: &'a str) -> Result<Scope<'a>, String> {
     let schema = schema::parse(spec)?;
     let records = construct::records(&schema, text)?;
     let lines: Vec<_> = query
@@ -29,9 +53,9 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
         return Err("需要 anchor 名字:类型".into());
     };
     let (id, kind) = target.trim().split_once(':').ok_or("缺少参照类型")?;
-    let base = records
+    let anchor = records
         .iter()
-        .find(|r| r.id == id && schema.fits(r.kind, kind))
+        .position(|r| r.id == id && schema.fits(r.kind, kind))
         .ok_or("参照记录缺失或类型不符")?;
     let fields = schema.fields(kind).ok_or("未知类型")?;
     let mut used = BTreeSet::new();
@@ -58,15 +82,31 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
     let given = parse("given", given)?;
     let ask = parse("ask", ask)?;
     let probes = parse("probe", probe)?;
-    let peers: Vec<_> = records
-        .iter()
-        .filter(|r| {
-            schema.fits(r.kind, kind)
-                && given
-                    .iter()
-                    .all(|k| r.values[k.as_str()] == base.values[k.as_str()])
-        })
-        .collect();
+    Ok(Scope {
+        schema,
+        records,
+        anchor,
+        kind,
+        given,
+        ask,
+        probes,
+    })
+}
+
+pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String), String> {
+    let scope = scope(spec, query, text)?;
+    let peers = scope.peers();
+    let Scope {
+        schema,
+        records,
+        given,
+        ask,
+        probes,
+        ..
+    } = &scope;
+    let kind = scope.kind;
+    let base = &records[scope.anchor];
+    let id = base.id;
     let common = given
         .iter()
         .map(|k| format!("{k}={}", show(base.values[k.as_str()])))
@@ -77,7 +117,7 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
         peers.len()
     )];
     let mut clear = true;
-    for field in &ask {
+    for field in ask {
         let key = field.as_str();
         let value = base.values[key];
         if let Some(other) = peers.iter().find(|r| r.values[key] != value) {
@@ -90,7 +130,7 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
             ));
             // A probe must distinguish every pair that disagrees, not just the printed witness.
             let mut useful = vec![];
-            for p in &probes {
+            for p in probes {
                 let mut seen = BTreeMap::new();
                 if peers.iter().all(|r| {
                     *seen.entry(r.values[p.as_str()]).or_insert(r.values[key]) == r.values[key]
@@ -113,7 +153,7 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
         }
     }
     // A changed premise is a sensitivity test, never a counterexample under the original givens.
-    for removed in &given {
+    for removed in given {
         let alternatives = records.iter().filter(|r| {
             schema.fits(r.kind, kind)
                 && r.values[removed.as_str()] != base.values[removed.as_str()]
@@ -121,7 +161,7 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
                     .iter()
                     .all(|k| k == removed || r.values[k.as_str()] == base.values[k.as_str()])
         });
-        for key in &ask {
+        for key in ask {
             let k = key.as_str();
             if peers.iter().any(|p| p.values[k] != base.values[k]) {
                 continue;

@@ -46,6 +46,40 @@
         }
       }
     },
+    "operation.language::collect": {
+      "signatures": {
+        "crate::collect::plan": {
+          "file": "src/collect.rs",
+          "signature_hash": "177fc8c9008729de42c482faafc889dbcb44c1dc1b0874054fe1b51b8647a2a6"
+        }
+      },
+      "verifier_files": {
+        "examples/collect/fraction.px": {
+          "content_hash": "0ef5929dfb4214489bef5d47320af413053e64b597c62e1a95f2cd978a8f32af"
+        },
+        "examples/collect/high.px": {
+          "content_hash": "98b8c9ced16571c8d4090fe90bb45fdf33b1f4dd0307875b6397fd17f1854c04"
+        },
+        "examples/collect/identify.px": {
+          "content_hash": "28e53d648df624f4416a9d829efbb02f02c0172e78ad70e2b07df61613f2ec24"
+        },
+        "examples/collect/interview.px": {
+          "content_hash": "f68622af3f51e02a20cceac854b2d1217dd25a2494fc12f1fca78eaefa03420d"
+        },
+        "examples/collect/options.px": {
+          "content_hash": "90378ff04f7822153393b7e779ecf9eccd8df5afbabeaf78fadd3f1de49842cf"
+        },
+        "examples/collect/policies.px": {
+          "content_hash": "5c6b332a119835d6bfc8704fd44baac168cba1739eedc686caa484f09fa4d9f6"
+        },
+        "examples/collect/research.px": {
+          "content_hash": "971d9bfe7ef1cc599cf5c1fb88ee3fb8cc1a818ab955d51fa7151111f383c116"
+        },
+        "tests/collect.rs": {
+          "content_hash": "352f61c164441050279992ca8db378b615af30514c6ec0ac6e6350a423203d44"
+        }
+      }
+    },
     "operation.language::extend": {
       "signatures": {
         "crate::evolution::extend": {
@@ -58,7 +92,7 @@
           "content_hash": "0b09637ce5094b967dfdafce518ee9336c616458808b1734c10df21f1d41adf6"
         },
         "examples/evolution/next.px": {
-          "content_hash": "5d5cdbee89c1706cd818acd11a7741a7147ee9be8ec32747ee642c34282d2f68"
+          "content_hash": "a380c7a37816ce2fe434caeb9fb1b0e410783ca378ad7c8d1fa532325ef80846"
         },
         "tests/evolution.rs": {
           "content_hash": "8567223a47552469cf1f445f07c4cad0f700a637cbb734b4b8ec67fe464bc3be"
@@ -109,6 +143,25 @@
         }
       }
     },
+    "operation.language::lookup": {
+      "signatures": {
+        "crate::collect::lookup": {
+          "file": "src/collect.rs",
+          "signature_hash": "f80c4a550183a2e2bc065ae422b26f699b4a8aa49e2696c56ecd5b8415227c4c"
+        }
+      },
+      "verifier_files": {
+        "examples/collect/interview.table.px": {
+          "content_hash": "18cb5b8b30cfddc74992131c5639421c876fa75fb9b7c18e1a8de2160abb0a3c"
+        },
+        "examples/collect/research.table.px": {
+          "content_hash": "686c2baef4096966e208d9aa4ebc486d67e8760761f2fea65a0afb3b95163a65"
+        },
+        "tests/collect.rs": {
+          "content_hash": "352f61c164441050279992ca8db378b615af30514c6ec0ac6e6350a423203d44"
+        }
+      }
+    },
     "operation.language::search": {
       "signatures": {
         "crate::labels::Case::alternatives": {
@@ -133,7 +186,7 @@
       },
       "verifier_files": {
         "web/test.mjs": {
-          "content_hash": "5a82d2e5d66c2977b4d97fcac59aeec2705821fbd4f9105e1268c9fcac57038d"
+          "content_hash": "efa518d500f69fbeb1b171ab4a372de8dc42fe659af383940647fff3a09676de"
         }
       }
     },

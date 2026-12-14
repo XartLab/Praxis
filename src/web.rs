@@ -57,6 +57,20 @@ fn proof_for(c: &Case, choice: &Set) -> Result<String, String> {
 }
 
 fn dispatch(op: u32, txt: &str) -> Result<String, String> {
+    if op == 5 {
+        let mut input = txt.splitn(3, '\0');
+        return crate::collect::plan(
+            input.next().unwrap(),
+            input.next().ok_or("缺少问题")?,
+            input.next().ok_or("缺少候选")?,
+        );
+    }
+    if op == 6 {
+        let mut parts = txt.split('\0');
+        let table = parts.next().unwrap();
+        return crate::collect::lookup(table, &parts.map(str::to_owned).collect::<Vec<_>>())
+            .map(|(_, r)| r);
+    }
     if op == 4 {
         let (spec, changes) = txt.split_once('\0').ok_or("缺少干预参数")?;
         return crate::usage::run(spec, changes);

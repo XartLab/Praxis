@@ -1,0 +1,9 @@
+# 仅限给定的 4 条候选。未取得新观测。
+# 可采集 longRise + shortRise
+given context
+ask next
+probe shortRise longRise beyond
+let Both = Row context=timing next=no shortRise=yes longRise=no beyond=no
+let Minute = Row context=timing next=no shortRise=yes longRise=no beyond=yes
+let Relative = Row context=timing next=yes shortRise=yes longRise=yes beyond=no
+let Strict = Row context=timing next=yes shortRise=no longRise=no beyond=no
