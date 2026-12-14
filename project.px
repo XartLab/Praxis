@@ -53,7 +53,7 @@ verify project.query tests/project.rs
 
 operation language.intervene src/usage.rs run | 按用途复核 | 按轮复核用途，暂搁参与已声明冲突的输入，保留独立路径。
 calls language.intervene language.search
-verify language.intervene tests/intervene.rs examples/tdx.px examples/conflict.px
+verify language.intervene tests/intervene.rs examples/tdx.px examples/conflict.px tests/pr_acceptance.rs docs/experiments/pr-01/groups.px
 
 operation language.inspect src/construct.rs check | 检查构造项 | 按用户类型核对字段与引用，列出目标依赖。
 verify language.inspect tests/evolution.rs examples/evolution/base.px examples/evolution/first.px
@@ -63,4 +63,4 @@ calls language.extend language.inspect
 verify language.extend tests/evolution.rs examples/evolution/extension.px examples/evolution/next.px
 
 operation language.challenge src/challenge.rs run | 寻找有条件的反例 | 对固定字段逐项寻找反例，另列撤去单个前提的结果和候选观测。
-verify language.challenge tests/challenge.rs examples/challenge/schema.px examples/challenge/query.px examples/challenge/baseline.px examples/challenge/bounded.px examples/challenge/wider.px
+verify language.challenge tests/challenge.rs examples/challenge/schema.px examples/challenge/query.px examples/challenge/baseline.px examples/challenge/bounded.px examples/challenge/wider.px tests/pr_acceptance.rs docs/experiments/pr-01/ab.px docs/experiments/pr-01/ac.px docs/experiments/pr-01/query.px docs/experiments/pr-01/schema.px docs/experiments/pr-01/records.px

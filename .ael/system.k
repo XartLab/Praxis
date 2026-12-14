@@ -86,7 +86,7 @@ ael.Operation(ref.component("language"), "challenge") {
 }
 impl.Bind(ref.component("language").operation("challenge")) {
     code = [impl.symbol("run", file = "src/challenge.rs")]
-    verified_by = [impl.file("examples/challenge/baseline.px"), impl.file("examples/challenge/bounded.px"), impl.file("examples/challenge/query.px"), impl.file("examples/challenge/schema.px"), impl.file("examples/challenge/wider.px"), impl.file("tests/challenge.rs")]
+    verified_by = [impl.file("docs/experiments/pr-01/ab.px"), impl.file("docs/experiments/pr-01/ac.px"), impl.file("docs/experiments/pr-01/query.px"), impl.file("docs/experiments/pr-01/records.px"), impl.file("docs/experiments/pr-01/schema.px"), impl.file("examples/challenge/baseline.px"), impl.file("examples/challenge/bounded.px"), impl.file("examples/challenge/query.px"), impl.file("examples/challenge/schema.px"), impl.file("examples/challenge/wider.px"), impl.file("tests/challenge.rs"), impl.file("tests/pr_acceptance.rs")]
 }
 
 ael.Operation(ref.component("language"), "extend") {
@@ -115,7 +115,7 @@ ael.Operation(ref.component("language"), "intervene") {
 }
 impl.Bind(ref.component("language").operation("intervene")) {
     code = [impl.symbol("run", file = "src/usage.rs")]
-    verified_by = [impl.file("examples/conflict.px"), impl.file("examples/tdx.px"), impl.file("tests/intervene.rs")]
+    verified_by = [impl.file("docs/experiments/pr-01/groups.px"), impl.file("examples/conflict.px"), impl.file("examples/tdx.px"), impl.file("tests/intervene.rs"), impl.file("tests/pr_acceptance.rs")]
 }
 
 ael.Operation(ref.component("language"), "search") {

@@ -2,6 +2,18 @@
 use crate::{construct, schema};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Keep simple values compact. Delimiters and controls cannot impersonate a witness.
+fn show(value: &str) -> String {
+    if value
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    {
+        value.to_owned()
+    } else {
+        format!("{value:?}")
+    }
+}
+
 pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String), String> {
     let schema = schema::parse(spec)?;
     let records = construct::records(&schema, text)?;
@@ -57,7 +69,7 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
         .collect();
     let common = given
         .iter()
-        .map(|k| format!("{k}={}", base.values[k.as_str()]))
+        .map(|k| format!("{k}={}", show(base.values[k.as_str()])))
         .collect::<Vec<_>>()
         .join(" ");
     let mut report = vec![format!(
@@ -71,8 +83,10 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
         if let Some(other) = peers.iter().find(|r| r.values[key] != value) {
             clear = false;
             report.push(format!(
-                "{key}\t反例\t{id}={value}，{}={}",
-                other.id, other.values[key]
+                "{key}\t反例\t{id}={}，{}={}",
+                show(value),
+                other.id,
+                show(other.values[key])
             ));
             // A probe must distinguish every pair that disagrees, not just the printed witness.
             let mut useful = vec![];
@@ -87,12 +101,15 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
             if useful.is_empty() {
                 report.push("  所列单项观测均不足".into())
             } else {
-                report.push(format!("  可尝试核实 {}（尚未取得）", useful.join(" 或 ")))
+                report.push(format!(
+                    "  可尝试核实 {}（未列入固定前提）",
+                    useful.join(" 或 ")
+                ))
             }
         } else if peers.len() == 1 {
-            report.push(format!("{key}\t仅有参照\t{id}={value}，缺少对照"));
+            report.push(format!("{key}\t仅有参照\t{id}={}，缺少对照", show(value)));
         } else {
-            report.push(format!("{key}\t样本内一致\t{value}"));
+            report.push(format!("{key}\t样本内一致\t{}", show(value)));
         }
     }
     // A changed premise is a sensitivity test, never a counterexample under the original givens.
@@ -112,7 +129,9 @@ pub(crate) fn run(spec: &str, query: &str, text: &str) -> Result<(bool, String),
             if let Some(r) = alternatives.clone().find(|r| r.values[k] != base.values[k]) {
                 report.push(format!(
                     "仅撤去 {removed} 后 {k} 有分歧（{id}={}，{}={}），不改变本轮判断",
-                    base.values[k], r.id, r.values[k]
+                    show(base.values[k]),
+                    r.id,
+                    show(r.values[k])
                 ));
             }
         }

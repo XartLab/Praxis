@@ -1,0 +1,4 @@
+let Original6 = Trial pr=6 suite=green implementation=Original reviewer=fail targeted=pass
+let Mutant6 = Trial pr=6 suite=green implementation=Mutant reviewer=fail targeted=fail
+let Original7 = Trial pr=7 suite=green implementation=Original reviewer=fail targeted=pass
+let Mutant7 = Trial pr=7 suite=green implementation=Mutant reviewer=fail targeted=fail

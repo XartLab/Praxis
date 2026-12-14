@@ -1,0 +1,10 @@
+declare A B C D X Y Z
+have A
+have B
+have C
+have D
+forbid A B
+forbid B C
+use X via A
+use Y via C
+use Z via D

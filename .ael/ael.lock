@@ -8,6 +8,21 @@
         }
       },
       "verifier_files": {
+        "docs/experiments/pr-01/ab.px": {
+          "content_hash": "336c81e2bf7b7725f2b4adcb86637651600f0a1fa6e7df94d7b7d8aa65d18ee8"
+        },
+        "docs/experiments/pr-01/ac.px": {
+          "content_hash": "049d8fac998306b3682b400ab6cba89a93f05b338f8356c3f39830504a8b0d48"
+        },
+        "docs/experiments/pr-01/query.px": {
+          "content_hash": "5445aee3db286b57a08d9c055b8a6d1bf51c54d42b4906a26f8a0b7a2326d3ee"
+        },
+        "docs/experiments/pr-01/records.px": {
+          "content_hash": "efe17f1e52bb87534c52b71485f517fd28bd91b12e5e20ba8ddef836026bd683"
+        },
+        "docs/experiments/pr-01/schema.px": {
+          "content_hash": "398402a3f9c59bc1c41f97c850de9873d1f70e92f5b3768214085b56bb2cfcb6"
+        },
         "examples/challenge/baseline.px": {
           "content_hash": "9e9e2f4840a75c47ac92e28d48d95ead80813bb92a95a9b2a907f4d3d5711d8a"
         },
@@ -25,6 +40,9 @@
         },
         "tests/challenge.rs": {
           "content_hash": "73de7aeb186be6a02c4e2255322ecf52b125c924f0376147c9b638321bb9e140"
+        },
+        "tests/pr_acceptance.rs": {
+          "content_hash": "f7ea2c3c8597c73345378709a7aedf9580585d6d43fcdd70856ff38c3688dfa3"
         }
       }
     },
@@ -74,6 +92,9 @@
         }
       },
       "verifier_files": {
+        "docs/experiments/pr-01/groups.px": {
+          "content_hash": "fbeb58bd733edeffb5cf179f88234e4922197d9d1f84283480dbc7678f2dd998"
+        },
         "examples/conflict.px": {
           "content_hash": "48db67b564bcfed05338d0b8bce08a3871202156859023425e6edb1ed650e890"
         },
@@ -82,6 +103,9 @@
         },
         "tests/intervene.rs": {
           "content_hash": "0b7785ea52043367068b4fe887894f9547d72afa39c3192fc94184760a321b05"
+        },
+        "tests/pr_acceptance.rs": {
+          "content_hash": "f7ea2c3c8597c73345378709a7aedf9580585d6d43fcdd70856ff38c3688dfa3"
         }
       }
     },

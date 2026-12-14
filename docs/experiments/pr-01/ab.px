@@ -1,0 +1,2 @@
+let A = Sample request=x source=one outcome=1
+let B = Sample request=x source=one outcome=2，C=3

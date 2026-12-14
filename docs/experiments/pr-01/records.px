@@ -1,0 +1,2 @@
+let A = Sample request=x source=one outcome=yes
+let B = Sample request=y source=two outcome=no
