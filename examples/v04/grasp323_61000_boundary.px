@@ -1,0 +1,39 @@
+# Grasp323 boundary case at before=61000 ms (previously crashed legacy `praxis run` with exit 1
+# while `praxis judge` falsely exited 0).
+# Under the generated probe set {61000->61000, 61000->62000, 59000->60000, 59000->61000},
+# `minute` and `both` agree on EVERY probe:
+# - `judge_61000_61000` resolves cleanly in 1 question because `minute` and `both` are in the same equivalence class!
+# - `identify_rule` terminates cleanly with an INDISTINGUISHABLE(both, minute) leaf instead of crashing.
+
+have timing_bench
+
+world strict {
+  61000->61000=true,
+  61000->62000=false,
+  59000->60000=false,
+  59000->61000=false
+}
+
+world relative {
+  61000->61000=true,
+  61000->62000=true,
+  59000->60000=true,
+  59000->61000=true
+}
+
+world minute {
+  61000->61000=false,
+  61000->62000=false,
+  59000->60000=true,
+  59000->61000=false
+}
+
+world both {
+  61000->61000=false,
+  61000->62000=false,
+  59000->60000=true,
+  59000->61000=false
+}
+
+use identify_rule ask _world probes 61000->61000 61000->62000 59000->60000 59000->61000 needs timing_bench
+use judge_61000_61000 ask 61000->61000 probes 61000->61000 61000->62000 59000->60000 59000->61000 needs timing_bench

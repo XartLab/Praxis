@@ -1,0 +1,35 @@
+# TDX conflicting independent readings (obs_vol10 vs obs_vol14):
+# - Global state is CONFLICT with exact MUS = {obs_vol10, obs_vol14}.
+# - Every MCS ({obs_pages, obs_vol10} and {obs_pages, obs_vol14}) agrees on High=12,
+#   so High is flagged robust_under_mcs=(high=12) while Count/Volume/VWAP are NOT robust.
+
+have pages_raw
+
+world R {
+  pages=P,
+  high=12,
+  count=4,
+  volume=10,
+  amount=103,
+  vwap=103/10,
+  receipt=resend
+}
+
+world G {
+  pages=P,
+  high=12,
+  count=6,
+  volume=14,
+  amount=150,
+  vwap=75/7,
+  receipt=genuine
+}
+
+observe obs_pages pages=P source="tdx_raw_pages"
+observe obs_vol10 volume=10 source="independent_feed_A"
+observe obs_vol14 volume=14 source="independent_feed_B"
+
+use High ask high needs pages_raw
+use Count ask count needs pages_raw
+use Volume ask volume needs pages_raw
+use VWAP ask vwap needs pages_raw

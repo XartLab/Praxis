@@ -1,285 +1,680 @@
-//! Structural reachability only. No files named in a .px program are executed.
-mod binding;
-mod challenge;
-mod collect;
-mod construct;
-mod evolution;
-mod handoff;
-mod judgment;
-mod labels;
-#[cfg(not(target_arch = "wasm32"))]
-mod project;
-mod proof;
-mod schema;
-mod usage;
-#[cfg(target_arch = "wasm32")]
-mod web;
-use std::{collections::BTreeSet, env, fs, process::ExitCode};
+#![forbid(unsafe_code)]
 
-type Set = BTreeSet<String>;
+use praxis::eval::{eval_all, eval_use, sensitivity, CommitStatus, EvalStatus, UseEval};
+use praxis::history::{NodeStatus, ResolvedHistory};
+use praxis::inquire::{inquire_adaptive, inquire_batch, BatchOutcome, PlanNode, Strategy};
+use praxis::ir::{escape_str, Value};
+use std::env;
+use std::fs;
+use std::process::ExitCode;
 
-#[derive(Default)]
-struct Case {
-    have: Set,
-    offers: Set,
-    goal: String,
-    rules: Vec<(String, Set)>,
-}
-
-fn parse(text: &str) -> Result<Case, String> {
-    let mut c = Case::default();
-    let mut declared = Set::new();
-    let mut refs = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let words: Vec<_> = line.split('#').next().unwrap().split_whitespace().collect();
-        let bad = || format!("第 {} 行无法解析或声明重复", i + 1);
-        let name = |s: &str| {
-            s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && s.bytes()
-                    .all(|x| x.is_ascii_alphanumeric() || x == b'_' || x == b'.')
-                && !matches!(s, "offer" | "have" | "want" | "by" | "declare")
-        };
-        match words.as_slice() {
-            ["declare", names @ ..] if !names.is_empty() && names.iter().all(|x| name(x)) => {
-                for x in names {
-                    if !declared.insert(x.to_string()) {
-                        return Err(format!("第 {} 行重复声明 {x}", i + 1));
-                    }
-                }
-                continue;
-            }
-            ["want", _] if !c.goal.is_empty() => {
-                return Err(format!("第 {} 行重复 want，已指定 {}", i + 1, c.goal))
-            }
-            [] => continue,
-            ["want", x] if name(x) && c.goal.is_empty() => c.goal = x.to_string(),
-            ["have", x] if name(x) && c.have.insert(x.to_string()) => (),
-            ["offer", x] if name(x) && c.offers.insert(x.to_string()) => (),
-            [out, "<-", args @ ..]
-                if name(out) && !args.is_empty() && args.iter().all(|x| name(x)) =>
-            {
-                c.rules.push((
-                    out.to_string(),
-                    args.iter().map(|x| x.to_string()).collect(),
-                ));
-            }
-            _ => return Err(bad()),
-        }
-        for x in words {
-            if name(x) {
-                refs.push((i + 1, x));
-            }
-        }
-    }
-    if c.goal.is_empty() || c.offers.contains(&c.goal) || !c.offers.is_disjoint(&c.have) {
-        return Err("需要一个 want，不能直接交接目标或重复提供已有条件".into());
-    }
-    if declared.is_empty() {
-        declared.extend(c.have.union(&c.offers).cloned());
-        declared.extend(c.rules.iter().map(|r| r.0.clone()));
-    }
-    for (line, x) in refs {
-        if !declared.contains(x) {
-            return Err(format!("第 {line} 行未定义名称 {x}"));
-        }
-    }
-    Ok(c)
-}
-
-impl Case {
-    fn reachable(&self, extra: &Set) -> bool {
-        let mut known: Set = self.have.union(extra).cloned().collect();
-        loop {
-            let n = known.len();
-            for (out, inputs) in &self.rules {
-                if inputs.is_subset(&known) {
-                    known.insert(out.clone());
-                }
-            }
-            if known.contains(&self.goal) {
-                return true;
-            }
-            if known.len() == n {
-                return false;
-            }
-        }
-    }
-}
-
-fn run() -> Result<bool, String> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let read = |path: &std::ffi::OsString| {
-        fs::read_to_string(path).map_err(|e| format!("{} {e}", path.to_string_lossy()))
-    };
-    let name = |s: &std::ffi::OsString| s.clone().into_string().map_err(|_| "名称不是 UTF-8");
-    if let [cmd, spec, query, files @ ..] = args.as_slice() {
-        if cmd == "challenge" || cmd == "collect" {
-            if files.is_empty() {
-                return Err("需要至少一份候选记录".into());
-            }
-            let records = files
-                .iter()
-                .map(read)
-                .collect::<Result<Vec<_>, _>>()?
-                .join("\n");
-            if cmd == "collect" {
-                println!("{}", collect::plan(&read(spec)?, &read(query)?, &records)?);
-                return Ok(true);
-            }
-            let (clear, report) = challenge::run(&read(spec)?, &read(query)?, &records)?;
-            println!("{report}");
-            return Ok(clear);
-        }
-    }
-    if let [cmd, spec, terms, target] = args.as_slice() {
-        if cmd == "inspect" {
-            let schema = schema::parse(&read(spec)?)?;
-            let trace = construct::check(&schema, &read(terms)?, &name(target)?)?;
-            println!("构造与引用检查通过（未验证内容真实性）\n{}", trace.trace);
-            return Ok(true);
-        }
-    }
-    if let [cmd, spec, terms, target, extension, additions, next] = args.as_slice() {
-        if cmd == "extend" {
-            let result = evolution::extend(
-                &read(spec)?,
-                &read(terms)?,
-                &name(target)?,
-                &read(extension)?,
-                &read(additions)?,
-                &name(next)?,
-            )?;
-            println!("仅核对所给文件的结构，未验证历史来源与内容真实性。\n{result}");
-            return Ok(true);
-        }
-    }
-    if let [cmd, file, changes @ ..] = args.as_slice() {
-        if cmd == "lookup" {
-            let values = changes.iter().map(name).collect::<Result<Vec<_>, _>>()?;
-            let (full, result) = collect::lookup(&read(file)?, &values)?;
-            println!("{result}");
-            return Ok(full);
-        }
-        if cmd == "intervene" {
-            let source = fs::read_to_string(file).map_err(|e| e.to_string())?;
-            let changes = changes
-                .iter()
-                .map(|c| c.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ");
-            println!("{}", usage::run(&source, &changes)?);
-            return Ok(true);
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if args.first().is_some_and(|c| c == "project") {
-        return project::run(&args[1..]);
-    }
-    if let [cmd, file] = args.as_slice() {
-        if cmd == "judge" {
-            println!(
-                "{}",
-                judgment::run(&fs::read_to_string(file).map_err(|e| e.to_string())?)?
-            );
-            return Ok(true);
-        }
-    }
-    if args.first().is_some_and(|cmd| cmd == "run") {
-        return binding::run(&args[1..]);
-    }
-    if let [cmd, spec, input] = args.as_slice() {
-        if cmd == "check" {
-            let c = parse(&fs::read_to_string(spec).map_err(|e| e.to_string())?)?;
-            let support = proof::check(&c, &fs::read_to_string(input).map_err(|e| e.to_string())?)?;
-            println!("{} 在声明条件下可推出（未执行）\n{support}", c.goal);
-            return Ok(true);
-        }
-        if cmd == "rebuild" {
-            let c = parse(&fs::read_to_string(spec).map_err(|e| e.to_string())?)?;
-            return handoff::rebuild(&c, input);
-        }
-    }
-    if args.len() != 1 {
-        return Err("用法 praxis lookup <table> <字段=值>... 或 praxis collect <schema> <query> <records>... 或 praxis challenge <schema> <query> <records>... 或 praxis inspect <schema> <terms> <id:Type> 或 praxis extend <schema> <terms> <id:Type> <extra-schema> <extra-terms> <next:Type> 或 praxis judge <case.px> 或 praxis <file.px> 或 praxis check <file.px> <proof.px> 或 praxis rebuild <file.px> <timing.ms>".into());
-    }
-    let c = parse(&fs::read_to_string(&args[0]).map_err(|e| e.to_string())?)?;
-    println!("目标 {}（只检查声明的依赖）", c.goal);
-    let options = c.alternatives()?;
-    if options.is_empty() {
-        println!("现有候选不足");
-        return Ok(false);
-    }
-    for s in options {
-        if s.is_empty() {
-            println!("已有条件足够");
-        } else {
-            println!("可补充 {}", s.into_iter().collect::<Vec<_>>().join(" + "));
-        }
-    }
-    Ok(true)
+fn usage_text() -> &'static str {
+    "PX 0.4 minimal pure-Rust kernel\n\n\
+     Usage:\n\
+       praxis check <file.px>\n\
+       praxis eval <file.px> [--use <name>] [--json]\n\
+       praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--json]\n\
+       praxis sensitivity <file.px> [--use <name>] [--json]\n\
+       praxis trace <file.px> [--json]\n"
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(2),
-        Err(e) => {
-            eprintln!("{e}");
-            ExitCode::FAILURE
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print!("{}", usage_text());
+        return ExitCode::SUCCESS;
+    }
+    match run(&args) {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(1)
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const EX: &str = include_str!("../examples/handoff.px");
-    fn options(text: &str) -> Vec<Set> {
-        parse(text).unwrap().alternatives().unwrap()
+fn run(args: &[String]) -> Result<String, String> {
+    let cmd = args[0].as_str();
+    let file = args
+        .get(1)
+        .ok_or_else(|| format!("missing input .px file\n\n{}", usage_text()))?;
+    let source = fs::read_to_string(file).map_err(|e| format!("cannot read '{file}': {e}"))?;
+    let (prog, hist) = praxis::load(&source)?;
+
+    let mut use_filter: Option<String> = None;
+    let mut mode = "adaptive".to_string();
+    let mut strategy = Strategy::Auto;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--use" => {
+                i += 1;
+                use_filter = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--use requires a value".to_string())?
+                        .clone(),
+                );
+            }
+            "--mode" => {
+                i += 1;
+                mode = args
+                    .get(i)
+                    .ok_or_else(|| "--mode requires 'adaptive' or 'batch'".to_string())?
+                    .clone();
+            }
+            "--strategy" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "--strategy requires auto|exact|ec2".to_string())?;
+                strategy = match s.as_str() {
+                    "auto" => Strategy::Auto,
+                    "exact" => Strategy::Exact,
+                    "ec2" => Strategy::Ec2,
+                    other => return Err(format!("unknown strategy '{other}' (expected auto|exact|ec2)")),
+                };
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
     }
-    #[test]
-    fn two_routes() {
-        assert_eq!(
-            options(EX),
-            vec![
-                Set::from(["Predictions".into()]),
-                Set::from(["Timing".into(), "Generator".into()])
-            ]
-        );
+
+    match cmd {
+        "check" => Ok(format!(
+            "OK: {} worlds, {} uses, {} events ({} active independent, {} circular-blocked, {} commits)",
+            prog.worlds.len(),
+            prog.uses.len(),
+            hist.nodes.len(),
+            hist.active_evidence.len(),
+            hist.blocked_circular.len(),
+            hist.commits.len()
+        )),
+        "eval" => {
+            let results: Vec<UseEval> = match &use_filter {
+                Some(name) => {
+                    let u = prog
+                        .use_spec(name)
+                        .ok_or_else(|| format!("unknown use '{name}'"))?;
+                    vec![eval_use(&prog, &hist, u)]
+                }
+                None => eval_all(&prog, &hist),
+            };
+            if as_json {
+                Ok(eval_to_json(&hist, &results))
+            } else {
+                Ok(eval_to_text(&hist, &results))
+            }
+        }
+        "inquire" => {
+            let name = use_filter
+                .as_deref()
+                .ok_or_else(|| "inquire requires --use <name>".to_string())?;
+            let u = prog
+                .use_spec(name)
+                .ok_or_else(|| format!("unknown use '{name}'"))?;
+            match mode.as_str() {
+                "adaptive" => {
+                    let plan = inquire_adaptive(&prog, &hist, u, strategy)?;
+                    if as_json {
+                        Ok(adaptive_to_json(&plan))
+                    } else {
+                        Ok(adaptive_to_text(&plan))
+                    }
+                }
+                "batch" => {
+                    let plan = inquire_batch(&prog, &hist, u)?;
+                    if as_json {
+                        Ok(batch_to_json(&plan))
+                    } else {
+                        Ok(batch_to_text(&plan))
+                    }
+                }
+                other => Err(format!("unknown mode '{other}' (expected adaptive|batch)")),
+            }
+        }
+        "sensitivity" => {
+            let targets: Vec<&praxis::ir::UseSpec> = match &use_filter {
+                Some(name) => vec![prog
+                    .use_spec(name)
+                    .ok_or_else(|| format!("unknown use '{name}'"))?],
+                None => prog.uses.iter().collect(),
+            };
+            let pairs: Vec<(String, Vec<praxis::eval::SensitivityEntry>)> = targets
+                .into_iter()
+                .map(|u| (u.name.clone(), sensitivity(&prog, &hist, u)))
+                .collect();
+            if as_json {
+                Ok(sensitivity_to_json(&pairs))
+            } else {
+                Ok(sensitivity_to_text(&pairs))
+            }
+        }
+        "trace" => {
+            if as_json {
+                Ok(trace_to_json(&hist))
+            } else {
+                Ok(trace_to_text(&hist))
+            }
+        }
+        other => Err(format!("unknown subcommand '{other}'\n\n{}", usage_text())),
     }
-    #[test]
-    fn missing_tool() {
-        assert!(options(&EX.replace("have Ask", "")).is_empty());
-    }
-    #[test]
-    fn already_ready() {
-        assert_eq!(
-            options(&EX.replace("offer Predictions", "have Predictions")),
-            vec![Set::new()]
-        );
-    }
-    #[test]
-    fn cycle_needs_seed() {
-        assert!(options("want A\nA <- B\nB <- A").is_empty());
-    }
-    #[test]
-    fn malformed() {
-        for s in [
-            "",
-            "want A\noffer A",
-            "want A\nA <-",
-            "want A\nA <- B by run.py",
-            "want A\nwant B",
-            "want A\nhave B\noffer B",
-        ] {
-            assert!(parse(s).is_err());
+}
+
+fn jstr(s: &str) -> String {
+    format!("\"{}\"", escape_str(s))
+}
+
+fn kv_text(kvs: &[(String, Value)]) -> String {
+    kvs.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn kv_json(kvs: &[(String, Value)]) -> String {
+    let body: Vec<String> = kvs
+        .iter()
+        .map(|(k, v)| format!("{}:{}", jstr(k), jstr(&v.to_string())))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
+fn list_json(items: &[String]) -> String {
+    format!("[{}]", items.iter().map(|s| jstr(s)).collect::<Vec<_>>().join(","))
+}
+
+fn eval_to_text(hist: &ResolvedHistory, results: &[UseEval]) -> String {
+    let mut lines = Vec::new();
+    if !hist.blocked_circular.is_empty() {
+        lines.push("blocked_circular:".to_string());
+        for b in &hist.blocked_circular {
+            let assump: Vec<&str> = b.transitive_assumptions.iter().map(|s| s.as_str()).collect();
+            lines.push(format!(
+                "  - {} ({}={}) blocked: depends on candidate assumption [{}]",
+                b.id,
+                b.attr.as_deref().unwrap_or("?"),
+                b.value.as_ref().map(|v| v.to_string()).unwrap_or_default(),
+                assump.join(", ")
+            ));
         }
     }
-    #[test]
-    fn no_redundant_offers() {
-        assert_eq!(
-            options("want A\noffer B\noffer C\nA <- B\nA <- B C"),
-            vec![Set::from(["B".into()])]
-        );
+    for r in results {
+        match &r.status {
+            EvalStatus::Unsupported { missing } => {
+                lines.push(format!(
+                    "{}: UNSUPPORTED missing=[{}]",
+                    r.use_name,
+                    missing.join(", ")
+                ));
+            }
+            EvalStatus::Conflict(c) => {
+                let mus_str: Vec<String> = c
+                    .muses
+                    .iter()
+                    .map(|m| format!("{{{}}}", m.join(", ")))
+                    .collect();
+                let robust = match &c.robust_value {
+                    Some(v) => format!(" robust_under_mcs=({})", kv_text(v)),
+                    None => String::new(),
+                };
+                lines.push(format!(
+                    "{}: CONFLICT mus=[{}]{}",
+                    r.use_name,
+                    mus_str.join(", "),
+                    robust
+                ));
+            }
+            EvalStatus::Ready {
+                value,
+                surviving_worlds,
+                ..
+            } => {
+                lines.push(format!(
+                    "{}: READY value=({}) worlds=[{}]",
+                    r.use_name,
+                    kv_text(value),
+                    surviving_worlds.join(", ")
+                ));
+            }
+            EvalStatus::Breakdown {
+                classes,
+                witness_pair,
+                ..
+            } => {
+                let cls: Vec<String> = classes
+                    .iter()
+                    .map(|c| format!("({}) <- [{}]", kv_text(&c.ask_values), c.world_ids.join(",")))
+                    .collect();
+                lines.push(format!(
+                    "{}: BREAKDOWN witness=({}, {}) classes=[{}]",
+                    r.use_name,
+                    witness_pair.0,
+                    witness_pair.1,
+                    cls.join(" | ")
+                ));
+            }
+        }
+        match &r.commit_status {
+            CommitStatus::None => {}
+            CommitStatus::Current { commit_id, actor } => {
+                lines.push(format!("  commit: CURRENT ({commit_id} by {actor})"));
+            }
+            CommitStatus::Stale {
+                commit_id,
+                actor,
+                reason,
+            } => {
+                lines.push(format!("  commit: STALE ({commit_id} by {actor}: {reason})"));
+            }
+        }
     }
+    lines.join("\n")
+}
+
+fn eval_to_json(hist: &ResolvedHistory, results: &[UseEval]) -> String {
+    let blocked: Vec<String> = hist
+        .blocked_circular
+        .iter()
+        .map(|b| {
+            let assump: Vec<String> = b.transitive_assumptions.iter().cloned().collect();
+            format!(
+                "{{\"id\":{},\"hash\":{},\"assumptions\":{}}}",
+                jstr(&b.id),
+                jstr(&b.hash),
+                list_json(&assump)
+            )
+        })
+        .collect();
+    let uses: Vec<String> = results
+        .iter()
+        .map(|r| {
+            let status_json = match &r.status {
+                EvalStatus::Unsupported { missing } => {
+                    format!("\"status\":\"UNSUPPORTED\",\"missing\":{}", list_json(missing))
+                }
+                EvalStatus::Conflict(c) => {
+                    let muses: Vec<String> = c.muses.iter().map(|m| list_json(m)).collect();
+                    let mcses: Vec<String> = c.mcses.iter().map(|m| list_json(m)).collect();
+                    let robust = match &c.robust_value {
+                        Some(v) => kv_json(v),
+                        None => "null".to_string(),
+                    };
+                    format!(
+                        "\"status\":\"CONFLICT\",\"muses\":[{}],\"mcses\":[{}],\"truncated\":{},\"robust_value\":{}",
+                        muses.join(","),
+                        mcses.join(","),
+                        c.mus_truncated,
+                        robust
+                    )
+                }
+                EvalStatus::Ready {
+                    value,
+                    surviving_worlds,
+                    supporting_evidence,
+                } => format!(
+                    "\"status\":\"READY\",\"value\":{},\"surviving_worlds\":{},\"supporting_evidence\":{}",
+                    kv_json(value),
+                    list_json(surviving_worlds),
+                    list_json(supporting_evidence)
+                ),
+                EvalStatus::Breakdown {
+                    classes,
+                    witness_pair,
+                    surviving_worlds,
+                } => {
+                    let cls: Vec<String> = classes
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{{\"ask\":{},\"worlds\":{},\"weight\":{}}}",
+                                kv_json(&c.ask_values),
+                                list_json(&c.world_ids),
+                                c.total_weight
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "\"status\":\"BREAKDOWN\",\"witness_pair\":[{},{}],\"surviving_worlds\":{},\"classes\":[{}]",
+                        jstr(&witness_pair.0),
+                        jstr(&witness_pair.1),
+                        list_json(surviving_worlds),
+                        cls.join(",")
+                    )
+                }
+            };
+            let commit_json = match &r.commit_status {
+                CommitStatus::None => "\"commit\":null".to_string(),
+                CommitStatus::Current { commit_id, actor } => format!(
+                    "\"commit\":{{\"state\":\"CURRENT\",\"id\":{},\"actor\":{}}}",
+                    jstr(commit_id),
+                    jstr(actor)
+                ),
+                CommitStatus::Stale {
+                    commit_id,
+                    actor,
+                    reason,
+                } => format!(
+                    "\"commit\":{{\"state\":\"STALE\",\"id\":{},\"actor\":{},\"reason\":{}}}",
+                    jstr(commit_id),
+                    jstr(actor),
+                    jstr(reason)
+                ),
+            };
+            format!("{{\"use\":{},{status_json},{commit_json}}}", jstr(&r.use_name))
+        })
+        .collect();
+    format!(
+        "{{\"evidence_fingerprint\":{},\"blocked_circular\":[{}],\"uses\":[{}]}}",
+        jstr(&hist.current_evidence_fingerprint),
+        blocked.join(","),
+        uses.join(",")
+    )
+}
+
+fn adaptive_to_text(plan: &praxis::inquire::AdaptivePlan) -> String {
+    let mut lines = vec![format!(
+        "inquire {} [adaptive/{}] worst_cost={:.3} expected_cost={:.3} indistinguishable={}",
+        plan.use_name,
+        plan.strategy_used,
+        plan.worst_cost,
+        plan.expected_cost,
+        plan.has_indistinguishable_leaf
+    )];
+    render_node(&plan.root, 1, &mut lines);
+    lines.join("\n")
+}
+
+fn render_node(node: &PlanNode, depth: usize, out: &mut Vec<String>) {
+    let indent = "  ".repeat(depth);
+    match node {
+        PlanNode::Resolved { value, worlds } => {
+            out.push(format!(
+                "{indent}READY ({}) <- [{}]",
+                kv_text(value),
+                worlds.join(", ")
+            ));
+        }
+        PlanNode::Indistinguishable { worlds, classes } => {
+            let cls: Vec<String> = classes
+                .iter()
+                .map(|c| format!("({})", kv_text(&c.ask_values)))
+                .collect();
+            out.push(format!(
+                "{indent}INDISTINGUISHABLE worlds=[{}] residual=[{}]",
+                worlds.join(", "),
+                cls.join(" | ")
+            ));
+        }
+        PlanNode::Ask {
+            probe,
+            cost,
+            branches,
+            ..
+        } => {
+            out.push(format!("{indent}ASK {probe} (cost={cost})"));
+            for (val, child) in branches {
+                out.push(format!("{indent}  if {probe}={val}:"));
+                render_node(child, depth + 2, out);
+            }
+        }
+    }
+}
+
+fn node_to_json(node: &PlanNode) -> String {
+    match node {
+        PlanNode::Resolved { value, worlds } => format!(
+            "{{\"kind\":\"READY\",\"value\":{},\"worlds\":{}}}",
+            kv_json(value),
+            list_json(worlds)
+        ),
+        PlanNode::Indistinguishable { worlds, classes } => {
+            let cls: Vec<String> = classes
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{{\"ask\":{},\"worlds\":{}}}",
+                        kv_json(&c.ask_values),
+                        list_json(&c.world_ids)
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"kind\":\"INDISTINGUISHABLE\",\"worlds\":{},\"classes\":[{}]}}",
+                list_json(worlds),
+                cls.join(",")
+            )
+        }
+        PlanNode::Ask {
+            probe,
+            cost,
+            worst_cost,
+            expected_cost,
+            branches,
+        } => {
+            let br: Vec<String> = branches
+                .iter()
+                .map(|(v, c)| format!("{}:{}", jstr(&v.to_string()), node_to_json(c)))
+                .collect();
+            format!(
+                "{{\"kind\":\"ASK\",\"probe\":{},\"cost\":{cost},\"worst_cost\":{worst_cost},\"expected_cost\":{expected_cost},\"branches\":{{{}}}}}",
+                jstr(probe),
+                br.join(",")
+            )
+        }
+    }
+}
+
+fn adaptive_to_json(plan: &praxis::inquire::AdaptivePlan) -> String {
+    format!(
+        "{{\"use\":{},\"mode\":\"adaptive\",\"strategy\":{},\"worst_cost\":{},\"expected_cost\":{},\"has_indistinguishable_leaf\":{},\"tree\":{}}}",
+        jstr(&plan.use_name),
+        jstr(&plan.strategy_used),
+        plan.worst_cost,
+        plan.expected_cost,
+        plan.has_indistinguishable_leaf,
+        node_to_json(&plan.root)
+    )
+}
+
+fn batch_to_text(plan: &praxis::inquire::BatchPlan) -> String {
+    let mut lines = vec![format!(
+        "inquire {} [batch] optimal={} probes=[{}] total_cost={:.3} indistinguishable_pairs={}",
+        plan.use_name,
+        plan.optimal,
+        plan.probes.join(", "),
+        plan.total_cost,
+        plan.indistinguishable_pairs.len()
+    )];
+    for row in &plan.table {
+        let lhs = if row.probe_values.is_empty() {
+            "(no probes)".to_string()
+        } else {
+            kv_text(&row.probe_values)
+        };
+        let rhs = match &row.outcome {
+            BatchOutcome::Ready { value, worlds } => {
+                format!("READY ({}) <- [{}]", kv_text(value), worlds.join(", "))
+            }
+            BatchOutcome::Indistinguishable { worlds, classes } => {
+                let cls: Vec<String> = classes
+                    .iter()
+                    .map(|c| format!("({})", kv_text(&c.ask_values)))
+                    .collect();
+                format!(
+                    "INDISTINGUISHABLE worlds=[{}] residual=[{}]",
+                    worlds.join(", "),
+                    cls.join(" | ")
+                )
+            }
+        };
+        lines.push(format!("  {lhs} => {rhs}"));
+    }
+    lines.join("\n")
+}
+
+fn batch_to_json(plan: &praxis::inquire::BatchPlan) -> String {
+    let indist: Vec<String> = plan
+        .indistinguishable_pairs
+        .iter()
+        .map(|(a, b)| format!("[{},{}]", jstr(a), jstr(b)))
+        .collect();
+    let rows: Vec<String> = plan
+        .table
+        .iter()
+        .map(|r| {
+            let outcome = match &r.outcome {
+                BatchOutcome::Ready { value, worlds } => format!(
+                    "{{\"kind\":\"READY\",\"value\":{},\"worlds\":{}}}",
+                    kv_json(value),
+                    list_json(worlds)
+                ),
+                BatchOutcome::Indistinguishable { worlds, classes } => {
+                    let cls: Vec<String> = classes
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{{\"ask\":{},\"worlds\":{}}}",
+                                kv_json(&c.ask_values),
+                                list_json(&c.world_ids)
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "{{\"kind\":\"INDISTINGUISHABLE\",\"worlds\":{},\"classes\":[{}]}}",
+                        list_json(worlds),
+                        cls.join(",")
+                    )
+                }
+            };
+            format!(
+                "{{\"probe_values\":{},\"outcome\":{outcome}}}",
+                kv_json(&r.probe_values)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"use\":{},\"mode\":\"batch\",\"optimal\":{},\"probes\":{},\"total_cost\":{},\"indistinguishable_pairs\":[{}],\"table\":[{}]}}",
+        jstr(&plan.use_name),
+        plan.optimal,
+        list_json(&plan.probes),
+        plan.total_cost,
+        indist.join(","),
+        rows.join(",")
+    )
+}
+
+fn sensitivity_to_text(pairs: &[(String, Vec<praxis::eval::SensitivityEntry>)]) -> String {
+    let mut lines = Vec::new();
+    for (u, entries) in pairs {
+        if entries.is_empty() {
+            lines.push(format!("{u}: no single-premise withdrawal breaks READY"));
+        } else {
+            lines.push(format!("{u}: load-bearing premises ({}):", entries.len()));
+            for e in entries {
+                lines.push(format!(
+                    "  - drop {} ({}={}) admits [{}]",
+                    e.evidence_id,
+                    e.attr,
+                    e.value,
+                    e.newly_admitted_worlds.join(", ")
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn sensitivity_to_json(pairs: &[(String, Vec<praxis::eval::SensitivityEntry>)]) -> String {
+    let body: Vec<String> = pairs
+        .iter()
+        .map(|(u, entries)| {
+            let es: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"evidence_id\":{},\"attr\":{},\"value\":{},\"newly_admitted_worlds\":{}}}",
+                        jstr(&e.evidence_id),
+                        jstr(&e.attr),
+                        jstr(&e.value.to_string()),
+                        list_json(&e.newly_admitted_worlds)
+                    )
+                })
+                .collect();
+            format!("{{\"use\":{},\"load_bearing\":[{}]}}", jstr(u), es.join(","))
+        })
+        .collect();
+    format!("[{}]", body.join(","))
+}
+
+fn trace_to_text(hist: &ResolvedHistory) -> String {
+    let mut lines = vec![format!(
+        "evidence_fingerprint: {}",
+        hist.current_evidence_fingerprint
+    )];
+    for n in &hist.nodes {
+        let status = match &n.status {
+            NodeStatus::ActiveIndependent => "ACTIVE".to_string(),
+            NodeStatus::BlockedCircular { assumptions } => {
+                let a: Vec<&str> = assumptions.iter().map(|s| s.as_str()).collect();
+                format!("BLOCKED_CIRCULAR(assuming=[{}])", a.join(","))
+            }
+            NodeStatus::Retracted { by } => format!("RETRACTED(by={by})"),
+            NodeStatus::InvalidatedByAncestor { retracted_ancestors } => {
+                format!("INVALIDATED_BY_ANCESTOR([{}])", retracted_ancestors.join(","))
+            }
+            NodeStatus::RetractRecord { target } => format!("RETRACT_RECORD(target={target})"),
+            NodeStatus::CommitActive { actor, use_name } => {
+                format!("COMMIT_ACTIVE(by={actor}, on={use_name})")
+            }
+            NodeStatus::CommitRetracted { actor, use_name, by } => {
+                format!("COMMIT_RETRACTED(by={actor}, on={use_name}, retracted_by={by})")
+            }
+        };
+        let payload = match (&n.attr, &n.value) {
+            (Some(a), Some(v)) => format!(" {a}={v}"),
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "#{} {} [{}] sha256:{} parents=[{}]{} -> {}",
+            n.seq,
+            n.id,
+            n.kind_label,
+            &n.hash[..12],
+            n.parents.join(","),
+            payload,
+            status
+        ));
+    }
+    lines.join("\n")
+}
+
+fn trace_to_json(hist: &ResolvedHistory) -> String {
+    let nodes: Vec<String> = hist
+        .nodes
+        .iter()
+        .map(|n| {
+            let assump: Vec<String> = n.transitive_assumptions.iter().cloned().collect();
+            format!(
+                "{{\"seq\":{},\"id\":{},\"kind\":{},\"hash\":{},\"parents\":{},\"assumptions\":{},\"status\":{}}}",
+                n.seq,
+                jstr(&n.id),
+                jstr(&n.kind_label),
+                jstr(&n.hash),
+                list_json(&n.parents),
+                list_json(&assump),
+                jstr(&format!("{:?}", n.status))
+            )
+        })
+        .collect();
+    format!(
+        "{{\"evidence_fingerprint\":{},\"nodes\":[{}]}}",
+        jstr(&hist.current_evidence_fingerprint),
+        nodes.join(",")
+    )
 }

@@ -1,0 +1,40 @@
+# TDX use-02 Round 5: structural blocking of circular evidence without comments.
+# R (deduplicate 2 resent ticks): 4 ticks, volume=10, amount=103, vwap=103/10, high=12
+# G (keep all 6 ticks):           6 ticks, volume=14, amount=150, vwap=75/7,  high=12
+# A UI display showing volume=10 was computed by assuming R: PX 0.4 records it in the
+# provenance DAG as BLOCKED_CIRCULAR and refuses to let it eliminate G.
+
+have pages_raw
+
+world R {
+  pages=P,
+  high=12,
+  count=4,
+  volume=10,
+  amount=103,
+  vwap=103/10,
+  receipt=resend,
+  direction=ok
+}
+
+world G {
+  pages=P,
+  high=12,
+  count=6,
+  volume=14,
+  amount=150,
+  vwap=75/7,
+  receipt=genuine,
+  direction=ok
+}
+
+observe obs_pages pages=P source="tdx_raw_pages"
+derive ui_vol10 from obs_pages assuming R -> volume=10 note="UI summary rendered under R deduplication"
+derive ui_vwap from ui_vol10 -> vwap=103/10 note="downstream value inheriting assumption R transitively"
+
+use High ask high probes volume amount receipt needs pages_raw
+use Count ask count probes volume amount receipt needs pages_raw
+use Volume ask volume probes volume amount receipt needs pages_raw
+use VWAP ask vwap probes volume amount receipt needs pages_raw
+
+commit c_high by researcher on High note="High=12 invariant across both R and G"

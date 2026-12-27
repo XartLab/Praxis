@@ -1,4 +1,0 @@
-anchor Both:Policy
-given context
-ask name
-probe shortRise longRise beyond

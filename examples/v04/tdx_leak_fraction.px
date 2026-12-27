@@ -1,0 +1,57 @@
+# TDX extended with missing-tick and fractional-price (11.75 == 47/4) hypotheses.
+# Even after independently observing amount=150, G and Fraction both survive (103 + 4*11.75 = 150),
+# so `Count` remains in BREAKDOWN with witness pair (Fraction, G) and `inquire` picks `receipt`.
+
+have pages_raw
+
+probe amount cost=1
+probe volume cost=1
+probe receipt cost=2
+probe count cost=5
+
+world R {
+  pages=P,
+  high=12,
+  count=4,
+  volume=10,
+  amount=103,
+  missing_price=0,
+  receipt=resend
+}
+
+world G {
+  pages=P,
+  high=12,
+  count=6,
+  volume=14,
+  amount=150,
+  missing_price=0,
+  receipt=genuine
+}
+
+world Missing13 {
+  pages=P,
+  high=13,
+  count=5,
+  volume=14,
+  amount=155,
+  missing_price=13,
+  receipt=resend
+}
+
+world Fraction {
+  pages=P,
+  high=12,
+  count=5,
+  volume=14,
+  amount=150,
+  missing_price=11.75,
+  receipt=resend
+}
+
+observe obs_pages pages=P source="tdx_raw_pages"
+observe obs_amt150 amount=150 source="exchange_turnover_summary"
+
+use High ask high probes volume amount receipt count needs pages_raw
+use Count ask count probes volume amount receipt count needs pages_raw
+use MissingPrice ask missing_price probes volume amount receipt count needs pages_raw

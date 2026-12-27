@@ -1,0 +1,61 @@
+# Grasp323 timing rules at historical baseline before=22567 ms, after=21689 ms.
+# Zero hardcoding in Rust: all 4 candidate rules and probe truth values live in .px.
+# Rules:
+#   strict:   after <= before
+#   relative: after * 10 <= before * 11
+#   minute:   after <= 60000
+#   both:     relative && minute
+
+have timing_bench
+
+world strict {
+  hist_22567_21689=true,
+  22567->23000=false,
+  22567->25000=false,
+  59000->60000=false,
+  59000->61000=false,
+  61000->61000=true,
+  61000->62000=false
+}
+
+world relative {
+  hist_22567_21689=true,
+  22567->23000=true,
+  22567->25000=false,
+  59000->60000=true,
+  59000->61000=true,
+  61000->61000=true,
+  61000->62000=true
+}
+
+world minute {
+  hist_22567_21689=true,
+  22567->23000=true,
+  22567->25000=true,
+  59000->60000=true,
+  59000->61000=false,
+  61000->61000=false,
+  61000->62000=false
+}
+
+world both {
+  hist_22567_21689=true,
+  22567->23000=true,
+  22567->25000=false,
+  59000->60000=true,
+  59000->61000=false,
+  61000->61000=false,
+  61000->62000=false
+}
+
+observe obs_hist hist_22567_21689=true source="historical_log_22567ms"
+
+# Full rule identification over the complete Grasp323 probe table (exact minimax depth = 2).
+use identify_rule ask _world probes 22567->23000 22567->25000 59000->60000 59000->61000 61000->61000 61000->62000 needs timing_bench
+
+# Full rule identification WITHOUT direct 61s probes requires depth = 3 (every probe splits 1 vs 3).
+use identify_without_61s ask _world probes 22567->23000 22567->25000 59000->60000 59000->61000 needs timing_bench
+
+# Practical use predicting 61000->61000 WITHOUT directly running 61s probes stops early at depth = 2
+# because `minute` and `both` agree on `61000->61000=false`!
+use judge_61000_61000 ask 61000->61000 probes 22567->23000 22567->25000 59000->60000 59000->61000 needs timing_bench

@@ -1,4 +1,0 @@
-assume Timing
-assume Generator
-derive Predictions from Timing Generator
-derive Questions from Predictions Ask

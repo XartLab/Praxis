@@ -1,5 +1,3 @@
-__pycache__/
-*.pyc
-/store/
-/out/
-/target/
+/target
+Cargo.lock
+praxis.bundle
