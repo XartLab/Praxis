@@ -78,6 +78,7 @@ fn i17_i18_i19_mutation_witness_integrity_strict_lane_and_build_drift() {
             kernel_build_id: build_id.to_string(),
             slot: String::new(),
             env_mode: String::new(),
+            vacuous_reason: String::new(),
             mutation_witness: None,
             exit_code: 0,
             outcome: Outcome::Green,
@@ -104,6 +105,7 @@ fn i17_i18_i19_mutation_witness_integrity_strict_lane_and_build_drift() {
             kernel_build_id: build_id.to_string(),
             slot: String::new(),
             env_mode: String::new(),
+            vacuous_reason: String::new(),
             mutation_witness: mw,
             exit_code: 1,
             outcome: Outcome::Red,
@@ -795,6 +797,7 @@ claim c_clamp for r_clamp { modality=cases, subject=s_clamp, outcome=green, rev=
         kernel_build_id: String::new(),
         slot: String::new(),
         env_mode: String::new(),
+        vacuous_reason: String::new(),
         mutation_witness: None,
         exit_code: 0,
         outcome: Outcome::Green,
@@ -809,6 +812,7 @@ claim c_clamp for r_clamp { modality=cases, subject=s_clamp, outcome=green, rev=
     assert!(!legacy_json.contains("mut_engine"));
     assert!(!legacy_json.contains("\"slot\""));
     assert!(!legacy_json.contains("\"env_mode\""));
+    assert!(!legacy_json.contains("\"vacuous_reason\""));
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -36,10 +36,11 @@
 | **I26** | 100,000 轮 `--release` 双核压测与 32/32 突变杀伤 + 离线编译预算硬门禁：`./devloop.sh --stress` 在 `--release`（`overflow-checks=true`）下跑 100,000 轮随机对拍 0 分歧，Gate 9 击杀 32/32 突变体，Gate 10 锁定 0 外部 crate 与秒级冷/热离线编译预算 | `crates/praxis-core/tests/algebraic_laws_and_oracle.rs` + `./devloop.sh` Gates 6b/9/10 | `./devloop.sh --stress` + `E3` + `E4` |
 | **I27** | 洁净环境隔离与观测自修改防线：`--clean-env` + `--allow-env <VAR>` 清空宿主环境污染并固化 `TZ=UTC`/`LANG=C`/`PYTHONDONTWRITEBYTECODE=1`（`--require-clean-env` 触发 `E_UNCLEAN_ENV_OBSERVATION`）；观测前后双算 `scope_sha256` 拦截测试脚本自修改源码（`E_OBSERVER_MUTATED_SCOPE`，退出码 `3`） | `crates/praxis-kernel/src/obs.rs`、`praxis.rs` + `src/runner.rs` | `phase4_antt_depth::i27_*` + `M31` + `E5` |
 | **I28** | 零依赖离线仓级契约体检 `praxis vet`：纯内核 `vet_program_pure` 统计仓内源码 `scope` 覆盖率，按 Git churn 降序暴露未覆盖源码盲点、孤儿对象、空范围、重复 `(run, scope)` 组与休眠关系，支持 `--fail-on-blindspots` CI 门禁 | `crates/praxis-kernel/src/vet.rs` + `src/main.rs` | `phase4_antt_depth::i28_*` + `algebraic_laws_and_oracle` + `M32` + `E5` |
+| **I29** | 0 测试空跑防线（`E_ZERO_TESTS_EXECUTED`）：纯零 I/O 分类器 `detect_zero_tests_output` 识别 Cargo、unittest、pytest、Go、Jest/Vitest/Mocha/Node 退出码 `0` 但实际执行 `0` 条用例的空跑（多目标有正数通过块与非测试断言脚本零误报），观测期自动降级为 `Outcome::Unreadable` 并把 `vacuous_reason` 写入 SHA-256 哈希链；内核与独立 `ref_oracle` 双向拦截 `E_ZERO_TESTS_EXECUTED` 并沿 `depends` BFS 隔离下游 | `crates/praxis-kernel/src/obs.rs`、`praxis.rs` + `crates/praxis-core/src/ref_oracle.rs` + `src/runner.rs` | `phase5_p0_guards::i29_*` + `algebraic_laws_and_oracle` + `M33`–`M34` |
 
 ---
 
-## 2. 历史自检与实验暴露缺口处置台账（`GAP-01`–`GAP-13`）
+## 2. 历史自检与实验暴露缺口处置台账（`GAP-01`–`GAP-14`）
 
 | 发现日期 | 缺口编号 | 问题描述 | 状态 | 处置与实证依据 |
 |---|---|---|---|---|
@@ -56,23 +57,25 @@
 | 2026-12-27 | `GAP-11` | `schedule_oracle` 检出 CPython `.pyc` `(mtime_sec, file_size)` 碰撞导致顺序/并发击杀数偶发抖动 | **已关闭（第三阶段）** | 注入 `PYTHONDONTWRITEBYTECODE=1` 并改用 `ast.parse` 零写盘预检；`schedule_oracle` 100% 一致 |
 | 2026-12-27 | `GAP-12` | Gate 9 突变测试 `M30_diff_dev_null_deletion_leak` 检出：单元测试中 `+++ /dev/null` 仅配了 `+0,0` 空 hunk，导致 `/dev/null` 守卫与 `count==0` 守卫重叠而未被独立杀伤 | **已关闭（第四阶段自测捕获）** | 在 `tests/phase4_antt_depth.rs` 补充 `+++ /dev/null` 下非零畸形 hunk 用例，独立击杀 `M30` |
 | 2026-12-27 | `GAP-13` | `praxis vet --fail-on-blindspots` 触发退出码 `1` 时原先将 JSON 塞入 stderr 错误消息，破坏 stdout JSON 管道 | **已关闭（第四阶段自测捕获）** | 修正 `src/main.rs` 先向 stdout 输出纯净 JSON/文本报告，再返回退出码 `1` 与简明 stderr 门禁摘要 |
+| 2026-12-27 | `GAP-14` | 第四阶段 `praxis.px` 自狗食时发现 `cargo test --test phase4_antt_depth <不匹配过滤词>` 退出码仍为 `0`（输出 `running 0 tests`），可形成真空假绿 | **已关闭（第五阶段 P0 / Issue #12）** | 上线 `I29` `detect_zero_tests_output` + `vacuous_reason` 哈希链绑定 + 内核与 `ref_oracle` 双向 `E_ZERO_TESTS_EXECUTED` 拦截，并固化 Gate 9 突变体 `M33`–`M34`；同时在 Gate 7 上线源码与 `errors.md` 全量 `E_*` 双向漂移校验（Issue #11） |
 
 ---
 
-## 3. `./devloop.sh --stress` 10 门禁全量实测与 32/32 自动突变测试记录
+## 3. `./devloop.sh` 10 门禁全量实测与 34/34 自动突变测试记录
 
 测试环境：`rustc 1.101.0` / `cargo 1.101.0`（100% 离线，`RUSTFLAGS="-D warnings"`，`[profile.release] overflow-checks = true`，0 外部 crate，0 `unsafe`）。
 
-### 3.1 测试集通过统计（`46 / 46` 通过，0 warnings）
+### 3.1 测试集通过统计（`48 / 48` 通过，0 warnings）
 - `tests/kernel_v04.rs`：`14 passed; 0 failed`（含 200 次 MUS/MCS 随机对拍 + 120 次探针策略对拍）
 - `tests/kernel_v05.rs`：`9 passed; 0 failed`（六类反作弊变异 + 历史重读 + 现实破损 + CLI pin/replay）
 - `tests/hardening_rattle_ssot.rs`：`6 passed; 0 failed`（第一阶段 M1–M6 端到端与对抗负向测试）
 - `tests/fuzz_and_phase2.rs`：`5 passed; 0 failed`（第二阶段 P2-1..P2-5 + 500 轮畸形输入模糊测试 + 2,000 节点深层 DAG/环路压测）
 - `tests/phase3_mutation_and_ablation.rs`：`4 passed; 0 failed`（`I17`–`I22` 变异见证、严格轨、构建指纹漂移、双向回读 `The Net`、真实 Rust/Python 端到端变异、`schedule_oracle` 与 `--all --in-part`）
 - `tests/phase4_antt_depth.rs`：`5 passed; 0 failed`（`I23`–`I28` 双槽隔离、变异充分度与幸存者定位、增量 diff 变异、洁净环境与自修改防线、`praxis vet` 仓级体检）
-- `crates/praxis-core/tests/algebraic_laws_and_oracle.rs`：`3 passed; 0 failed`（**100,000 轮 `--release` 随机代数定律与 `ref_oracle` 差异化对拍 `0` 分歧** + 500 轮日志链/变异引擎定律 + 500 轮 diff 解析/击杀率/vet 代数定律）
+- `tests/phase5_p0_guards.rs`：`2 passed; 0 failed`（`I29` 跨生态 0 测试空跑分类矩阵、多目标零误报、端到端 `observe` 降级、`vacuous_reason` 哈希链防篡改、内核与 `praxis-core --cross-check` 双向 `E_ZERO_TESTS_EXECUTED` 拦截与 BFS 下游隔离）
+- `crates/praxis-core/tests/algebraic_laws_and_oracle.rs`：`3 passed; 0 failed`（10k 常态 / 100,000 轮 `--release` 随机代数定律与 `ref_oracle` 差异化对拍 `0` 分歧，含 `vacuous_reason` 注入 + 500 轮日志链/变异引擎定律 + 500 轮 diff 解析/击杀率/vet 代数定律）
 
-### 3.2 内核自动突变测试（Gate 9：`32 / 32` 干净编译突变体全部 KILLED）
+### 3.2 内核自动突变测试（Gate 9：`34 / 34` 干净编译突变体全部 KILLED）
 
 | 序号 | 突变体名称 | 注入破坏目标（`crates/praxis-kernel/src/`） | 击杀状态 | 击杀测试集 |
 |---|---|---|---|---|
@@ -108,8 +111,10 @@
 | 30 | `M30_diff_dev_null_deletion_leak` | 禁用 unified diff 对 `+++ /dev/null` 删除文件的排除（`mutate.rs`） | **KILLED** | `phase4_antt_depth` |
 | 31 | `M31_clean_env_requirement_bypass` | 禁用 `clean_env_satisfied` 洁净环境校验（`praxis.rs`） | **KILLED** | `phase4_antt_depth` |
 | 32 | `M32_vet_uncovered_blindspot_bypass` | 禁用 `vet_program_pure` 未覆盖源码盲点检出（`vet.rs`） | **KILLED** | `phase4_antt_depth` |
+| 33 | `M33_zero_tests_output_detector_bypass` | 禁用 `detect_zero_tests_output` 对 Cargo 0 测试空跑的识别（`obs.rs`） | **KILLED** | `phase5_p0_guards` |
+| 34 | `M34_zero_tests_kernel_check_bypass` | 禁用 `record_is_zero_tests` 内核 `E_ZERO_TESTS_EXECUTED` 拒收守卫（`praxis.rs`） | **KILLED** | `phase5_p0_guards` |
 
-- **突变杀伤率：`32 / 32`（`100%`）**；`./devloop.sh --quick` 跳过 Gates 9–10 时末行强制输出 `QUICK_SKIP: kernel-mutation-tests,offline-compile-budget`。
+- **突变杀伤率：`34 / 34`（`100%`）**；`./devloop.sh --quick` 跳过 Gates 9–10 时末行强制输出 `QUICK_SKIP: kernel-mutation-tests,offline-compile-budget`，`./devloop.sh --affected` 对核/清单改动一律 Fail-Closed 升级全量 10 门禁。
 - **100% 离线编译预算硬门禁（Gate 10）**：`Cargo.lock` 含 `0` 个外部包（仅 `praxis`/`praxis-kernel`/`praxis-core`），隔离冷清理离线 debug 编译均值 `9.65 ± 0.19s`（硬上限 `<= 15.0s`），热增量离线重编均值 `0.62 ± 0.05s`（硬上限 `<= 3.0s`），冷清理 `--release` 离线编译均值 `20.32 ± 0.82s`（产物 `praxis=2,495 KB`，`praxis-core=1,643 KB`）。
 - **受控实证报告索引**：
   - 第三阶段消融与并行扩展报告：`docs/experiments/phase3-ablation/ABLATION_REPORT.md`

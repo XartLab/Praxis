@@ -368,7 +368,22 @@ pub fn cross_check(
             continue;
         }
         if c.outcome == Some(Outcome::Unreadable) && c.verdict.is_supporting() {
-            violation_codes.insert("E_UNREADABLE_AS_HOLD");
+            let is_zero_tests = c
+                .obs_hash
+                .as_deref()
+                .and_then(|pref| {
+                    let p = pref.trim().to_ascii_lowercase();
+                    opts.obs_log.as_ref().and_then(|recs| {
+                        recs.iter().rev().find(|r| r.record_hash.starts_with(&p))
+                    })
+                })
+                .map(|r| !r.vacuous_reason.is_empty())
+                .unwrap_or(false);
+            violation_codes.insert(if is_zero_tests {
+                "E_ZERO_TESTS_EXECUTED"
+            } else {
+                "E_UNREADABLE_AS_HOLD"
+            });
             direct_taint.insert(c.relation.clone());
             continue;
         }
@@ -468,7 +483,17 @@ pub fn cross_check(
                                         (Some(cs), rs) if !rs.is_empty() => cs == rs,
                                         _ => true,
                                     };
-                                    if rec.subject_id != subj.id || rec.outcome != claimed_out || !sit_ok {
+                                    if rec.subject_id == subj.id
+                                        && sit_ok
+                                        && !rec.vacuous_reason.is_empty()
+                                    {
+                                        violation_codes.insert("E_ZERO_TESTS_EXECUTED");
+                                        direct_taint.insert(c.relation.clone());
+                                        ok = false;
+                                    } else if rec.subject_id != subj.id
+                                        || rec.outcome != claimed_out
+                                        || !sit_ok
+                                    {
                                         violation_codes.insert("E_UNVERIFIED_CLAIM_LOG");
                                         ok = false;
                                     } else if rec.command_sha256 != cur_cmd_sha
@@ -516,7 +541,11 @@ pub fn cross_check(
                         });
                         match matched {
                             Some(rec) => {
-                                if rec.command_sha256 != cur_cmd_sha
+                                if !rec.vacuous_reason.is_empty() {
+                                    violation_codes.insert("E_ZERO_TESTS_EXECUTED");
+                                    direct_taint.insert(c.relation.clone());
+                                    ok = false;
+                                } else if rec.command_sha256 != cur_cmd_sha
                                     || rec.artifact_sha256 != cur_art_sha
                                     || scope_drifted(&rec.scope_sha256)
                                 {
@@ -547,7 +576,21 @@ pub fn cross_check(
                                 }
                             }
                             None => {
-                                if opts.require_obs_log {
+                                let latest_vacuous = recs.iter().rev().find(|r| {
+                                    let sit_ok = match (&c.situation, r.situation_id.as_str()) {
+                                        (Some(cs), rs) if !rs.is_empty() => cs == rs,
+                                        _ => true,
+                                    };
+                                    r.subject_id == subj.id
+                                        && r.command_sha256 == cur_cmd_sha
+                                        && sit_ok
+                                        && !r.vacuous_reason.is_empty()
+                                });
+                                if latest_vacuous.is_some() {
+                                    violation_codes.insert("E_ZERO_TESTS_EXECUTED");
+                                    direct_taint.insert(c.relation.clone());
+                                    ok = false;
+                                } else if opts.require_obs_log {
                                     violation_codes.insert("E_UNVERIFIED_CLAIM_LOG");
                                     ok = false;
                                 } else if claimed_out == Outcome::Green {

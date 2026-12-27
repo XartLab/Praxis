@@ -8,9 +8,9 @@
 //! - Non-avalanche `--all --in-part` batch observation
 
 pub use praxis_kernel::obs::{
-    compute_kill_ratio_pct, compute_record_hash, compute_scope_sha256, parse_and_verify_obs_jsonl,
-    parse_record_json, record_to_json, MutationWitnessMeta, ObsChainError, ObservationRecord,
-    GENESIS_HASH,
+    compute_kill_ratio_pct, compute_record_hash, compute_scope_sha256, detect_zero_tests_output,
+    parse_and_verify_obs_jsonl, parse_record_json, record_to_json, MutationWitnessMeta,
+    ObsChainError, ObservationRecord, GENESIS_HASH,
 };
 
 use crate::history::sha256_hex;
@@ -327,7 +327,7 @@ fn execute_shell_cmd(
     cwd: &Path,
     clean_env: bool,
     allow_env: &[String],
-) -> (i32, Outcome, String, String, String) {
+) -> (i32, Outcome, String, String, String, String) {
     #[cfg(windows)]
     let mut command = {
         let mut c = Command::new("cmd");
@@ -346,24 +346,38 @@ fn execute_shell_cmd(
     match output {
         Ok(out) => {
             let code = out.status.code().unwrap_or(-1);
-            let outcome = match out.status.code() {
-                Some(0) => Outcome::Green,
-                Some(126) | Some(127) | Some(9009) | None => Outcome::Unreadable,
-                Some(_) => Outcome::Red,
-            };
             let out_hash = sha256_hex(&out.stdout);
             let err_hash = sha256_hex(&out.stderr);
             let stderr_s = String::from_utf8_lossy(&out.stderr);
             let stdout_s = String::from_utf8_lossy(&out.stdout);
-            let snippet = stderr_s
-                .lines()
-                .next()
-                .or_else(|| stdout_s.lines().next())
-                .unwrap_or("")
-                .chars()
-                .take(160)
-                .collect();
-            (code, outcome, out_hash, err_hash, snippet)
+            let mut vacuous_reason = String::new();
+            let outcome = match out.status.code() {
+                Some(0) => {
+                    if let Some(reason) = detect_zero_tests_output(&stdout_s, &stderr_s) {
+                        vacuous_reason = reason.to_string();
+                        Outcome::Unreadable
+                    } else {
+                        Outcome::Green
+                    }
+                }
+                Some(126) | Some(127) | Some(9009) | None => Outcome::Unreadable,
+                Some(_) => Outcome::Red,
+            };
+            let snippet = if !vacuous_reason.is_empty() {
+                format!(
+                    "E_ZERO_TESTS_EXECUTED: {vacuous_reason} (exit_code=0 downgraded to unreadable)"
+                )
+            } else {
+                stderr_s
+                    .lines()
+                    .next()
+                    .or_else(|| stdout_s.lines().next())
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect()
+            };
+            (code, outcome, out_hash, err_hash, snippet, vacuous_reason)
         }
         Err(e) => (
             -1,
@@ -371,6 +385,7 @@ fn execute_shell_cmd(
             sha256_hex(b""),
             sha256_hex(e.to_string().as_bytes()),
             format!("spawn failed: {e}"),
+            String::new(),
         ),
     }
 }
@@ -890,7 +905,7 @@ pub fn observe_subject_with_options(
     let cmd = subj.run.as_deref().unwrap_or("");
     let command_sha256 = sha256_hex(cmd.as_bytes());
 
-    let (exit_code, outcome, stdout_sha256, stderr_sha256, note) =
+    let (exit_code, outcome, stdout_sha256, stderr_sha256, note, vacuous_reason) =
         if let Some(reason) = artifact_unreadable_reason {
             (
                 -1,
@@ -898,6 +913,7 @@ pub fn observe_subject_with_options(
                 sha256_hex(b""),
                 sha256_hex(reason.as_bytes()),
                 reason,
+                String::new(),
             )
         } else if cmd.trim().is_empty() {
             (
@@ -906,6 +922,7 @@ pub fn observe_subject_with_options(
                 sha256_hex(b""),
                 sha256_hex(b"no run command"),
                 "subject has no executable 'run' command".to_string(),
+                String::new(),
             )
         } else {
             let res = execute_shell_cmd(cmd, cwd, run_opts.clean_env, &run_opts.allow_env);
@@ -935,6 +952,7 @@ pub fn observe_subject_with_options(
         kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
         slot: run_opts.slot.clone().unwrap_or_default(),
         env_mode: run_opts.env_mode_string(),
+        vacuous_reason,
         mutation_witness: None,
         exit_code,
         outcome,
@@ -1150,7 +1168,7 @@ pub fn observe_subject_witness_fail_with_options(
         })
         .unwrap_or_else(|| detect_git_rev(cwd));
 
-    let (exit_code, outcome, stdout_sha256, stderr_sha256, snippet) =
+    let (exit_code, outcome, stdout_sha256, stderr_sha256, snippet, _vacuous_reason) =
         execute_shell_cmd(fail_cmd, cwd, run_opts.clean_env, &run_opts.allow_env);
     verify_scope_unmodified(base_dir, subj, &scope_sha256)?;
 
@@ -1198,6 +1216,7 @@ pub fn observe_subject_witness_fail_with_options(
         kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
         slot: run_opts.slot.clone().unwrap_or_default(),
         env_mode: run_opts.env_mode_string(),
+        vacuous_reason: String::new(),
         mutation_witness: None,
         exit_code,
         outcome,
@@ -1389,7 +1408,11 @@ fn evaluate_single_mutant_in_dir(
             MutantOutcome::Timeout
         }
     } else if rres.exit_code == 0 {
-        MutantOutcome::Survived
+        if detect_zero_tests_output(&stdout_s, &stderr_s).is_some() {
+            MutantOutcome::Unreadable
+        } else {
+            MutantOutcome::Survived
+        }
     } else if !opts.no_compile_gate
         && opts.build_cmd.is_none()
         && stderr_looks_like_compile_error(&stderr_s, &stdout_s)
@@ -1779,6 +1802,7 @@ pub fn observe_subject_witness_mutate(
         kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
         slot: opts.slot.clone().unwrap_or_default(),
         env_mode: format_env_mode(opts.clean_env, &opts.allow_env),
+        vacuous_reason: String::new(),
         mutation_witness: Some(mw),
         exit_code: first_kill.exit_code,
         outcome: Outcome::Red,
@@ -1936,10 +1960,11 @@ pub fn replay_log(
                 } else {
                     subj.run.as_deref().unwrap_or("")
                 };
-                let (_, out, _, _, _) = if cmd.trim().is_empty() {
+                let (_, out, _, _, _, _) = if cmd.trim().is_empty() {
                     (
                         -1,
                         Outcome::Unreadable,
+                        String::new(),
                         String::new(),
                         String::new(),
                         String::new(),

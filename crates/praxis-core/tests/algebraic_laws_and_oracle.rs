@@ -252,6 +252,11 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
                         1 => "clean:RUST_LOG".to_string(),
                         _ => String::new(),
                     },
+                    vacuous_reason: if rng.bool(1, 12) {
+                        "cargo:running 0 tests".to_string()
+                    } else {
+                        String::new()
+                    },
                     mutation_witness: None,
                     exit_code: if rec_outcome == Outcome::Green { 0 } else { 1 },
                     outcome: rec_outcome,
@@ -326,6 +331,7 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
                             1 => "clean:RUST_LOG".to_string(),
                             _ => String::new(),
                         },
+                        vacuous_reason: String::new(),
                         mutation_witness: mw,
                         exit_code: 1,
                         outcome: Outcome::Red,
@@ -604,6 +610,11 @@ fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
                 _ => String::new(),
             },
             env_mode: if i % 2 == 0 { "clean".to_string() } else { String::new() },
+            vacuous_reason: if i % 7 == 0 {
+                "cargo:running 0 tests".to_string()
+            } else {
+                String::new()
+            },
             mutation_witness: if i % 2 == 0 {
                 Some(MutationWitnessMeta {
                     engine: "praxis-mutate-5op-v1".to_string(),

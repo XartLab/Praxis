@@ -41,6 +41,160 @@ pub fn compute_kill_ratio_pct(mw: &MutationWitnessMeta) -> usize {
     }
 }
 
+fn parse_leading_usize(s: &str) -> Option<usize> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<usize>().ok()
+    }
+}
+
+fn has_positive_count_before_word(norm_line: &str, word: &str) -> bool {
+    let toks: Vec<&str> = norm_line.split_whitespace().collect();
+    for pair in toks.windows(2) {
+        let cleaned =
+            pair[1].trim_end_matches(|c: char| matches!(c, ',' | ';' | '.' | ':' | ')' | ']'));
+        if cleaned == word {
+            let num_str = pair[0].trim_start_matches(|c: char| matches!(c, '(' | '['));
+            if let Ok(n) = num_str.parse::<usize>() {
+                if n > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pure zero-I/O classifier (`I29`) detecting zero-executed-test runs that still exit `0`
+/// across Cargo/rustc, Python unittest/pytest, Go (`go test`), and JS/TS (Jest/Vitest/Mocha/Node).
+///
+/// Multi-block runs (e.g., `cargo test --workspace` emitting `running 0 tests` for an empty lib
+/// harness alongside `running 5 tests` in an integration suite) are NOT flagged as vacuous.
+/// Non-test assertion scripts (e.g., `python3 -c "assert 1 == 1"`) return `None`.
+pub fn detect_zero_tests_output(stdout: &str, stderr: &str) -> Option<&'static str> {
+    let mut cargo_zero = 0usize;
+    let mut cargo_nonzero = 0usize;
+    let mut unittest_zero = 0usize;
+    let mut unittest_nonzero = 0usize;
+    let mut pytest_zero = false;
+    let mut go_warn_zero = 0usize;
+    let mut go_no_files = 0usize;
+    let mut go_ok_lines = 0usize;
+    let mut go_pass_detail = false;
+    let mut js_zero = false;
+    let mut any_positive_passed = false;
+    let mut any_positive_passing = false;
+    let mut node_pass_positive = false;
+
+    for raw in stdout.lines().chain(stderr.lines()) {
+        let norm: String = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+
+        if has_positive_count_before_word(&norm, "passed") {
+            any_positive_passed = true;
+        }
+        if has_positive_count_before_word(&norm, "passing") {
+            any_positive_passing = true;
+        }
+        if let Some(rest) = norm.strip_prefix("# pass ") {
+            if parse_leading_usize(rest).unwrap_or(0) > 0 {
+                node_pass_positive = true;
+            }
+        }
+
+        if let Some(rest) = norm.strip_prefix("running ") {
+            if let Some(n) = parse_leading_usize(rest) {
+                let after_num = rest
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .trim_start();
+                if after_num.starts_with("test") {
+                    if n == 0 {
+                        cargo_zero += 1;
+                    } else {
+                        cargo_nonzero += 1;
+                    }
+                }
+            }
+        } else if norm.starts_with("test result:")
+            && has_positive_count_before_word(&norm, "passed")
+        {
+            cargo_nonzero += 1;
+        }
+
+        if let Some(rest) = norm.strip_prefix("ran ") {
+            if let Some(n) = parse_leading_usize(rest) {
+                let after_num = rest
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .trim_start();
+                if after_num.starts_with("test") {
+                    if n == 0 {
+                        unittest_zero += 1;
+                    } else {
+                        unittest_nonzero += 1;
+                    }
+                }
+            }
+        }
+
+        if norm.contains("collected 0 items")
+            || norm.contains("no tests ran")
+            || (norm.contains("0 selected") && norm.contains("deselected"))
+        {
+            pytest_zero = true;
+        }
+
+        if norm.contains("testing: warning: no tests to run") {
+            go_warn_zero += 1;
+        }
+        if norm.contains("[no test files]") {
+            go_no_files += 1;
+        }
+        if norm.starts_with("ok ") {
+            go_ok_lines += 1;
+        }
+        if norm.contains("--- pass:") {
+            go_pass_detail = true;
+        }
+
+        if norm.contains("tests: 0 total")
+            || norm.contains("no test files found")
+            || norm.contains("no tests found")
+            || norm.starts_with("0 passing")
+            || norm == "# tests 0"
+        {
+            js_zero = true;
+        }
+    }
+
+    if cargo_zero > 0 && cargo_nonzero == 0 {
+        return Some("cargo:running 0 tests");
+    }
+    if unittest_zero > 0 && unittest_nonzero == 0 {
+        return Some("unittest:ran 0 tests");
+    }
+    if pytest_zero && !any_positive_passed {
+        return Some("pytest:0 tests ran");
+    }
+    if go_warn_zero > 0 && !go_pass_detail && go_ok_lines <= go_warn_zero {
+        return Some("go:no tests to run");
+    }
+    if go_no_files > 0 && go_ok_lines == 0 && !go_pass_detail {
+        return Some("go:no test files");
+    }
+    if js_zero && !any_positive_passed && !any_positive_passing && !node_pass_positive {
+        return Some("js:0 tests executed");
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservationRecord {
     pub seq: usize,
@@ -61,6 +215,8 @@ pub struct ObservationRecord {
     pub slot: String,
     /// Optional observer environment hygiene marker (`""` legacy, `"clean"`, or `"clean:<vars>"`).
     pub env_mode: String,
+    /// Optional zero-test vacuous execution sentinel marker (`I29`; `""` when non-vacuous).
+    pub vacuous_reason: String,
     pub exit_code: i32,
     pub outcome: Outcome,
     pub stdout_sha256: String,
@@ -153,11 +309,15 @@ pub fn compute_record_hash(r: &ObservationRecord) -> String {
         canon.push_str("|env=");
         canon.push_str(&r.env_mode);
     }
+    if !r.vacuous_reason.is_empty() {
+        canon.push_str("|vacuous=");
+        canon.push_str(&r.vacuous_reason);
+    }
     sha256_hex(canon.as_bytes())
 }
 
 /// Deterministic flat-JSON serialization of one observation record.
-/// Omits optional Phase 2/3/4 fields when absent to preserve byte-identical legacy `.obs.jsonl` output.
+/// Omits optional Phase 2/3/4/5 fields when absent to preserve byte-identical legacy `.obs.jsonl` output.
 pub fn record_to_json(r: &ObservationRecord) -> String {
     let scope_part = if r.scope_sha256.is_empty() {
         String::new()
@@ -203,8 +363,13 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
     } else {
         format!(",\"env_mode\":\"{}\"", escape_str(&r.env_mode))
     };
+    let vacuous_part = if r.vacuous_reason.is_empty() {
+        String::new()
+    } else {
+        format!(",\"vacuous_reason\":\"{}\"", escape_str(&r.vacuous_reason))
+    };
     format!(
-        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{}{}{}{}{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
+        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{}{}{}{}{}{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
         r.seq,
         r.timestamp_s,
         escape_str(&r.subject_id),
@@ -219,6 +384,7 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
         mw_part,
         slot_part,
         env_part,
+        vacuous_part,
         r.exit_code,
         r.outcome.as_str(),
         escape_str(&r.stdout_sha256),
@@ -403,6 +569,7 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
     let kernel_build_id = map.get("kernel_build_id").cloned().unwrap_or_default();
     let slot = map.get("slot").cloned().unwrap_or_default();
     let env_mode = map.get("env_mode").cloned().unwrap_or_default();
+    let vacuous_reason = map.get("vacuous_reason").cloned().unwrap_or_default();
 
     let mut_keys = [
         "mut_engine",
@@ -453,6 +620,7 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         mutation_witness,
         slot,
         env_mode,
+        vacuous_reason,
         exit_code: get("exit_code")?.parse().map_err(|_| "bad exit_code")?,
         outcome,
         stdout_sha256: get("stdout_sha256")?,

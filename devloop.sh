@@ -11,33 +11,44 @@
 #      (plus 100,000-trial `--release` differential oracle stress run under `--stress`)
 #   7. Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID check
 #   8. Byte-identical determinism diff + `schedule_oracle` (`--jobs 1` vs `--jobs 4` witness invariance)
-#   9. Automated kernel soundness mutation suite (32/32 clean-compiling mutants must be KILLED)
+#   9. Automated kernel soundness mutation suite (34/34 clean-compiling mutants must be KILLED)
 #  10. 100% offline second-level compilation & `Cargo.lock` TCB budget hard gate
 #      (0 external packages, isolated cold clean build <= 15.0s, warm incremental rebuild <= 3.0s)
 #
 # Usage:
-#   ./devloop.sh           # Full 10-gate release verification (10k oracle + 32/32 mutants + compile budget)
-#   ./devloop.sh --stress  # Full 10-gate + 100,000-trial `--release` oracle & algebraic-law stress run
-#   ./devloop.sh --quick   # Skip Gates 9–10 (prints mandatory QUICK_SKIP footer)
+#   ./devloop.sh                   # Full 10-gate release verification (10k oracle + 34/34 mutants + compile budget)
+#   ./devloop.sh --stress          # Full 10-gate + 100,000-trial `--release` oracle & algebraic-law stress run
+#   ./devloop.sh --quick           # Skip Gates 9–10 (prints mandatory QUICK_SKIP footer)
+#   ./devloop.sh --affected [BASE] # Fail-Closed affected-file router (`git diff --no-renames`; escalates any kernel/manifest/unknown edit to full 10 gates)
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 QUICK=0
 STRESS=0
-for arg in "$@"; do
-  case "$arg" in
+AFFECTED=0
+AFFECTED_BASE="HEAD"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --quick) QUICK=1 ;;
     --stress) STRESS=1 ;;
+    --affected)
+      AFFECTED=1
+      if [ "$#" -ge 2 ] && [[ "$2" != --* ]]; then
+        AFFECTED_BASE="$2"
+        shift
+      fi
+      ;;
     -h|--help)
-      echo "Usage: ./devloop.sh [--quick] [--stress]"
+      echo "Usage: ./devloop.sh [--quick] [--stress] [--affected [BASE]]"
       exit 0
       ;;
     *)
-      echo "error: unknown flag '$arg'" >&2
+      echo "error: unknown flag '$1'" >&2
       exit 2
       ;;
   esac
+  shift
 done
 
 # Auto-discover sandbox rustup/cargo if not already on PATH.
@@ -45,6 +56,68 @@ if ! command -v cargo >/dev/null 2>&1 && [ -x /tmp/cargo/bin/cargo ]; then
   export RUSTUP_HOME="${RUSTUP_HOME:-/tmp/rustup}"
   export CARGO_HOME="${CARGO_HOME:-/tmp/cargo}"
   export PATH="/tmp/cargo/bin:$PATH"
+fi
+
+# Optional Fail-Closed `--affected` lane classifier (modeled on arena0/scripts/check-affected.sh).
+# Any git error, empty repo metadata, Cargo manifest/lock, kernel/core/devloop change, or unknown path
+# escalates Fail-Closed to `full` (all 10 gates).
+AFFECTED_LANE="full"
+if [ "$AFFECTED" -eq 1 ]; then
+  AFFECTED_LANE="$(python3 - "$ROOT" "$AFFECTED_BASE" <<'PY'
+import subprocess, sys
+
+root, base = sys.argv[1], sys.argv[2]
+try:
+    diff = subprocess.run(
+        ["git", "diff", "--name-only", "--no-renames", base],
+        cwd=root, capture_output=True, text=True, check=True,
+    )
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=root, capture_output=True, text=True, check=True,
+    )
+except Exception:
+    print("full")
+    sys.exit(0)
+
+changed = set()
+for line in diff.stdout.splitlines():
+    p = line.strip()
+    if p:
+        changed.add(p)
+for line in status.stdout.splitlines():
+    if len(line) >= 4:
+        p = line[3:].strip()
+        if " -> " in p:
+            print("full")
+            sys.exit(0)
+        if p:
+            changed.add(p)
+
+if not changed:
+    print("full")
+    sys.exit(0)
+
+docs_only = True
+cli_only = True
+for p in sorted(changed):
+    if p in ("AGENTS.md", "README.md") or p.startswith(("docs/", "skills/", "examples/")):
+        continue
+    docs_only = False
+    if p.startswith(("src/", "tests/")):
+        continue
+    cli_only = False
+    break
+
+if docs_only:
+    print("docs")
+elif cli_only:
+    print("cli")
+else:
+    print("full")
+PY
+)"
+  echo "[Affected Router] base=${AFFECTED_BASE} -> lane=${AFFECTED_LANE} (Fail-Closed)"
 fi
 
 # Gate 1: Reject ambient RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS (Rattle/AnTT discipline).
@@ -62,9 +135,9 @@ trap 'rm -rf "$TMP_LANE_DIR"' EXIT
 
 echo "[Gates 2-5/10] Running parallel static TCB, debug-only, TrustedAdmission, and recursion audits..."
 
-# Lane A: Gate 2 (TCB boundaries, zero external crates, zero unsafe, zero I/O, budgets)
+# Lane A: Gate 2 (TCB boundaries, zero external crates, exact dep closure, zero unsafe, zero I/O, budgets)
 python3 - "$ROOT" >"$TMP_LANE_DIR/gate2.log" 2>&1 <<'PY' &
-import pathlib, re, sys
+import json, pathlib, re, subprocess, sys
 
 root = pathlib.Path(sys.argv[1])
 
@@ -135,7 +208,28 @@ if agents_lines > 20:
 if skill_lines > 260:
     sys.exit(f"FAIL [Gate 2f]: skills/praxis/SKILL.md exceeds 260-line budget ({skill_lines} lines)")
 
-print(f"  [Gate 2 OK] zero external crates, zero unsafe, zero I/O in praxis-kernel, AGENTS.md={agents_lines}L, SKILL.md={skill_lines}L")
+# 2g. Exact resolved crate dependency closure via `cargo metadata --offline` (arena0 check-deps pattern)
+meta_out = subprocess.run(
+    ["cargo", "metadata", "--offline", "--format-version", "1"],
+    cwd=root, capture_output=True, text=True,
+)
+if meta_out.returncode != 0:
+    sys.exit(f"FAIL [Gate 2g]: cargo metadata --offline failed:\n{meta_out.stderr}")
+meta = json.loads(meta_out.stdout)
+expected_closure = {
+    "praxis-kernel": set(),
+    "praxis-core": {"praxis-kernel"},
+    "praxis": {"praxis-kernel"},
+}
+pkgs = {p["name"]: p for p in meta["packages"]}
+if set(pkgs.keys()) != set(expected_closure.keys()):
+    sys.exit(f"FAIL [Gate 2g]: unexpected package set in cargo metadata: {sorted(pkgs.keys())}")
+for name, exp_deps in expected_closure.items():
+    actual_deps = {d["name"] for d in pkgs[name]["dependencies"]}
+    if actual_deps != exp_deps:
+        sys.exit(f"FAIL [Gate 2g]: crate '{name}' dependency closure mismatch: actual={sorted(actual_deps)} vs expected={sorted(exp_deps)}")
+
+print(f"  [Gate 2 OK] zero external crates, exact dep closure locked, zero unsafe, zero I/O in praxis-kernel, AGENTS.md={agents_lines}L, SKILL.md={skill_lines}L")
 PY
 PID_G2=$!
 
@@ -247,19 +341,24 @@ if [ "$LANE_FAIL" -ne 0 ]; then
 fi
 
 # Gate 6: Full offline workspace build + test suite (incl. 100k `--release` stress lane when `--stress` is set).
-echo "[Gate 6/10] Building binaries and running full offline workspace test suite (-D warnings)..."
-RUSTFLAGS="-D warnings" cargo build --workspace --offline --bins
-RUSTFLAGS="-D warnings" cargo test --workspace --offline
-if [ "$STRESS" -eq 1 ]; then
-  echo "[Gate 6b/10] Running 100,000-trial --release differential oracle & algebraic-law stress lane..."
-  PRAXIS_ORACLE_TRIALS=100000 RUSTFLAGS="-D warnings" cargo test --release -p praxis-core --test algebraic_laws_and_oracle --offline -- --nocapture
+if [ "$AFFECTED_LANE" = "docs" ]; then
+  echo "[Gate 6/10] Building binaries (docs-only --affected lane; full cargo test deferred)..."
+  RUSTFLAGS="-D warnings" cargo build --workspace --offline --bins
+else
+  echo "[Gate 6/10] Building binaries and running full offline workspace test suite (-D warnings)..."
+  RUSTFLAGS="-D warnings" cargo build --workspace --offline --bins
+  RUSTFLAGS="-D warnings" cargo test --workspace --offline
+  if [ "$STRESS" -eq 1 ]; then
+    echo "[Gate 6b/10] Running 100,000-trial --release differential oracle & algebraic-law stress lane..."
+    PRAXIS_ORACLE_TRIALS=100000 RUSTFLAGS="-D warnings" cargo test --release -p praxis-core --test algebraic_laws_and_oracle --offline -- --nocapture
+  fi
 fi
 
 PRAXIS_BIN="$CARGO_TARGET_DIR/debug/praxis"
 CORE_BIN="$CARGO_TARGET_DIR/debug/praxis-core"
 
-# Gate 7: Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID check.
-echo "[Gate 7/10] Verifying SKILL.md Worked Example, praxis-core --cross-check, and kernel build ID..."
+# Gate 7: Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID + E_* error-catalog sync.
+echo "[Gate 7/10] Verifying SKILL.md Worked Example, praxis-core --cross-check, kernel build ID, and E_* error catalog sync..."
 python3 - "$ROOT/skills/praxis/SKILL.md" "$TMP_LANE_DIR/worked_example.px" <<'PY'
 import pathlib, re, sys
 md = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -283,7 +382,55 @@ if [ -z "$BID_P" ] || [ "$BID_P" != "$BID_C" ]; then
   echo "FAIL [Gate 7]: PRAXIS_KERNEL_BUILD_ID mismatch between praxis ('$BID_P') and praxis-core ('$BID_C')" >&2
   exit 1
 fi
-echo "  OK: SKILL.md Worked Example passed check, handback (The Net), praxis-core --cross-check; build_id=${BID_P:0:12}.."
+
+# Gate 7b: Bidirectional sync between Rust source `E_*` codes and `skills/praxis/references/errors.md`, plus exit codes 0/1/3/4.
+python3 - "$ROOT" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+src_codes = set()
+str_re = re.compile(r'"(?:\\.|[^"\\])*"')
+code_re = re.compile(r'\b(E_[A-Z][A-Z0-9_]{2,})\b')
+for sub in ["crates/praxis-kernel/src", "crates/praxis-core/src", "src"]:
+    for rs in (root / sub).rglob("*.rs"):
+        txt = rs.read_text(encoding="utf-8")
+        # Strip #[cfg(test)] mod tests tail so synthetic test codes don't pollute runtime catalog
+        prod = txt.split("#[cfg(test)]", 1)[0]
+        # Remove // comments line-by-line while preserving string literals
+        clean_lines = []
+        for line in prod.splitlines():
+            trimmed = line.lstrip()
+            if trimmed.startswith("//"):
+                continue
+            clean_lines.append(line)
+        clean_prod = "\n".join(clean_lines)
+        for lit in str_re.findall(clean_prod):
+            for m in code_re.finditer(lit):
+                src_codes.add(m.group(1))
+
+err_md = (root / "skills/praxis/references/errors.md").read_text(encoding="utf-8")
+doc_codes = set(re.findall(r"`(E_[A-Z0-9_]+)`", err_md))
+
+missing_in_doc = sorted(src_codes - doc_codes)
+stale_in_doc = sorted(doc_codes - src_codes)
+if missing_in_doc:
+    sys.exit(f"FAIL [Gate 7b]: E_* error codes in Rust source missing from skills/praxis/references/errors.md: {missing_in_doc}")
+if stale_in_doc:
+    sys.exit(f"FAIL [Gate 7b]: stale E_* error codes in skills/praxis/references/errors.md not found in Rust source: {stale_in_doc}")
+
+for exit_code in ("0", "1", "3", "4"):
+    if not re.search(rf"(?m)^\|\s*`?{exit_code}`?\s*\|", err_md):
+        sys.exit(f"FAIL [Gate 7b]: exit code '{exit_code}' missing from skills/praxis/references/errors.md table")
+
+print(f"  OK: SKILL.md Worked Example + praxis-core --cross-check + {len(src_codes)}/{len(doc_codes)} E_* codes & exit codes (0/1/3/4) synced")
+PY
+echo "  OK: build_id=${BID_P:0:12}.."
+
+if [ "$AFFECTED_LANE" = "docs" ]; then
+  echo "[Gates 8-10/10] SKIPPED due to --affected (lane=docs)"
+  echo "AFFECTED_SKIP: full-test-suite,determinism-oracle,kernel-mutation-tests,offline-compile-budget"
+  exit 0
+fi
 
 # Gate 8: Byte-identical determinism diff + `schedule_oracle` (`--jobs 1` vs `--jobs 4` witness invariance).
 echo "[Gate 8/10] Checking byte-identical determinism + schedule_oracle (--jobs 1 vs --jobs 4)..."
@@ -336,14 +483,20 @@ assert j1["mut_killed"] >= 1
 print(f"  OK: byte-identical determinism + schedule_oracle (--jobs 1 == --jobs 4: {j1['mut_killed']}/{j1['mut_tested']} killed, witness={j1['mut_op']}@{j1['mut_file']}:{j1['mut_line']})")
 PY
 
+if [ "$AFFECTED_LANE" = "cli" ]; then
+  echo "[Gates 9-10/10] SKIPPED due to --affected (lane=cli)"
+  echo "AFFECTED_SKIP: kernel-mutation-tests,offline-compile-budget"
+  exit 0
+fi
+
 if [ "$QUICK" -eq 1 ]; then
   echo "[Gates 9-10/10] SKIPPED due to --quick"
   echo "QUICK_SKIP: kernel-mutation-tests,offline-compile-budget"
   exit 0
 fi
 
-# Gate 9: Automated kernel soundness mutation suite (32/32 clean-compiling mutants must be KILLED).
-echo "[Gate 9/10] Running 32/32 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+# Gate 9: Automated kernel soundness mutation suite (34/34 clean-compiling mutants must be KILLED).
+echo "[Gate 9/10] Running 34/34 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 COLD_TARGET="/tmp/praxis_cold_budget_$$"
@@ -604,6 +757,21 @@ mutants = [
         "if false && !covered_set.contains(path) {",
         ["-p", "praxis", "--test", "phase4_antt_depth"],
     ),
+    # --- Phase 5 P0 Kernel Soundness Mutants (M33..M34, Issue #12 I29) ---
+    (
+        "M33_zero_tests_output_detector_bypass",
+        "crates/praxis-kernel/src/obs.rs",
+        "if cargo_zero > 0 && cargo_nonzero == 0 {",
+        "if false && cargo_zero > 0 && cargo_nonzero == 0 {",
+        ["-p", "praxis", "--test", "phase5_p0_guards"],
+    ),
+    (
+        "M34_zero_tests_kernel_check_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "!rec.vacuous_reason.is_empty()",
+        "{ let _ = rec; false }",
+        ["-p", "praxis", "--test", "phase5_p0_guards"],
+    ),
 ]
 
 killed = 0
@@ -704,4 +872,4 @@ print(
 )
 PY
 
-echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 32/32 mutants killed, offline compile budget OK)."
+echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 34/34 mutants killed, E_* catalog synced, offline compile budget OK)."

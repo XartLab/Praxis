@@ -367,6 +367,10 @@ fn kill_ratio_meets_min(mw: &MutationWitnessMeta, min_pct: u8) -> bool {
     compute_kill_ratio_pct(mw) >= (min_pct as usize)
 }
 
+fn record_is_zero_tests(rec: &ObservationRecord) -> bool {
+    !rec.vacuous_reason.is_empty()
+}
+
 /// Scan a Lean source file for uncommented standalone `sorry` tokens.
 pub fn lean_source_contains_sorry(src: &str) -> bool {
     let mut in_block_comment = 0usize;
@@ -1185,19 +1189,47 @@ pub fn verify_praxis_pure(
 
         // Unreadable outcome can NEVER support Holds / Flips / NoEffect.
         if c.outcome == Some(Outcome::Unreadable) && c.verdict.is_supporting() {
-            hard_violations.push(HardViolation {
-                code: "E_UNREADABLE_AS_HOLD",
-                line: c.line,
-                entity: c.id.clone(),
-                message: format!(
-                    "claim '{}' has outcome=unreadable and cannot support verdict={}",
-                    c.id,
-                    c.verdict.as_str()
-                ),
+            let vacuous_hit = c.obs_hash.as_deref().and_then(|pref| {
+                let pnorm = pref.trim().to_ascii_lowercase();
+                opts.obs_log.as_ref().and_then(|records| {
+                    records
+                        .iter()
+                        .rev()
+                        .find(|r| r.record_hash.starts_with(&pnorm))
+                        .filter(|r| record_is_zero_tests(r))
+                })
             });
-            taint_sources
-                .entry(c.relation.clone())
-                .or_insert_with(|| "UNREADABLE".to_string());
+            if let Some(vrec) = vacuous_hit {
+                hard_violations.push(HardViolation {
+                    code: "E_ZERO_TESTS_EXECUTED",
+                    line: c.line,
+                    entity: c.id.clone(),
+                    message: format!(
+                        "claim '{}' cites log record #{} which executed 0 tests ({}) and cannot support verdict={}",
+                        c.id,
+                        vrec.seq,
+                        vrec.vacuous_reason,
+                        c.verdict.as_str()
+                    ),
+                });
+                taint_sources
+                    .entry(c.relation.clone())
+                    .or_insert_with(|| "ZERO_TESTS_EXECUTED".to_string());
+            } else {
+                hard_violations.push(HardViolation {
+                    code: "E_UNREADABLE_AS_HOLD",
+                    line: c.line,
+                    entity: c.id.clone(),
+                    message: format!(
+                        "claim '{}' has outcome=unreadable and cannot support verdict={}",
+                        c.id,
+                        c.verdict.as_str()
+                    ),
+                });
+                taint_sources
+                    .entry(c.relation.clone())
+                    .or_insert_with(|| "UNREADABLE".to_string());
+            }
             continue;
         }
 
@@ -1406,7 +1438,24 @@ pub fn verify_praxis_pure(
                                         _ => true,
                                     };
                                     let scope_drifted = check_scope_drifted(rec);
-                                    if rec.subject_id != subj.id
+                                    if rec.subject_id == subj.id
+                                        && sit_ok
+                                        && record_is_zero_tests(rec)
+                                    {
+                                        hard_violations.push(HardViolation {
+                                            code: "E_ZERO_TESTS_EXECUTED",
+                                            line: c.line,
+                                            entity: c.id.clone(),
+                                            message: format!(
+                                                "claim '{}' obs_hash='{}' points to log record #{} with zero tests executed ({})",
+                                                c.id, prefix, rec.seq, rec.vacuous_reason
+                                            ),
+                                        });
+                                        taint_sources
+                                            .entry(c.relation.clone())
+                                            .or_insert_with(|| "ZERO_TESTS_EXECUTED".to_string());
+                                        claim_ok = false;
+                                    } else if rec.subject_id != subj.id
                                         || rec.outcome != claimed_outcome
                                         || !sit_ok
                                     {
@@ -1538,7 +1587,21 @@ pub fn verify_praxis_pure(
                         match matched {
                             Some(rec) => {
                                 let scope_drifted = check_scope_drifted(rec);
-                                if rec.command_sha256 != cur_cmd_sha
+                                if record_is_zero_tests(rec) {
+                                    hard_violations.push(HardViolation {
+                                        code: "E_ZERO_TESTS_EXECUTED",
+                                        line: c.line,
+                                        entity: c.id.clone(),
+                                        message: format!(
+                                            "claim '{}' matched log record #{} on subject '{}' which executed 0 tests ({})",
+                                            c.id, rec.seq, subj.id, rec.vacuous_reason
+                                        ),
+                                    });
+                                    taint_sources
+                                        .entry(c.relation.clone())
+                                        .or_insert_with(|| "ZERO_TESTS_EXECUTED".to_string());
+                                    claim_ok = false;
+                                } else if rec.command_sha256 != cur_cmd_sha
                                     || rec.artifact_sha256 != cur_art_sha
                                     || scope_drifted
                                 {
@@ -1626,44 +1689,70 @@ pub fn verify_praxis_pure(
                                 }
                             }
                             None => {
-                                if opts.require_obs_log {
+                                let latest_vacuous = records.iter().rev().find(|r| {
+                                    let sit_ok = match (&c.situation, r.situation_id.as_str()) {
+                                        (Some(cs), rs) if !rs.is_empty() => cs == rs,
+                                        _ => true,
+                                    };
+                                    r.subject_id == subj.id
+                                        && r.command_sha256 == cur_cmd_sha
+                                        && sit_ok
+                                        && record_is_zero_tests(r)
+                                });
+                                if let Some(vrec) = latest_vacuous {
                                     hard_violations.push(HardViolation {
-                                        code: "E_UNVERIFIED_CLAIM_LOG",
+                                        code: "E_ZERO_TESTS_EXECUTED",
                                         line: c.line,
                                         entity: c.id.clone(),
                                         message: format!(
-                                            "claim '{}' on subject '{}' (outcome={}) has no backing record in observation log (--require-obs-log enforced)",
-                                            c.id,
-                                            subj.id,
-                                            claimed_outcome.as_str()
+                                            "claim '{}' on subject '{}' was rejected because observation log record #{} executed 0 tests ({})",
+                                            c.id, subj.id, vrec.seq, vrec.vacuous_reason
                                         ),
                                     });
+                                    taint_sources
+                                        .entry(c.relation.clone())
+                                        .or_insert_with(|| "ZERO_TESTS_EXECUTED".to_string());
                                     claim_ok = false;
-                                } else if claimed_outcome == Outcome::Green {
-                                    let ta = TrustedAdmission::granted_by_user(
-                                        AdmissionKind::UnloggedPaperGreen,
-                                        c.id.clone(),
-                                        format!(
-                                            "paper-only outcome=green on subject '{}' without matching .obs.jsonl record",
-                                            subj.id
-                                        ),
-                                    );
-                                    trusted_admissions.push(ta);
-                                    numbered_assumptions.push(NumberedAssumption {
-                                        id: ac.next_id(AssumptionGroup::TrustedAdmission),
-                                        group: AssumptionGroup::TrustedAdmission,
-                                        category: "UNLOGGED_PAPER_GREEN",
-                                        entity: c.id.clone(),
-                                        summary: format!(
-                                            "claim '{}' asserts outcome=green on paper without a cryptographic .obs.jsonl record",
-                                            c.id
-                                        ),
-                                        evidence_basis: "hand-authored claim only (no obs_log binding)".to_string(),
-                                        calibration: EvidenceCalibration::Manual,
-                                        affected_relations: vec![c.relation.clone()],
-                                        breakable_by: "agent hand-writing outcome=green without running the subject".to_string(),
-                                        agent_exploitable: true,
-                                    });
+                                } else {
+                                    if opts.require_obs_log {
+                                        hard_violations.push(HardViolation {
+                                            code: "E_UNVERIFIED_CLAIM_LOG",
+                                            line: c.line,
+                                            entity: c.id.clone(),
+                                            message: format!(
+                                                "claim '{}' on subject '{}' (outcome={}) has no backing record in observation log (--require-obs-log enforced)",
+                                                c.id,
+                                                subj.id,
+                                                claimed_outcome.as_str()
+                                            ),
+                                        });
+                                        claim_ok = false;
+                                    } else if claimed_outcome == Outcome::Green {
+                                        let ta = TrustedAdmission::granted_by_user(
+                                            AdmissionKind::UnloggedPaperGreen,
+                                            c.id.clone(),
+                                            format!(
+                                                "paper-only outcome=green on subject '{}' without matching .obs.jsonl record",
+                                                subj.id
+                                            ),
+                                        );
+                                        trusted_admissions.push(ta);
+                                        numbered_assumptions.push(NumberedAssumption {
+                                            id: ac.next_id(AssumptionGroup::TrustedAdmission),
+                                            group: AssumptionGroup::TrustedAdmission,
+                                            category: "UNLOGGED_PAPER_GREEN",
+                                            entity: c.id.clone(),
+                                            summary: format!(
+                                                "claim '{}' asserts outcome=green on paper without a cryptographic .obs.jsonl record",
+                                                c.id
+                                            ),
+                                            evidence_basis: "hand-authored claim only (no obs_log binding)".to_string(),
+                                            calibration: EvidenceCalibration::Manual,
+                                            affected_relations: vec![c.relation.clone()],
+                                            breakable_by: "agent hand-writing outcome=green without running the subject".to_string(),
+                                            agent_exploitable: true,
+                                        });
+                                    }
                                 }
                             }
                         }

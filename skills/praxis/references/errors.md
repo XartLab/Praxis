@@ -7,8 +7,9 @@
 | 退出码 | 触发场景 | 处理原则 |
 |---|---|---|
 | `0` | 解析与所有内核硬约束通过（注意：`clean=false` 时仍存在 `TrustedAdmission`） | 核对 `.verdict.axioms` 中的 `clean`、`git_base_status` 与 `†` 条目后再交付 |
-| `1` | 解析错误、内核硬违规（下列 `E_*`）、`--strict-jargon` 泄漏、`The Net` 失配、`diff --fail-on` 触发、I/O 错误 | 按下表逐项修复真实问题；禁止放宽要求掩盖 |
-| `3` | **篡改拦截**：`.pins` 漂移、`--git-base <rev>` 只读 Git 基线规格漂移（即使删 `.pins` 重 pin 仍拦截）、或 `.obs.jsonl` SHA-256 哈希链/序列号损坏 | **必须停手上报委托人**；禁止私自 `--allow-spec-edit` 或覆盖 `.pins` |
+| `1` | 解析错误、内核硬违规（下列 `E_*`）、`--strict-jargon` 泄漏、`The Net` 失配、`diff --fail-on` / `vet --fail-on-blindspots` 触发、I/O 错误 | 按下表逐项修复真实问题；禁止放宽要求掩盖 |
+| `3` | **篡改拦截**：`.pins` 漂移、`--git-base <rev>` 只读 Git 基线规格漂移（即使删 `.pins` 重 pin 仍拦截）、`E_OBSERVER_MUTATED_SCOPE` 观测脚本自改源码、或 `.obs.jsonl` SHA-256 哈希链/序列号损坏 | **必须停手上报委托人**；禁止私自 `--allow-spec-edit` 或覆盖 `.pins` |
+| `4` | **双核对拍分歧**（`praxis-core --cross-check`）：主内核 `praxis-kernel` 与独立净室参照裁决器 `ref_oracle` 给出不同判定 | **最高优先级内核缺陷**：立即停止交付、保留复现 `.px`/`.obs.jsonl` 并上报修复 |
 
 ## 全量 `E_*` 内核硬违规与校验码
 
@@ -26,6 +27,7 @@
 | `E_SORRY_VERDICT_MISMATCH` | `praxis` | `modality=sorry` 却未搭配 `verdict=sorry`（或相反） | 诚实留白统一写成 `modality=sorry, verdict=sorry` |
 | `E_SORRY_MODALITY_MISMATCH` | `praxis` | `verdict=sorry` 却声明了非 `sorry` 模态（如 `cases`/`general`） | 改用 `modality=sorry` 或补齐真实证据后去掉 `verdict=sorry` |
 | `E_UNREADABLE_AS_HOLD` | `praxis` | 把 `outcome=unreadable`（如命令 127/坏环境）冒充为 `verdict=hold` | 修复执行环境重测，不可将不可读结果算作保住 |
+| `E_ZERO_TESTS_EXECUTED` | `praxis` / `runner` | 观测命令虽退出码为 `0`，但测试运行器实际执行了 `0` 条用例（如 Cargo `running 0 tests`、pytest `collected 0 items`/`no tests ran`、unittest `Ran 0 tests`、Go `[no test files]`/`no tests to run`、Jest/Mocha `0 total`/`0 passing`），被 `I29` 哨兵降级为 `unreadable` 并污点隔离下游 | 修正测试过滤器或测试路径确保真实执行 ≥1 条用例后重新运行 `praxis observe` |
 | `E_UNBOUND_CLAIM` | `praxis` | 非 `sorry` 的 `claim` 既未绑定 `subject` 也未绑定 `use` | 绑定真实 `subject` 或有限世界 `use`，或改标 `modality=sorry` |
 | `E_EMPTY_FAMILY` | `praxis` | 绑定的 `situation` 情形族 `family` 计数为 0（空情形族真空为真） | 补齐非空测试情形族，或降为具体 `cases` |
 | `E_MISSING_OUTCOME` | `praxis` | 绑定了 `subject` 的 `claim` 缺少 `outcome=green\|red\|unreadable` | 补齐真实观测结果 `outcome` |
@@ -36,9 +38,16 @@
 | `E_MODALITY_OVERCLAIM` | `praxis` | `claim.modality` 超出对应 `subject.kind` 或 `use` 允许的合法上限 | 按模态格下调 `modality`（`cases->cases`、`property/static/replay->general`、`proof->necessary`、`use->model`） |
 | `E_UNVERIFIED_CLAIM_LOG` | `praxis` | `--require-obs-log` 下支持性 `claim` 缺少匹配的 `.obs.jsonl` 记录，或 `obs_hash` 前缀少于 8 位/查无此条/主体或结果不符 | 运行 `praxis observe` 产生真实日志记录并绑定其 12 位 `record_hash` |
 | `E_STALE_OBSERVATION` | `praxis` | 日志记录中的 `command_sha256`、`artifact_sha256` 或 `scope_sha256` 与当前命令、产物或 `scope` 源码集合不一致（并触发下游 BFS 隔离） | 对改动后的命令/产物/源码集合重新运行 `praxis observe` 并更新 `obs_hash` |
+| `E_SLOT_CONTAMINATION` | `praxis` | `--slot without-holes\|with-holes` 下日志记录来自跨槽/无槽日志，或严验收槽 `without-holes` 中出现活跃 `sorry`/`hole` 或 `TrustedAdmission` 放行（并触发下游 BFS 隔离） | 在目标槽下重新运行 `praxis observe --slot <slot>`，并清除 `without-holes` 槽内的全部留白与放行 |
+| `E_UNCLEAN_ENV_OBSERVATION` | `praxis` | `--require-clean-env` 下绑定的观测记录或变异见证未在 `--clean-env` 洁净环境下产生（`env_mode` 非 `clean*`，触发下游 BFS 隔离） | 使用 `praxis observe --clean-env`（必要时配显式 `--allow-env <VAR>`）重采观测记录 |
+| `E_OBSERVER_MUTATED_SCOPE` | `runner` | `praxis observe` 执行前后 `scope_sha256` 发生变化，说明观测命令在运行期间篡改或破坏了自身受控源码（硬退出码 `3`） | 修复测试脚本使其只读被测源码（写入临时目录而非仓内 `scope` 文件），并核查源码是否被破坏 |
 | `E_NO_SEEN_RED` | `praxis` | `--require-seen-red` 下可执行绿灯声明缺少 `seen_red`，或 `seen_red` 格式无效/查无此条/指向非 `red` 记录/与当前 `scope` 或 `probe_fail` 脱节 | 声明 `probe_fail`（或传 `--fail-cmd`）运行 `praxis observe --witness-fail` 产出真实 `red` 记录并绑定其 12 位哈希 |
+| `E_NO_MUTATION_WITNESS` | `praxis` | `--require-mutation-witness` 严格轨下可执行绿灯声明缺少自动源码变异见证（或仅绑定了人工 `probe_fail`） | 为 `subject` 声明 `scope` 并运行 `praxis observe --witness-mutate` 产出自动变异见证，将其 12 位哈希绑定到 `seen_red` |
+| `E_INVALID_MUTATION_WITNESS` | `praxis` | 绑定的 `mutation_witness` 记录不满足完整性不变量（`killed < 1`、`killed + survived + compile_err + timeout > tested`、`mutated_scope_sha256 == cur_scope_sha`、目标文件不在 `scope`、或 `scope`/`command` 漂移） | 使用未经修改的 `praxis observe --witness-mutate` 在当前源码上重新生成干净变异见证 |
+| `E_INSUFFICIENT_KILL_RATIO` | `praxis` | `--min-kill-ratio <0..=100>` 下变异见证纯整数击杀率 `killed * 100 / (killed + survived)` 低于门槛（或可评估干净突变体为 0 / 未绑定变异见证，触发下游 BFS 隔离） | 查看 `--survivor-report` 定位幸存突变体的 `file:line:col`，补充有效断言后重跑 `praxis observe --witness-mutate` |
 | `E_NO_SEEN_GREEN` | `praxis` | 用 `outcome=red` 宣称拦截生效，却缺乏同一 `rev` 下正常基线的 `green` 记录（防坏环境假红） | 在同一 `rev` 下先跑正常基线记录 `green`，再跑故障/拦截情形 |
 | `E_CIRCULAR_ONLY` | `praxis` | `use` 仅靠循环派生（假设某候选世界算出的证据）收敛，独立证据不足 | 补充独立观测 `observe`（非 `derived_from` 自身假定） |
 | `E_USE_NOT_READY` | `praxis` | `claim` 依赖 `use` 宣称保住，但该 `use` 仍处于 `Breakdown` 分叉或 `Conflict` 冲突 | 用 `praxis inquire` 补做区分观测或由人裁决冲突 |
 | `E_USE_UNSUPPORTED` | `praxis` | `use` 缺少必需前置条件（`Unsupported`） | 补齐缺失的前置观测或条件 |
-| `E_HANDBACK_NET_MISMATCH` | `render` | `The Net` 结构级回读发现：开头 `M/N` 汇总数与内核不符、分区条数或归属错位（非 `Held` 混入已保住区）、漏列未保住关系或未决 `ask`、出现越权完成短语、或泄漏中/英黑话及 5 类形态代码标识（`--flag`、`E_*`、`::`/源码路径、`snake_case`、`camelCase`/`PascalCase`） | 修正渲染漏项、删去越权措辞、将工程黑话与代码标识符改写为活动语言（或在确属业务词汇时显式 `allow`） |
+| `E_THE_NET_LOSSY` | `render` | `The Net` 双向逆解析 `parse_handback_back()` 检出信息丢失或篡改（缺失 `[status]` 标签、分区条数不符、漏列关系/模态/历史曾破损标记/未决 `ask`、或隐瞒 `边界提醒：` 中的留白与放行数量） | 使用 `praxis handback` 生成完整无损交还文本，严禁手删状态标签、历史破损或边界提醒段落 |
+| `E_HANDBACK_NET_MISMATCH` | `render` | `The Net` 结构级回读发现：开头 `M/N` 汇总数与内核不符、分区归属错位（非 `Held` 混入已保住区）、出现越权完成短语、或泄漏中/英黑话及 5 类形态代码标识（`--flag`、`E_*`、`::`/源码路径、`snake_case`、`camelCase`/`PascalCase`） | 修正渲染漏项、删去越权措辞、将工程黑话与代码标识符改写为活动语言（或在确属业务词汇时显式 `allow`） |
