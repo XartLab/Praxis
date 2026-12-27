@@ -1,0 +1,36 @@
+# PX 0.5 Example 2: Historicity (`tobe changed` selective re-reading + `broke` practical feedback)
+
+tobe g_refund "支持个人卡即时退款" by=alice
+tobe g_ledger "每笔退款生成不可篡改的独立对账凭证" by=alice
+
+relation r_fast "个人卡发起退款后三秒内到账" {
+    under=g_refund,
+    cancel="客户退款长时间不到账引发投诉",
+    source="alice 原话"
+}
+
+relation r_receipt "每笔退款对应唯一对账凭证" {
+    under=g_ledger,
+    cancel="月末财务对不上账",
+    source="财务制度"
+}
+
+relation r_sms "退款成功后客户收到到账通知" {
+    under=g_ledger,
+    cancel="客户不知道钱已退回反复咨询",
+    source="客服要求"
+}
+
+subject s_refund { kind=cases, run="./check_refund_speed.sh" }
+subject s_ledger { kind=property, run="./check_ledger_uniqueness.sh" }
+subject s_sms { kind=cases, run="./check_sms_delivery.sh" }
+
+claim c1 for r_fast { modality=cases, subject=s_refund, outcome=green, rev="v1" }
+claim c2 for r_receipt { modality=general, subject=s_ledger, outcome=green, rev="v1" }
+claim c3 for r_sms { modality=cases, subject=s_sms, outcome=green, rev="v1" }
+
+# Human updates g_refund verbatim: ONLY r_fast becomes NEEDS_REREAD; r_receipt stays HELD!
+tobe g_refund changed "同时支持个人卡与企业对公账户退款" because "大客户今天明确要求走对公账户退回" by=alice
+
+# Real-world breakdown on r_sms: surfaces FIRST in human handback!
+broke b_sms on r_sms "夜间批量退款高峰期触发通道限流，漏发 14 条到账短信" by=ops at="2026-12-27"

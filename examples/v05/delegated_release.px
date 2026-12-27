@@ -1,0 +1,98 @@
+# PX 0.5 Example 1: Delegated Release with Multi-Instrument Bridge (Lean + SSoT + AEL + Seen-Green)
+
+tobe g_settle "让财务同事放心用新版自动结算而不必逐笔复核" by=owner
+
+relation r_conserve "单笔划转前后总账金额守恒" {
+    under=g_settle,
+    cancel="账户总金额会凭空多钱或少钱",
+    source="财务负责人原话"
+}
+
+relation r_arch "结算路径不存在绕过复核的暗通道" {
+    under=g_settle,
+    cancel="异常大额单可能跳过复核直接出款",
+    source="内控规范"
+}
+
+relation r_guard "越权账户发起导出时会被明确拒绝" {
+    under=g_settle,
+    cancel="敏感流水会泄漏给无权限人员",
+    source="安全要求"
+}
+
+relation r_batch "月末跨零点批量结算不重复扣款" {
+    under=g_settle,
+    cancel="同一客户在月末被扣两次款"
+    # Intentionally omits `source`: kernel flags as verifier-proposed in handback & axioms!
+}
+
+# External instruments plugged underneath PX relations by legal modality strength
+subject s_lean {
+    kind=proof,
+    instrument="lean",
+    artifact="Conservation.lean",
+    run="lake env lean Conservation.lean"
+}
+
+subject s_ssot {
+    kind=model,
+    instrument="ssot",
+    run="ssot verify --diagram-only"
+}
+
+subject s_ael_guard {
+    kind=static,
+    instrument="ael",
+    run="ael check export_guard"
+}
+
+situation sit_authorized "有权限的财务账号正常导出" { rev="rev_2026_12" }
+situation sit_unauthorized "无权限账号尝试导出" { rev="rev_2026_12" }
+
+# Claims strictly bounded by instrument kind + same-version seen-green baseline for red-as-evidence
+claim c_lean for r_conserve {
+    modality=necessary,
+    subject=s_lean,
+    outcome=green,
+    rev="rev_2026_12"
+}
+
+claim c_ssot for r_arch {
+    modality=model,
+    subject=s_ssot,
+    outcome=green,
+    rev="rev_2026_12"
+}
+
+claim c_guard_green for r_guard {
+    modality=general,
+    subject=s_ael_guard,
+    situation=sit_authorized,
+    outcome=green,
+    rev="rev_2026_12"
+}
+
+claim c_guard_red for r_guard {
+    modality=general,
+    subject=s_ael_guard,
+    situation=sit_unauthorized,
+    outcome=red,
+    verdict=flips,
+    rev="rev_2026_12",
+    seen_green=c_guard_green
+}
+
+# Explicit unverified gap (honest `sorry`, never fakes green)
+claim c_batch_gap for r_batch {
+    modality=sorry,
+    verdict=sorry,
+    detail="月末跨零点并发压测环境尚未就绪"
+}
+
+# Explicit human decision handback (`leaping-ahead`, not `leaping-in`)
+ask a_threshold "单笔超过多少金额必须强制人工二次确认？" {
+    under=g_settle,
+    relation=r_arch,
+    options="5 万元 | 20 万元 | 按客户等级分档",
+    why="涉及资金风控责任归属，只能由业务负责人拍板"
+}

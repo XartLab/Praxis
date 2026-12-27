@@ -1,0 +1,31 @@
+# PX 0.5 Example 3: Unified PX 0.4 + PX 0.5 — Finite World MUS/MCS Conflict Inside Practice Shell
+
+world w_clean { leak=none, risk=low, trace_mode=off }
+world w_minor { leak=small, risk=high, trace_mode=on }
+world w_major { leak=large, risk=high, trace_mode=on }
+
+use release_gate ask risk probes trace_mode leak
+
+observe o1 trace_mode=off source="机房配置表"
+observe o2 leak=large source="实机探针抓包"
+
+tobe g_sec "确认当前节点可以安全承接涉密计算任务" by=sec_lead
+
+relation r_sec_gate "当前节点不存在侧信道泄漏风险" {
+    under=g_sec,
+    cancel="机密数据可能被同机租户窃取",
+    source="sec_lead 原话",
+    use=release_gate
+}
+
+claim c_model for r_sec_gate {
+    modality=model,
+    use=release_gate
+}
+
+ask a_conflict "机房配置表显示追踪已关闭，但实机探针抓到了明显泄漏特征，应以哪条为准先停机排查？" {
+    under=g_sec,
+    relation=r_sec_gate,
+    options="以实机探针为准立即停机 | 复核探针校准后再决定",
+    why="两条独立依据互相冲突，内核只负责亮出冲突核，不替人裁决谁对谁错"
+}

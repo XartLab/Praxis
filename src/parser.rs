@@ -1,6 +1,6 @@
-//! Single unified parser for PX 0.4 syntax.
+//! Single unified parser for PX 0.5 syntax (strict superset of PX 0.4).
 //!
-//! Grammar (line-oriented, `;` optional, `{ ... }` may span multiple lines):
+//! PX 0.4 situated worlds, uses, and provenance events:
 //!   have <cap>...
 //!   probe <attr> [cost=<num>]
 //!   world <id> [weight=<num>] { <attr>=<val> [, ...] }
@@ -8,10 +8,27 @@
 //!   observe <id> <attr>=<val> [source=<val>]
 //!   derive <id> from <p1>... [assuming <w1>...] -> <attr>=<val> [note=<val>]
 //!   retract <target_id> [as <id>] [reason=<val>]
-//!   commit <id> by <actor> on <use_name> [note=<val>]
+//!   commit <id> by <actor> on <use_or_tobe> [note=<val>]
+//!
+//! PX 0.5 practice, historicity, modality, and human handback statements:
+//!   tobe <id> "<text>" [by=<actor>]
+//!   tobe <id> changed "<new_text>" because "<human_verbatim>" [by=<actor>]
+//!     (NOTE: `tobe <id> done ...` is explicitly forbidden by kernel syntax)
+//!   relation <id> "<statement>" { under=<tobe>, cancel="<reason>", [source="..."], [author=<actor>], [use=<use_name>] }
+//!   allow "<term>" because "<reason>"
+//!   subject <id> { kind=<proof|model|property|static|cases|measured|replay>, [run="..."], [instrument="..."], [artifact="..."], [green="..."], [red="..."], [unreadable="..."], [note="..."] }
+//!   situation <id> "<desc>" [{ [setup="..."], [family=<name>], [rev="..."], [expected=<green|red|unreadable>] }]
+//!   claim <id> for <relation_id> { modality=<...>, [verdict=<...>], [subject=<id>], [situation=<id>], [family=<name>], [outcome=<green|red|unreadable>], [rev="..."], [seen_green=<claim_id>], [detail="..."], [use=<use_name>] }
+//!   broke <id> on <relation_id> "<when/how>" [by=<actor>] [at="..."]
+//!   ask <id> "<question>" [{ [under=<tobe>], [relation=<rel>], [options="..."], [why="..."] }]
+//!   decide <id> on <ask_id> by <actor> "<decision>"
 
-use crate::ir::{AttrMap, Event, EventKind, Program, Rational, UseSpec, Value, World};
-use std::collections::BTreeSet;
+use crate::ir::{
+    AllowTerm, AskItem, AttrMap, BrokeEvent, Claim, ClaimVerdict, DecisionEvent, Event, EventKind,
+    Modality, Outcome, Program, Rational, Relation, Situation, Subject, SubjectKind, Tobe,
+    TobeChange, UseSpec, Value, World,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokKind {
@@ -43,7 +60,10 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
         match c {
             ' ' | '\t' | '\r' => i += 1,
             '\n' => {
-                out.push(Tok { kind: TokKind::Newline, line });
+                out.push(Tok {
+                    kind: TokKind::Newline,
+                    line,
+                });
                 line += 1;
                 i += 1;
             }
@@ -53,23 +73,38 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 }
             }
             '{' => {
-                out.push(Tok { kind: TokKind::LBrace, line });
+                out.push(Tok {
+                    kind: TokKind::LBrace,
+                    line,
+                });
                 i += 1;
             }
             '}' => {
-                out.push(Tok { kind: TokKind::RBrace, line });
+                out.push(Tok {
+                    kind: TokKind::RBrace,
+                    line,
+                });
                 i += 1;
             }
             '=' => {
-                out.push(Tok { kind: TokKind::Eq, line });
+                out.push(Tok {
+                    kind: TokKind::Eq,
+                    line,
+                });
                 i += 1;
             }
             ',' => {
-                out.push(Tok { kind: TokKind::Comma, line });
+                out.push(Tok {
+                    kind: TokKind::Comma,
+                    line,
+                });
                 i += 1;
             }
             ';' => {
-                out.push(Tok { kind: TokKind::Semi, line });
+                out.push(Tok {
+                    kind: TokKind::Semi,
+                    line,
+                });
                 i += 1;
             }
             '"' => {
@@ -109,22 +144,32 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 if !closed {
                     return Err(format!("line {start_line}: unterminated string literal"));
                 }
-                out.push(Tok { kind: TokKind::Str(s), line: start_line });
+                out.push(Tok {
+                    kind: TokKind::Str(s),
+                    line: start_line,
+                });
             }
             _ => {
                 let start = i;
                 while i < chars.len() {
                     let ch = chars[i];
-                    if ch.is_whitespace() || matches!(ch, '{' | '}' | '=' | ',' | ';' | '#' | '"') {
+                    if ch.is_whitespace() || matches!(ch, '{' | '}' | '=' | ',' | ';' | '#' | '"')
+                    {
                         break;
                     }
                     i += 1;
                 }
                 let word: String = chars[start..i].iter().collect();
                 if word == "->" {
-                    out.push(Tok { kind: TokKind::Arrow, line });
+                    out.push(Tok {
+                        kind: TokKind::Arrow,
+                        line,
+                    });
                 } else {
-                    out.push(Tok { kind: TokKind::Word(word), line });
+                    out.push(Tok {
+                        kind: TokKind::Word(word),
+                        line,
+                    });
                 }
             }
         }
@@ -202,16 +247,43 @@ impl Cursor {
 
     fn expect_ident(&mut self, what: &str, line: usize) -> Result<String, String> {
         match self.bump() {
-            Some(Tok { kind: TokKind::Word(w), .. }) => Ok(w),
-            Some(Tok { kind: TokKind::Str(s), .. }) => Ok(s),
-            Some(t) => Err(format!("line {}: expected {what}, found {:?}", t.line, t.kind)),
+            Some(Tok {
+                kind: TokKind::Word(w),
+                ..
+            }) => Ok(w),
+            Some(Tok {
+                kind: TokKind::Str(s),
+                ..
+            }) => Ok(s),
+            Some(t) => Err(format!(
+                "line {}: expected {what}, found {:?}",
+                t.line, t.kind
+            )),
             None => Err(format!("line {line}: expected {what}, found end of input")),
+        }
+    }
+
+    fn expect_str(&mut self, what: &str, line: usize) -> Result<String, String> {
+        match self.bump() {
+            Some(Tok {
+                kind: TokKind::Str(s),
+                ..
+            }) => Ok(s),
+            Some(t) => Err(format!(
+                "line {}: expected quoted string for {what}, found {:?}",
+                t.line, t.kind
+            )),
+            None => Err(format!(
+                "line {line}: expected quoted string for {what}, found end of input"
+            )),
         }
     }
 
     fn expect_eq(&mut self, line: usize) -> Result<(), String> {
         match self.bump() {
-            Some(Tok { kind: TokKind::Eq, .. }) => Ok(()),
+            Some(Tok {
+                kind: TokKind::Eq, ..
+            }) => Ok(()),
             Some(t) => Err(format!("line {}: expected '=', found {:?}", t.line, t.kind)),
             None => Err(format!("line {line}: expected '=', found end of input")),
         }
@@ -227,13 +299,56 @@ impl Cursor {
         Ok((key, val))
     }
 
+    fn parse_kv_block(&mut self, ctx: &str, line: usize) -> Result<BTreeMap<String, Value>, String> {
+        match self.bump() {
+            Some(Tok {
+                kind: TokKind::LBrace,
+                ..
+            }) => {}
+            Some(t) => {
+                return Err(format!(
+                    "line {}: expected '{{' in {ctx}, found {:?}",
+                    t.line, t.kind
+                ))
+            }
+            None => return Err(format!("line {line}: expected '{{' in {ctx}")),
+        }
+        let mut fields = BTreeMap::new();
+        loop {
+            while matches!(
+                self.peek().map(|t| &t.kind),
+                Some(TokKind::Newline | TokKind::Comma | TokKind::Semi)
+            ) {
+                self.pos += 1;
+            }
+            match self.peek().map(|t| &t.kind) {
+                Some(TokKind::RBrace) => {
+                    self.pos += 1;
+                    break;
+                }
+                None => return Err(format!("line {line}: unclosed '{{' in {ctx}")),
+                _ => {
+                    let kv_line = self.peek().map(|t| t.line).unwrap_or(line);
+                    let (k, v) = self.parse_kv(kv_line)?;
+                    if fields.insert(k.clone(), v).is_some() {
+                        return Err(format!("line {kv_line}: duplicate field '{k}' in {ctx}"));
+                    }
+                }
+            }
+        }
+        Ok(fields)
+    }
+
     fn expect_stmt_end(&mut self, _line: usize) -> Result<(), String> {
         if self.at_stmt_end() {
             self.skip_seps();
             Ok(())
         } else {
             let t = self.peek().unwrap();
-            Err(format!("line {}: unexpected trailing token {:?}", t.line, t.kind))
+            Err(format!(
+                "line {}: unexpected trailing token {:?}",
+                t.line, t.kind
+            ))
         }
     }
 }
@@ -245,22 +360,53 @@ fn value_as_string(v: Value) -> String {
     }
 }
 
+fn take_opt_str(fields: &mut BTreeMap<String, Value>, key: &str) -> Option<String> {
+    fields.remove(key).map(value_as_string)
+}
+
+fn ensure_no_extra_fields(
+    fields: &BTreeMap<String, Value>,
+    ctx: &str,
+    line: usize,
+) -> Result<(), String> {
+    if let Some((k, _)) = fields.iter().next() {
+        return Err(format!("line {line}: unknown field '{k}' in {ctx}"));
+    }
+    Ok(())
+}
+
 pub fn parse_program(input: &str) -> Result<Program, String> {
     let toks = tokenize(input)?;
     let mut cur = Cursor { toks, pos: 0 };
     let mut prog = Program::default();
+
     let mut world_ids = BTreeSet::new();
     let mut use_names = BTreeSet::new();
     let mut event_ids = BTreeSet::new();
+    let mut tobe_ids = BTreeSet::new();
+    let mut relation_ids = BTreeSet::new();
+    let mut subject_ids = BTreeSet::new();
+    let mut situation_ids = BTreeSet::new();
+    let mut claim_ids = BTreeSet::new();
+    let mut broke_ids = BTreeSet::new();
+    let mut ask_ids = BTreeSet::new();
+    let mut decision_ids = BTreeSet::new();
+    let mut timeline_seq: usize = 0;
 
     cur.skip_seps();
     while let Some(tok) = cur.bump() {
         let line = tok.line;
         let TokKind::Word(kw) = tok.kind else {
-            return Err(format!("line {line}: expected statement keyword, found {:?}", tok.kind));
+            return Err(format!(
+                "line {line}: expected statement keyword, found {:?}",
+                tok.kind
+            ));
         };
 
         match kw.as_str() {
+            // ----------------------------------------------------------------
+            // PX 0.4 situated worlds, uses, and provenance events
+            // ----------------------------------------------------------------
             "have" => {
                 let mut count = 0;
                 while !cur.at_stmt_end() {
@@ -279,11 +425,17 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 if !cur.at_stmt_end() {
                     let (k, v) = cur.parse_kv(line)?;
                     if k != "cost" {
-                        return Err(format!("line {line}: unknown probe option '{k}' (expected 'cost')"));
+                        return Err(format!(
+                            "line {line}: unknown probe option '{k}' (expected 'cost')"
+                        ));
                     }
                     match v {
                         Value::Num(r) if r.is_positive() => cost = r,
-                        _ => return Err(format!("line {line}: probe cost must be a positive number")),
+                        _ => {
+                            return Err(format!(
+                                "line {line}: probe cost must be a positive number"
+                            ))
+                        }
                     }
                 }
                 prog.probe_costs.insert(attr, cost);
@@ -302,37 +454,11 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                         _ => return Err(format!("line {line}: world weight must be positive")),
                     }
                 }
-                match cur.bump() {
-                    Some(Tok { kind: TokKind::LBrace, .. }) => {}
-                    Some(t) => return Err(format!("line {}: expected '{{' in world '{id}', found {:?}", t.line, t.kind)),
-                    None => return Err(format!("line {line}: expected '{{' in world '{id}'")),
+                let fields = cur.parse_kv_block(&format!("world '{id}'"), line)?;
+                if fields.contains_key("_world") {
+                    return Err(format!("line {line}: '_world' is reserved"));
                 }
-                let mut attrs = AttrMap::new();
-                loop {
-                    while matches!(
-                        cur.peek().map(|t| &t.kind),
-                        Some(TokKind::Newline | TokKind::Comma | TokKind::Semi)
-                    ) {
-                        cur.pos += 1;
-                    }
-                    match cur.peek().map(|t| &t.kind) {
-                        Some(TokKind::RBrace) => {
-                            cur.pos += 1;
-                            break;
-                        }
-                        None => return Err(format!("line {line}: unclosed '{{' in world '{id}'")),
-                        _ => {
-                            let kv_line = cur.peek().map(|t| t.line).unwrap_or(line);
-                            let (k, v) = cur.parse_kv(kv_line)?;
-                            if k == "_world" {
-                                return Err(format!("line {kv_line}: '_world' is reserved"));
-                            }
-                            if attrs.insert(k.clone(), v).is_some() {
-                                return Err(format!("line {kv_line}: duplicate attribute '{k}' in world '{id}'"));
-                            }
-                        }
-                    }
-                }
+                let attrs: AttrMap = fields;
                 prog.worlds.push(World { id, weight, attrs });
                 cur.expect_stmt_end(line)?;
             }
@@ -343,7 +469,9 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 }
                 let kw_ask = cur.expect_ident("'ask'", line)?;
                 if kw_ask != "ask" {
-                    return Err(format!("line {line}: expected 'ask' after use '{name}', found '{kw_ask}'"));
+                    return Err(format!(
+                        "line {line}: expected 'ask' after use '{name}', found '{kw_ask}'"
+                    ));
                 }
                 let mut ask = Vec::new();
                 let mut probes: Option<Vec<String>> = None;
@@ -354,7 +482,9 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     match word.as_str() {
                         "probes" => {
                             if probes.is_some() {
-                                return Err(format!("line {line}: duplicate 'probes' clause in use '{name}'"));
+                                return Err(format!(
+                                    "line {line}: duplicate 'probes' clause in use '{name}'"
+                                ));
                             }
                             probes = Some(Vec::new());
                             section = "probes";
@@ -371,9 +501,16 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     }
                 }
                 if ask.is_empty() {
-                    return Err(format!("line {line}: use '{name}' must specify at least one 'ask' attribute"));
+                    return Err(format!(
+                        "line {line}: use '{name}' must specify at least one 'ask' attribute"
+                    ));
                 }
-                prog.uses.push(UseSpec { name, ask, probes, needs });
+                prog.uses.push(UseSpec {
+                    name,
+                    ask,
+                    probes,
+                    needs,
+                });
                 cur.expect_stmt_end(line)?;
             }
             "observe" => {
@@ -386,16 +523,25 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 if !cur.at_stmt_end() {
                     let (k, v) = cur.parse_kv(line)?;
                     if k != "source" {
-                        return Err(format!("line {line}: unknown observe option '{k}' (expected 'source')"));
+                        return Err(format!(
+                            "line {line}: unknown observe option '{k}' (expected 'source')"
+                        ));
                     }
                     source = Some(value_as_string(v));
                 }
                 let seq = prog.events.len();
+                let tseq = timeline_seq;
+                timeline_seq += 1;
                 prog.events.push(Event {
                     id,
                     seq,
+                    timeline_seq: tseq,
                     line,
-                    kind: EventKind::Observe { attr, value, source },
+                    kind: EventKind::Observe {
+                        attr,
+                        value,
+                        source,
+                    },
                 });
                 cur.expect_stmt_end(line)?;
             }
@@ -406,7 +552,9 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 }
                 let kw_from = cur.expect_ident("'from'", line)?;
                 if kw_from != "from" {
-                    return Err(format!("line {line}: expected 'from' in derive '{id}', found '{kw_from}'"));
+                    return Err(format!(
+                        "line {line}: expected 'from' in derive '{id}', found '{kw_from}'"
+                    ));
                 }
                 let mut parents = Vec::new();
                 let mut assuming = Vec::new();
@@ -424,7 +572,9 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                             let w = cur.expect_ident("parent or world id", line)?;
                             if w == "assuming" {
                                 if in_assuming {
-                                    return Err(format!("line {line}: duplicate 'assuming' in derive '{id}'"));
+                                    return Err(format!(
+                                        "line {line}: duplicate 'assuming' in derive '{id}'"
+                                    ));
                                 }
                                 in_assuming = true;
                             } else if in_assuming {
@@ -436,24 +586,33 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     }
                 }
                 if parents.is_empty() {
-                    return Err(format!("line {line}: derive '{id}' requires at least one parent after 'from'"));
+                    return Err(format!(
+                        "line {line}: derive '{id}' requires at least one parent after 'from'"
+                    ));
                 }
                 if in_assuming && assuming.is_empty() {
-                    return Err(format!("line {line}: 'assuming' in derive '{id}' requires at least one world id"));
+                    return Err(format!(
+                        "line {line}: 'assuming' in derive '{id}' requires at least one world id"
+                    ));
                 }
                 let (attr, value) = cur.parse_kv(line)?;
                 let mut note = None;
                 if !cur.at_stmt_end() {
                     let (k, v) = cur.parse_kv(line)?;
                     if k != "note" {
-                        return Err(format!("line {line}: unknown derive option '{k}' (expected 'note')"));
+                        return Err(format!(
+                            "line {line}: unknown derive option '{k}' (expected 'note')"
+                        ));
                     }
                     note = Some(value_as_string(v));
                 }
                 let seq = prog.events.len();
+                let tseq = timeline_seq;
+                timeline_seq += 1;
                 prog.events.push(Event {
                     id,
                     seq,
+                    timeline_seq: tseq,
                     line,
                     kind: EventKind::Derive {
                         parents,
@@ -466,7 +625,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 cur.expect_stmt_end(line)?;
             }
             "retract" => {
-                let target = cur.expect_ident("target event id", line)?;
+                let target = cur.expect_ident("target event or claim id", line)?;
                 let seq = prog.events.len();
                 let mut id = format!("retract_{seq}_{target}");
                 let mut reason = None;
@@ -477,7 +636,9 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     } else {
                         let (k, v) = cur.parse_kv(line)?;
                         if k != "reason" {
-                            return Err(format!("line {line}: unknown retract option '{k}' (expected 'reason')"));
+                            return Err(format!(
+                                "line {line}: unknown retract option '{k}' (expected 'reason')"
+                            ));
                         }
                         reason = Some(value_as_string(v));
                     }
@@ -485,9 +646,12 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 if !event_ids.insert(id.clone()) {
                     return Err(format!("line {line}: duplicate event id '{id}'"));
                 }
+                let tseq = timeline_seq;
+                timeline_seq += 1;
                 prog.events.push(Event {
                     id,
                     seq,
+                    timeline_seq: tseq,
                     line,
                     kind: EventKind::Retract { target, reason },
                 });
@@ -500,32 +664,487 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 }
                 let kw_by = cur.expect_ident("'by'", line)?;
                 if kw_by != "by" {
-                    return Err(format!("line {line}: expected 'by' in commit '{id}', found '{kw_by}'"));
+                    return Err(format!(
+                        "line {line}: expected 'by' in commit '{id}', found '{kw_by}'"
+                    ));
                 }
                 let actor = cur.expect_ident("actor", line)?;
                 let kw_on = cur.expect_ident("'on'", line)?;
                 if kw_on != "on" {
-                    return Err(format!("line {line}: expected 'on' in commit '{id}', found '{kw_on}'"));
+                    return Err(format!(
+                        "line {line}: expected 'on' in commit '{id}', found '{kw_on}'"
+                    ));
                 }
-                let use_name = cur.expect_ident("use name", line)?;
+                let use_name = cur.expect_ident("use or tobe name", line)?;
                 let mut note = None;
                 if !cur.at_stmt_end() {
                     let (k, v) = cur.parse_kv(line)?;
                     if k != "note" {
-                        return Err(format!("line {line}: unknown commit option '{k}' (expected 'note')"));
+                        return Err(format!(
+                            "line {line}: unknown commit option '{k}' (expected 'note')"
+                        ));
                     }
                     note = Some(value_as_string(v));
                 }
                 let seq = prog.events.len();
+                let tseq = timeline_seq;
+                timeline_seq += 1;
                 prog.events.push(Event {
                     id,
                     seq,
+                    timeline_seq: tseq,
                     line,
                     kind: EventKind::Commit {
                         actor,
                         use_name,
                         note,
                     },
+                });
+                cur.expect_stmt_end(line)?;
+            }
+
+            // ----------------------------------------------------------------
+            // PX 0.5 practice, historicity, modality, and handback primitives
+            // ----------------------------------------------------------------
+            "tobe" => {
+                let id = cur.expect_ident("tobe id", line)?;
+                match cur.peek().map(|t| &t.kind) {
+                    Some(TokKind::Word(w)) if w == "done" => {
+                        return Err(format!(
+                            "line {line}: tobe '{id}' cannot have a 'done' state; only human practical confirmation in reality realizes a to-be (see THEORY.md P1/P6)"
+                        ));
+                    }
+                    Some(TokKind::Word(w)) if w == "changed" => {
+                        cur.pos += 1;
+                        if !tobe_ids.contains(&id) {
+                            return Err(format!(
+                                "line {line}: tobe '{id}' changed before initial 'tobe {id}' declaration"
+                            ));
+                        }
+                        let new_text = cur.expect_str("new tobe text", line)?;
+                        if new_text.trim().is_empty() {
+                            return Err(format!(
+                                "line {line}: tobe '{id}' changed text cannot be empty"
+                            ));
+                        }
+                        let kw_because = cur.expect_ident("'because'", line)?;
+                        if kw_because != "because" {
+                            return Err(format!(
+                                "line {line}: tobe '{id} changed' requires 'because \"<human verbatim>\"', found '{kw_because}'"
+                            ));
+                        }
+                        let because = cur.expect_str("change rationale", line)?;
+                        if because.trim().is_empty() {
+                            return Err(format!(
+                                "line {line}: tobe '{id} changed' requires a non-empty 'because' reason from the human"
+                            ));
+                        }
+                        let mut by = None;
+                        while !cur.at_stmt_end() {
+                            let (k, v) = cur.parse_kv(line)?;
+                            match k.as_str() {
+                                "by" => by = Some(value_as_string(v)),
+                                "done" => {
+                                    return Err(format!(
+                                        "line {line}: tobe '{id}' forbids 'done' attribute"
+                                    ));
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "line {line}: unknown tobe change option '{other}' (expected 'by')"
+                                    ));
+                                }
+                            }
+                        }
+                        let tseq = timeline_seq;
+                        timeline_seq += 1;
+                        let change_id = format!("{id}_change_{}", prog.tobe_changes.len() + 1);
+                        prog.tobe_changes.push(TobeChange {
+                            id: change_id,
+                            tobe_id: id,
+                            new_text,
+                            because,
+                            by,
+                            line,
+                            timeline_seq: tseq,
+                        });
+                        cur.expect_stmt_end(line)?;
+                    }
+                    _ => {
+                        if !tobe_ids.insert(id.clone()) {
+                            return Err(format!(
+                                "line {line}: duplicate tobe '{id}' (use 'tobe {id} changed \"...\" because \"...\"' to evolve it)"
+                            ));
+                        }
+                        let text = cur.expect_str("tobe text", line)?;
+                        if text.trim().is_empty() {
+                            return Err(format!("line {line}: tobe '{id}' text cannot be empty"));
+                        }
+                        let mut by = None;
+                        while !cur.at_stmt_end() {
+                            if matches!(cur.peek().map(|t| &t.kind), Some(TokKind::Word(w)) if w == "done")
+                            {
+                                return Err(format!(
+                                    "line {line}: tobe '{id}' cannot have a 'done' state; only human practical confirmation realizes a to-be"
+                                ));
+                            }
+                            let (k, v) = cur.parse_kv(line)?;
+                            match k.as_str() {
+                                "by" => by = Some(value_as_string(v)),
+                                "done" => {
+                                    return Err(format!(
+                                        "line {line}: tobe '{id}' cannot have a 'done' attribute"
+                                    ));
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "line {line}: unknown tobe option '{other}' (expected 'by')"
+                                    ));
+                                }
+                            }
+                        }
+                        let tseq = timeline_seq;
+                        timeline_seq += 1;
+                        prog.tobes.push(Tobe {
+                            id,
+                            text,
+                            by,
+                            line,
+                            timeline_seq: tseq,
+                        });
+                        cur.expect_stmt_end(line)?;
+                    }
+                }
+            }
+            "relation" => {
+                let id = cur.expect_ident("relation id", line)?;
+                if !relation_ids.insert(id.clone()) {
+                    return Err(format!("line {line}: duplicate relation '{id}'"));
+                }
+                let statement = cur.expect_str("relation statement", line)?;
+                if statement.trim().is_empty() {
+                    return Err(format!(
+                        "line {line}: relation '{id}' statement cannot be empty"
+                    ));
+                }
+                let mut fields = cur.parse_kv_block(&format!("relation '{id}'"), line)?;
+                let under = take_opt_str(&mut fields, "under").ok_or_else(|| {
+                    format!(
+                        "line {line}: relation '{id}' requires 'under=<tobe_id>' (every relation must anchor to a to-be)"
+                    )
+                })?;
+                let cancel = take_opt_str(&mut fields, "cancel").ok_or_else(|| {
+                    format!(
+                        "line {line}: relation '{id}' requires 'cancel=\"<why cancelling breaks the activity>\"' (Cancel Test, P1)"
+                    )
+                })?;
+                if cancel.trim().is_empty() {
+                    return Err(format!(
+                        "line {line}: relation '{id}' has empty 'cancel' reason; state what breaks if cancelled"
+                    ));
+                }
+                let source = take_opt_str(&mut fields, "source");
+                let author = take_opt_str(&mut fields, "author");
+                let use_name = take_opt_str(&mut fields, "use");
+                ensure_no_extra_fields(&fields, &format!("relation '{id}'"), line)?;
+                prog.relations.push(Relation {
+                    id,
+                    statement,
+                    under,
+                    cancel,
+                    source,
+                    author,
+                    use_name,
+                    line,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "allow" => {
+                let term = cur.expect_str("allowed jargon term", line)?;
+                if term.trim().is_empty() {
+                    return Err(format!("line {line}: 'allow' term cannot be empty"));
+                }
+                let kw_because = cur.expect_ident("'because'", line)?;
+                if kw_because != "because" {
+                    return Err(format!(
+                        "line {line}: 'allow' requires 'because \"<reason>\"', found '{kw_because}'"
+                    ));
+                }
+                let because = cur.expect_str("allow rationale", line)?;
+                if because.trim().is_empty() {
+                    return Err(format!(
+                        "line {line}: 'allow' requires a non-empty 'because' reason"
+                    ));
+                }
+                prog.allows.push(AllowTerm {
+                    term,
+                    because,
+                    line,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "subject" => {
+                let id = cur.expect_ident("subject id", line)?;
+                if !subject_ids.insert(id.clone()) {
+                    return Err(format!("line {line}: duplicate subject '{id}'"));
+                }
+                let mut fields = cur.parse_kv_block(&format!("subject '{id}'"), line)?;
+                let kind_str = take_opt_str(&mut fields, "kind").ok_or_else(|| {
+                    format!(
+                        "line {line}: subject '{id}' requires 'kind=<proof|model|property|static|cases|measured|replay>'"
+                    )
+                })?;
+                let kind = SubjectKind::parse(&kind_str).ok_or_else(|| {
+                    format!(
+                        "line {line}: subject '{id}' has unknown kind '{kind_str}' (expected proof|model|property|static|cases|measured|replay)"
+                    )
+                })?;
+                let run = take_opt_str(&mut fields, "run");
+                let instrument = take_opt_str(&mut fields, "instrument");
+                let artifact = take_opt_str(&mut fields, "artifact");
+                let green = take_opt_str(&mut fields, "green");
+                let red = take_opt_str(&mut fields, "red");
+                let unreadable = take_opt_str(&mut fields, "unreadable");
+                let note = take_opt_str(&mut fields, "note");
+                ensure_no_extra_fields(&fields, &format!("subject '{id}'"), line)?;
+                prog.subjects.push(Subject {
+                    id,
+                    kind,
+                    run,
+                    instrument,
+                    artifact,
+                    green,
+                    red,
+                    unreadable,
+                    note,
+                    line,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "situation" => {
+                let id = cur.expect_ident("situation id", line)?;
+                if !situation_ids.insert(id.clone()) {
+                    return Err(format!("line {line}: duplicate situation '{id}'"));
+                }
+                let description = cur.expect_str("situation description", line)?;
+                if description.trim().is_empty() {
+                    return Err(format!(
+                        "line {line}: situation '{id}' description cannot be empty"
+                    ));
+                }
+                let mut setup = None;
+                let mut family = None;
+                let mut rev = None;
+                let mut expected = None;
+                if matches!(cur.peek().map(|t| &t.kind), Some(TokKind::LBrace)) {
+                    let mut fields = cur.parse_kv_block(&format!("situation '{id}'"), line)?;
+                    setup = take_opt_str(&mut fields, "setup");
+                    family = take_opt_str(&mut fields, "family");
+                    rev = take_opt_str(&mut fields, "rev");
+                    if let Some(exp_s) = take_opt_str(&mut fields, "expected") {
+                        expected = Some(Outcome::parse(&exp_s).ok_or_else(|| {
+                            format!(
+                                "line {line}: situation '{id}' unknown expected outcome '{exp_s}' (expected green|red|unreadable)"
+                            )
+                        })?);
+                    }
+                    ensure_no_extra_fields(&fields, &format!("situation '{id}'"), line)?;
+                }
+                prog.situations.push(Situation {
+                    id,
+                    description,
+                    setup,
+                    family,
+                    rev,
+                    expected,
+                    line,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "claim" => {
+                let id = cur.expect_ident("claim id", line)?;
+                if !claim_ids.insert(id.clone()) || event_ids.contains(&id) {
+                    return Err(format!("line {line}: duplicate claim/event id '{id}'"));
+                }
+                let kw_for = cur.expect_ident("'for'", line)?;
+                if kw_for != "for" {
+                    return Err(format!(
+                        "line {line}: expected 'for' in claim '{id}', found '{kw_for}'"
+                    ));
+                }
+                let relation = cur.expect_ident("relation id", line)?;
+                let mut fields = cur.parse_kv_block(&format!("claim '{id}'"), line)?;
+                let mod_str = take_opt_str(&mut fields, "modality").ok_or_else(|| {
+                    format!(
+                        "line {line}: claim '{id}' requires 'modality=<necessary|model|general|cases|measured|unchanged|sorry>'"
+                    )
+                })?;
+                let modality = Modality::parse(&mod_str).ok_or_else(|| {
+                    format!("line {line}: claim '{id}' has unknown modality '{mod_str}'")
+                })?;
+                let verdict = match take_opt_str(&mut fields, "verdict") {
+                    Some(vs) => ClaimVerdict::parse(&vs).ok_or_else(|| {
+                        format!(
+                            "line {line}: claim '{id}' has unknown verdict '{vs}' (expected holds|flips|noeffect|violated|sorry|hole)"
+                        )
+                    })?,
+                    None => {
+                        if modality == Modality::Sorry {
+                            ClaimVerdict::Sorry
+                        } else {
+                            ClaimVerdict::Holds
+                        }
+                    }
+                };
+                let subject = take_opt_str(&mut fields, "subject");
+                let situation = take_opt_str(&mut fields, "situation");
+                let family = take_opt_str(&mut fields, "family");
+                let outcome = match take_opt_str(&mut fields, "outcome") {
+                    Some(os) => Some(Outcome::parse(&os).ok_or_else(|| {
+                        format!(
+                            "line {line}: claim '{id}' has unknown outcome '{os}' (expected green|red|unreadable)"
+                        )
+                    })?),
+                    None => None,
+                };
+                let rev = take_opt_str(&mut fields, "rev");
+                let seen_green = take_opt_str(&mut fields, "seen_green");
+                let detail = take_opt_str(&mut fields, "detail");
+                let use_name = take_opt_str(&mut fields, "use");
+                ensure_no_extra_fields(&fields, &format!("claim '{id}'"), line)?;
+
+                let tseq = timeline_seq;
+                timeline_seq += 1;
+                prog.claims.push(Claim {
+                    id,
+                    timeline_seq: tseq,
+                    line,
+                    relation,
+                    modality,
+                    verdict,
+                    subject,
+                    situation,
+                    family,
+                    outcome,
+                    rev,
+                    seen_green,
+                    detail,
+                    use_name,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "broke" => {
+                let id = cur.expect_ident("broke id", line)?;
+                if !broke_ids.insert(id.clone()) {
+                    return Err(format!("line {line}: duplicate broke event id '{id}'"));
+                }
+                let kw_on = cur.expect_ident("'on'", line)?;
+                if kw_on != "on" {
+                    return Err(format!(
+                        "line {line}: expected 'on' in broke '{id}', found '{kw_on}'"
+                    ));
+                }
+                let relation = cur.expect_ident("relation id", line)?;
+                let description = cur.expect_str("breakdown description", line)?;
+                if description.trim().is_empty() {
+                    return Err(format!(
+                        "line {line}: broke '{id}' description cannot be empty"
+                    ));
+                }
+                let mut by = None;
+                let mut at = None;
+                while !cur.at_stmt_end() {
+                    let (k, v) = cur.parse_kv(line)?;
+                    match k.as_str() {
+                        "by" => by = Some(value_as_string(v)),
+                        "at" => at = Some(value_as_string(v)),
+                        other => {
+                            return Err(format!(
+                                "line {line}: unknown broke option '{other}' (expected 'by' or 'at')"
+                            ));
+                        }
+                    }
+                }
+                let tseq = timeline_seq;
+                timeline_seq += 1;
+                prog.brokes.push(BrokeEvent {
+                    id,
+                    timeline_seq: tseq,
+                    line,
+                    relation,
+                    description,
+                    by,
+                    at,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "ask" => {
+                let id = cur.expect_ident("ask id", line)?;
+                if !ask_ids.insert(id.clone()) {
+                    return Err(format!("line {line}: duplicate ask id '{id}'"));
+                }
+                let question = cur.expect_str("human decision question", line)?;
+                if question.trim().is_empty() {
+                    return Err(format!("line {line}: ask '{id}' question cannot be empty"));
+                }
+                let mut under = None;
+                let mut relation = None;
+                let mut options = None;
+                let mut why = None;
+                if matches!(cur.peek().map(|t| &t.kind), Some(TokKind::LBrace)) {
+                    let mut fields = cur.parse_kv_block(&format!("ask '{id}'"), line)?;
+                    under = take_opt_str(&mut fields, "under");
+                    relation = take_opt_str(&mut fields, "relation");
+                    options = take_opt_str(&mut fields, "options");
+                    why = take_opt_str(&mut fields, "why");
+                    ensure_no_extra_fields(&fields, &format!("ask '{id}'"), line)?;
+                }
+                let tseq = timeline_seq;
+                timeline_seq += 1;
+                prog.asks.push(AskItem {
+                    id,
+                    timeline_seq: tseq,
+                    line,
+                    question,
+                    under,
+                    relation,
+                    options,
+                    why,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "decide" => {
+                let id = cur.expect_ident("decision id", line)?;
+                if !decision_ids.insert(id.clone()) {
+                    return Err(format!("line {line}: duplicate decision id '{id}'"));
+                }
+                let kw_on = cur.expect_ident("'on'", line)?;
+                if kw_on != "on" {
+                    return Err(format!(
+                        "line {line}: expected 'on' in decide '{id}', found '{kw_on}'"
+                    ));
+                }
+                let ask_id = cur.expect_ident("ask id", line)?;
+                let kw_by = cur.expect_ident("'by'", line)?;
+                if kw_by != "by" {
+                    return Err(format!(
+                        "line {line}: expected 'by' in decide '{id}', found '{kw_by}'"
+                    ));
+                }
+                let by = cur.expect_ident("actor", line)?;
+                let decision = cur.expect_str("human decision", line)?;
+                if decision.trim().is_empty() {
+                    return Err(format!("line {line}: decide '{id}' text cannot be empty"));
+                }
+                let tseq = timeline_seq;
+                timeline_seq += 1;
+                prog.decisions.push(DecisionEvent {
+                    id,
+                    timeline_seq: tseq,
+                    line,
+                    ask_id,
+                    by,
+                    decision,
                 });
                 cur.expect_stmt_end(line)?;
             }

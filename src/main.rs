@@ -4,18 +4,45 @@ use praxis::eval::{eval_all, eval_use, sensitivity, CommitStatus, EvalStatus, Us
 use praxis::history::{NodeStatus, ResolvedHistory};
 use praxis::inquire::{inquire_adaptive, inquire_batch, BatchOutcome, PlanNode, Strategy};
 use praxis::ir::{escape_str, Value};
+use praxis::pin::{
+    compute_pins, read_pins_file, verify_pins, write_pins_file, PinDrift, EXIT_SPEC_TAMPER,
+};
+use praxis::praxis::{PraxisReport, RelationStatus};
+use praxis::render::render_handback;
+use praxis::runner::{observe_subject, record_to_json, replay_log, RunnerError};
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+enum CliErr {
+    Error(String),
+    Tamper(String),
+}
+
+impl From<String> for CliErr {
+    fn from(s: String) -> Self {
+        CliErr::Error(s)
+    }
+}
+
 fn usage_text() -> &'static str {
-    "PX 0.4 minimal pure-Rust kernel\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, handback)\n\n\
      Usage:\n\
-       praxis check <file.px>\n\
+       praxis check <file.px> [--pins <file.pins>] [--allow-spec-edit] [--strict-jargon] [--json]\n\
+       praxis handback <file.px> [--full] [--pins <file.pins>] [--allow-spec-edit] [--strict-jargon] [--json]\n\
+       praxis axioms <file.px> [--json]\n\
+       praxis pin <file.px> [--pins <file.pins>]\n\
+       praxis observe <file.px> --subject <id> [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis replay <file.px> --log <file.jsonl> [--cwd <dir>] [--exec] [--json]\n\
        praxis eval <file.px> [--use <name>] [--json]\n\
        praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--json]\n\
        praxis sensitivity <file.px> [--use <name>] [--json]\n\
-       praxis trace <file.px> [--json]\n"
+       praxis trace <file.px> [--json]\n\n\
+     Exit codes:\n\
+       0  OK\n\
+       1  Verification, parse, or runtime error\n\
+       3  Unauthorized spec, artifact, or observation-log tampering (AEL readonly boundary)\n"
 }
 
 fn main() -> ExitCode {
@@ -29,25 +56,108 @@ fn main() -> ExitCode {
             println!("{out}");
             ExitCode::SUCCESS
         }
-        Err(err) => {
+        Err(CliErr::Tamper(err)) => {
+            eprintln!("tamper: {err}");
+            ExitCode::from(EXIT_SPEC_TAMPER)
+        }
+        Err(CliErr::Error(err)) => {
             eprintln!("error: {err}");
             ExitCode::from(1)
         }
     }
 }
 
-fn run(args: &[String]) -> Result<String, String> {
+fn default_pins_path(px_file: &Path) -> PathBuf {
+    let mut s = px_file.as_os_str().to_os_string();
+    s.push(".pins");
+    PathBuf::from(s)
+}
+
+fn default_log_path(px_file: &Path) -> PathBuf {
+    let mut s = px_file.as_os_str().to_os_string();
+    s.push(".obs.jsonl");
+    PathBuf::from(s)
+}
+
+fn check_pins_if_present(
+    prog: &praxis::ir::Program,
+    px_path: &Path,
+    base_dir: &Path,
+    explicit_pins: Option<&Path>,
+    allow_spec_edit: bool,
+) -> Result<(), CliErr> {
+    if allow_spec_edit {
+        return Ok(());
+    }
+    let pins_path = match explicit_pins {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let candidate = default_pins_path(px_path);
+            if !candidate.exists() {
+                return Ok(());
+            }
+            candidate
+        }
+    };
+    let pinned = read_pins_file(&pins_path)?;
+    let current = compute_pins(prog, Some(base_dir));
+    let drifts = verify_pins(&pinned, &current);
+    if !drifts.is_empty() {
+        let mut lines = vec![format!(
+            "pinned spec/artifact tampered against '{}' ({} drift(s); re-run with --allow-spec-edit or 'praxis pin' after human review):",
+            pins_path.display(),
+            drifts.len()
+        )];
+        for d in drifts {
+            match d {
+                PinDrift::Modified {
+                    key,
+                    expected,
+                    actual,
+                } => lines.push(format!(
+                    "  - MODIFIED {key} (pinned {}.. != current {}..)",
+                    &expected[..12],
+                    &actual[..12]
+                )),
+                PinDrift::Deleted { key, expected } => lines.push(format!(
+                    "  - DELETED {key} (pinned {}..)",
+                    &expected[..12]
+                )),
+            }
+        }
+        return Err(CliErr::Tamper(lines.join("\n")));
+    }
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<String, CliErr> {
     let cmd = args[0].as_str();
     let file = args
         .get(1)
-        .ok_or_else(|| format!("missing input .px file\n\n{}", usage_text()))?;
-    let source = fs::read_to_string(file).map_err(|e| format!("cannot read '{file}': {e}"))?;
-    let (prog, hist) = praxis::load(&source)?;
+        .ok_or_else(|| CliErr::Error(format!("missing input .px file\n\n{}", usage_text())))?;
+    let px_path = Path::new(file);
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let source = fs::read_to_string(px_path)
+        .map_err(|e| CliErr::Error(format!("cannot read '{file}': {e}")))?;
+    let (prog, hist, report) = praxis::load_and_verify(&source, Some(base_dir))?;
 
     let mut use_filter: Option<String> = None;
     let mut mode = "adaptive".to_string();
     let mut strategy = Strategy::Auto;
     let mut as_json = false;
+    let mut full = false;
+    let mut allow_spec_edit = false;
+    let mut strict_jargon = false;
+    let mut exec_verify = false;
+    let mut pins_override: Option<PathBuf> = None;
+    let mut subject_opt: Option<String> = None;
+    let mut situation_opt: Option<String> = None;
+    let mut rev_opt: Option<String> = None;
+    let mut cwd_opt: Option<PathBuf> = None;
+    let mut log_opt: Option<PathBuf> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -56,7 +166,7 @@ fn run(args: &[String]) -> Result<String, String> {
                 i += 1;
                 use_filter = Some(
                     args.get(i)
-                        .ok_or_else(|| "--use requires a value".to_string())?
+                        .ok_or_else(|| CliErr::Error("--use requires a value".to_string()))?
                         .clone(),
                 );
             }
@@ -64,43 +174,294 @@ fn run(args: &[String]) -> Result<String, String> {
                 i += 1;
                 mode = args
                     .get(i)
-                    .ok_or_else(|| "--mode requires 'adaptive' or 'batch'".to_string())?
+                    .ok_or_else(|| CliErr::Error("--mode requires 'adaptive' or 'batch'".to_string()))?
                     .clone();
             }
             "--strategy" => {
                 i += 1;
                 let s = args
                     .get(i)
-                    .ok_or_else(|| "--strategy requires auto|exact|ec2".to_string())?;
+                    .ok_or_else(|| CliErr::Error("--strategy requires auto|exact|ec2".to_string()))?;
                 strategy = match s.as_str() {
                     "auto" => Strategy::Auto,
                     "exact" => Strategy::Exact,
                     "ec2" => Strategy::Ec2,
-                    other => return Err(format!("unknown strategy '{other}' (expected auto|exact|ec2)")),
+                    other => {
+                        return Err(CliErr::Error(format!(
+                            "unknown strategy '{other}' (expected auto|exact|ec2)"
+                        )))
+                    }
                 };
             }
+            "--pins" => {
+                i += 1;
+                pins_override = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--pins requires a path".to_string()))?,
+                ));
+            }
+            "--subject" => {
+                i += 1;
+                subject_opt = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--subject requires a subject id".to_string()))?
+                        .clone(),
+                );
+            }
+            "--situation" => {
+                i += 1;
+                situation_opt = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--situation requires a situation id".to_string()))?
+                        .clone(),
+                );
+            }
+            "--rev" => {
+                i += 1;
+                rev_opt = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--rev requires a revision string".to_string()))?
+                        .clone(),
+                );
+            }
+            "--cwd" => {
+                i += 1;
+                cwd_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--cwd requires a directory".to_string()))?,
+                ));
+            }
+            "--log" => {
+                i += 1;
+                log_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--log requires a path".to_string()))?,
+                ));
+            }
             "--json" => as_json = true,
-            other => return Err(format!("unknown flag '{other}'")),
+            "--full" => full = true,
+            "--allow-spec-edit" => allow_spec_edit = true,
+            "--strict-jargon" => strict_jargon = true,
+            "--exec" => exec_verify = true,
+            other => return Err(CliErr::Error(format!("unknown flag '{other}'"))),
         }
         i += 1;
     }
 
     match cmd {
-        "check" => Ok(format!(
-            "OK: {} worlds, {} uses, {} events ({} active independent, {} circular-blocked, {} commits)",
-            prog.worlds.len(),
-            prog.uses.len(),
-            hist.nodes.len(),
-            hist.active_evidence.len(),
-            hist.blocked_circular.len(),
-            hist.commits.len()
-        )),
+        "check" => {
+            check_pins_if_present(
+                &prog,
+                px_path,
+                base_dir,
+                pins_override.as_deref(),
+                allow_spec_edit,
+            )?;
+            if !report.is_valid() {
+                let msgs: Vec<String> = report
+                    .hard_violations
+                    .iter()
+                    .map(|v| format!("[{}] line {} ({}): {}", v.code, v.line, v.entity, v.message))
+                    .collect();
+                return Err(CliErr::Error(format!(
+                    "PX 0.5 verification failed ({} violation(s)):\n{}",
+                    msgs.len(),
+                    msgs.join("\n")
+                )));
+            }
+            if strict_jargon && !report.jargon_leaks.is_empty() {
+                let msgs: Vec<String> = report
+                    .jargon_leaks
+                    .iter()
+                    .map(|j| format!("line {} ({}): leaked jargon '{}'", j.line, j.entity, j.term))
+                    .collect();
+                return Err(CliErr::Error(format!(
+                    "strict jargon check failed ({} leak(s)):\n{}",
+                    msgs.len(),
+                    msgs.join("\n")
+                )));
+            }
+            if as_json {
+                return Ok(check_to_json(&prog, &hist, &report));
+            }
+            if prog.has_practice_layer() {
+                let held = report.relations.iter().filter(|r| r.status.is_held()).count();
+                Ok(format!(
+                    "OK: {} tobes, {}/{} relations held, {} subjects, {} claims, {} open asks, {} axioms, {} jargon warnings | {} worlds, {} uses, {} events",
+                    report.tobes.len(),
+                    held,
+                    report.relations.len(),
+                    prog.subjects.len(),
+                    prog.claims.len(),
+                    report.open_asks().len(),
+                    report.axioms.len(),
+                    report.jargon_leaks.len(),
+                    prog.worlds.len(),
+                    prog.uses.len(),
+                    hist.nodes.len()
+                ))
+            } else {
+                Ok(format!(
+                    "OK: {} worlds, {} uses, {} events ({} active independent, {} circular-blocked, {} commits)",
+                    prog.worlds.len(),
+                    prog.uses.len(),
+                    hist.nodes.len(),
+                    hist.active_evidence.len(),
+                    hist.blocked_circular.len(),
+                    hist.commits.len()
+                ))
+            }
+        }
+        "handback" => {
+            check_pins_if_present(
+                &prog,
+                px_path,
+                base_dir,
+                pins_override.as_deref(),
+                allow_spec_edit,
+            )?;
+            if !report.is_valid() {
+                let rendered = render_handback(&prog, &hist, &report, full);
+                return Err(CliErr::Error(rendered));
+            }
+            if strict_jargon && !report.jargon_leaks.is_empty() {
+                let msgs: Vec<String> = report
+                    .jargon_leaks
+                    .iter()
+                    .map(|j| format!("line {} ({}): leaked jargon '{}'", j.line, j.entity, j.term))
+                    .collect();
+                return Err(CliErr::Error(format!(
+                    "strict jargon check failed ({} leak(s)):\n{}",
+                    msgs.len(),
+                    msgs.join("\n")
+                )));
+            }
+            if as_json {
+                Ok(handback_to_json(&report))
+            } else {
+                Ok(render_handback(&prog, &hist, &report, full))
+            }
+        }
+        "axioms" => {
+            if as_json {
+                Ok(axioms_to_json(&report))
+            } else {
+                Ok(axioms_to_text(&report))
+            }
+        }
+        "pin" => {
+            let pins_path = pins_override.unwrap_or_else(|| default_pins_path(px_path));
+            let pins = compute_pins(&prog, Some(base_dir));
+            write_pins_file(&pins_path, &pins)?;
+            Ok(format!(
+                "PINNED: {} protected entries written to {}",
+                pins.len(),
+                pins_path.display()
+            ))
+        }
+        "observe" => {
+            check_pins_if_present(
+                &prog,
+                px_path,
+                base_dir,
+                pins_override.as_deref(),
+                allow_spec_edit,
+            )?;
+            let subj_id = subject_opt
+                .as_deref()
+                .ok_or_else(|| CliErr::Error("observe requires --subject <id>".to_string()))?;
+            let cwd = cwd_opt.as_deref().unwrap_or(base_dir);
+            let log_path = log_opt.unwrap_or_else(|| default_log_path(px_path));
+            let rec = observe_subject(
+                &prog,
+                subj_id,
+                situation_opt.as_deref(),
+                rev_opt.as_deref(),
+                base_dir,
+                cwd,
+                &log_path,
+            )
+            .map_err(|e| match e {
+                RunnerError::Tamper(s) => CliErr::Tamper(s),
+                RunnerError::Error(s) => CliErr::Error(s),
+            })?;
+            if as_json {
+                Ok(record_to_json(&rec))
+            } else {
+                Ok(format!(
+                    "OBSERVED seq={} subject={} outcome={} exit_code={} rev={} hash={}.. log={}",
+                    rec.seq,
+                    rec.subject_id,
+                    rec.outcome.as_str(),
+                    rec.exit_code,
+                    rec.rev,
+                    &rec.record_hash[..12],
+                    log_path.display()
+                ))
+            }
+        }
+        "replay" => {
+            let log_path = log_opt.unwrap_or_else(|| default_log_path(px_path));
+            let cwd = cwd_opt.as_deref().unwrap_or(base_dir);
+            let rep = replay_log(&prog, &log_path, base_dir, cwd, exec_verify).map_err(|e| {
+                match e {
+                    RunnerError::Tamper(s) => CliErr::Tamper(s),
+                    RunnerError::Error(s) => CliErr::Error(s),
+                }
+            })?;
+            let mut drift_msgs = Vec::new();
+            for item in &rep.items {
+                if !item.command_matches_spec {
+                    drift_msgs.push(format!(
+                        "seq {} ({}): command_sha256 drifted from current .px spec",
+                        item.seq, item.subject_id
+                    ));
+                }
+                if !item.artifact_matches_spec {
+                    drift_msgs.push(format!(
+                        "seq {} ({}): artifact_sha256 drifted from current file on disk",
+                        item.seq, item.subject_id
+                    ));
+                }
+            }
+            if !drift_msgs.is_empty() && !allow_spec_edit {
+                return Err(CliErr::Tamper(format!(
+                    "replay detected spec/artifact drift:\n  - {}",
+                    drift_msgs.join("\n  - ")
+                )));
+            }
+            if as_json {
+                Ok(replay_to_json(&rep))
+            } else {
+                let mut lines = vec![format!(
+                    "REPLAY OK: {} record(s), hash chain intact",
+                    rep.total_records
+                )];
+                for item in &rep.items {
+                    let exec_s = match (item.replayed_outcome, item.outcome_matches) {
+                        (Some(o), Some(true)) => format!(" replayed={} (MATCH)", o.as_str()),
+                        (Some(o), Some(false)) => format!(" replayed={} (DIFF)", o.as_str()),
+                        _ => String::new(),
+                    };
+                    lines.push(format!(
+                        "  #{} subject={} recorded={} cmd_match={} art_match={}{}",
+                        item.seq,
+                        item.subject_id,
+                        item.recorded_outcome.as_str(),
+                        item.command_matches_spec,
+                        item.artifact_matches_spec,
+                        exec_s
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
         "eval" => {
             let results: Vec<UseEval> = match &use_filter {
                 Some(name) => {
                     let u = prog
                         .use_spec(name)
-                        .ok_or_else(|| format!("unknown use '{name}'"))?;
+                        .ok_or_else(|| CliErr::Error(format!("unknown use '{name}'")))?;
                     vec![eval_use(&prog, &hist, u)]
                 }
                 None => eval_all(&prog, &hist),
@@ -114,10 +475,10 @@ fn run(args: &[String]) -> Result<String, String> {
         "inquire" => {
             let name = use_filter
                 .as_deref()
-                .ok_or_else(|| "inquire requires --use <name>".to_string())?;
+                .ok_or_else(|| CliErr::Error("inquire requires --use <name>".to_string()))?;
             let u = prog
                 .use_spec(name)
-                .ok_or_else(|| format!("unknown use '{name}'"))?;
+                .ok_or_else(|| CliErr::Error(format!("unknown use '{name}'")))?;
             match mode.as_str() {
                 "adaptive" => {
                     let plan = inquire_adaptive(&prog, &hist, u, strategy)?;
@@ -135,14 +496,16 @@ fn run(args: &[String]) -> Result<String, String> {
                         Ok(batch_to_text(&plan))
                     }
                 }
-                other => Err(format!("unknown mode '{other}' (expected adaptive|batch)")),
+                other => Err(CliErr::Error(format!(
+                    "unknown mode '{other}' (expected adaptive|batch)"
+                ))),
             }
         }
         "sensitivity" => {
             let targets: Vec<&praxis::ir::UseSpec> = match &use_filter {
                 Some(name) => vec![prog
                     .use_spec(name)
-                    .ok_or_else(|| format!("unknown use '{name}'"))?],
+                    .ok_or_else(|| CliErr::Error(format!("unknown use '{name}'")))?],
                 None => prog.uses.iter().collect(),
             };
             let pairs: Vec<(String, Vec<praxis::eval::SensitivityEntry>)> = targets
@@ -162,7 +525,10 @@ fn run(args: &[String]) -> Result<String, String> {
                 Ok(trace_to_text(&hist))
             }
         }
-        other => Err(format!("unknown subcommand '{other}'\n\n{}", usage_text())),
+        other => Err(CliErr::Error(format!(
+            "unknown subcommand '{other}'\n\n{}",
+            usage_text()
+        ))),
     }
 }
 
@@ -676,5 +1042,145 @@ fn trace_to_json(hist: &ResolvedHistory) -> String {
         "{{\"evidence_fingerprint\":{},\"nodes\":[{}]}}",
         jstr(&hist.current_evidence_fingerprint),
         nodes.join(",")
+    )
+}
+
+fn relation_status_label(st: &RelationStatus) -> &'static str {
+    match st {
+        RelationStatus::Held { .. } => "HELD",
+        RelationStatus::Broken { .. } => "BROKEN",
+        RelationStatus::Violated { .. } => "VIOLATED",
+        RelationStatus::Conflict { .. } => "CONFLICT",
+        RelationStatus::NeedsReread { .. } => "NEEDS_REREAD",
+        RelationStatus::SorryOrHole { .. } => "SORRY_OR_HOLE",
+        RelationStatus::Unheld => "UNHELD",
+    }
+}
+
+fn check_to_json(
+    prog: &praxis::ir::Program,
+    hist: &ResolvedHistory,
+    report: &PraxisReport,
+) -> String {
+    let held = report.relations.iter().filter(|r| r.status.is_held()).count();
+    format!(
+        "{{\"ok\":true,\"tobes\":{},\"relations_total\":{},\"relations_held\":{},\"subjects\":{},\"claims\":{},\"open_asks\":{},\"axioms\":{},\"jargon_leaks\":{},\"worlds\":{},\"uses\":{},\"events\":{},\"active_evidence\":{},\"blocked_circular\":{}}}",
+        report.tobes.len(),
+        report.relations.len(),
+        held,
+        prog.subjects.len(),
+        prog.claims.len(),
+        report.open_asks().len(),
+        report.axioms.len(),
+        report.jargon_leaks.len(),
+        prog.worlds.len(),
+        prog.uses.len(),
+        hist.nodes.len(),
+        hist.active_evidence.len(),
+        hist.blocked_circular.len()
+    )
+}
+
+fn handback_to_json(report: &PraxisReport) -> String {
+    let rels: Vec<String> = report
+        .relations
+        .iter()
+        .map(|r| {
+            let modality = match &r.status {
+                RelationStatus::Held {
+                    strongest_modality, ..
+                } => jstr(strongest_modality.as_str()),
+                _ => "null".to_string(),
+            };
+            format!(
+                "{{\"id\":{},\"under\":{},\"statement\":{},\"status\":{},\"strongest_modality\":{},\"verifier_proposed\":{},\"broke_count\":{}}}",
+                jstr(&r.relation.id),
+                jstr(&r.relation.under),
+                jstr(&r.relation.statement),
+                jstr(relation_status_label(&r.status)),
+                modality,
+                r.verifier_proposed,
+                r.broke_history.len()
+            )
+        })
+        .collect();
+    let asks: Vec<String> = report
+        .open_asks()
+        .into_iter()
+        .map(|a| {
+            format!(
+                "{{\"id\":{},\"question\":{},\"options\":{},\"why\":{}}}",
+                jstr(&a.id),
+                jstr(&a.question),
+                a.options.as_deref().map(jstr).unwrap_or_else(|| "null".to_string()),
+                a.why.as_deref().map(jstr).unwrap_or_else(|| "null".to_string())
+            )
+        })
+        .collect();
+    format!(
+        "{{\"relations\":[{}],\"open_asks\":[{}],\"axioms_count\":{},\"jargon_leaks_count\":{}}}",
+        rels.join(","),
+        asks.join(","),
+        report.axioms.len(),
+        report.jargon_leaks.len()
+    )
+}
+
+fn axioms_to_text(report: &PraxisReport) -> String {
+    if report.axioms.is_empty() {
+        return "axioms: none (no kernel-unchecked correspondences recorded)".to_string();
+    }
+    let mut lines = vec![format!(
+        "axioms ({} kernel-unchecked correspondence(s)):",
+        report.axioms.len()
+    )];
+    for ax in &report.axioms {
+        lines.push(format!("  - [{}] {}: {}", ax.category, ax.entity, ax.detail));
+    }
+    lines.join("\n")
+}
+
+fn axioms_to_json(report: &PraxisReport) -> String {
+    let items: Vec<String> = report
+        .axioms
+        .iter()
+        .map(|ax| {
+            format!(
+                "{{\"category\":{},\"entity\":{},\"detail\":{}}}",
+                jstr(ax.category),
+                jstr(&ax.entity),
+                jstr(&ax.detail)
+            )
+        })
+        .collect();
+    format!("{{\"axioms\":[{}]}}", items.join(","))
+}
+
+fn replay_to_json(rep: &praxis::runner::ReplayReport) -> String {
+    let items: Vec<String> = rep
+        .items
+        .iter()
+        .map(|it| {
+            format!(
+                "{{\"seq\":{},\"subject_id\":{},\"recorded_outcome\":{},\"replayed_outcome\":{},\"command_matches_spec\":{},\"artifact_matches_spec\":{},\"outcome_matches\":{}}}",
+                it.seq,
+                jstr(&it.subject_id),
+                jstr(it.recorded_outcome.as_str()),
+                it.replayed_outcome
+                    .map(|o| jstr(o.as_str()))
+                    .unwrap_or_else(|| "null".to_string()),
+                it.command_matches_spec,
+                it.artifact_matches_spec,
+                it.outcome_matches
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "null".to_string())
+            )
+        })
+        .collect();
+    format!(
+        "{{\"total_records\":{},\"chain_intact\":{},\"items\":[{}]}}",
+        rep.total_records,
+        rep.chain_intact,
+        items.join(",")
     )
 }

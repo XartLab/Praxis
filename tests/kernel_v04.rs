@@ -313,6 +313,7 @@ fn random_program_for_mus(rng: &mut Rng, n_worlds: usize, n_ev: usize) -> Progra
         prog.events.push(praxis::ir::Event {
             id: format!("e{ei}"),
             seq: ei,
+            timeline_seq: ei,
             line: ei + 1,
             kind: praxis::ir::EventKind::Observe {
                 attr: format!("a{ai}"),

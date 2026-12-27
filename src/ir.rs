@@ -1,7 +1,13 @@
-//! Unified immutable Intermediate Representation (IR) for PX 0.4.
+//! Unified immutable Intermediate Representation (IR) for PX 0.5.
 //!
-//! Zero domain hardcoding: every concrete case (Grasp323, TDX, multi-source conflicts,
-//! circular derivations) compiles into this single typed model.
+//! Preserves 100% of PX 0.4 situated worlds, uses, and append-only provenance events,
+//! while adding the P1-P6 practice-first primitives derived in `docs/THEORY.md`:
+//! - P1: `tobe` (no `done`), `relation` (mandatory `cancel`, `under`, `source`), `allow`
+//! - P2: `subject` (instrument kind + command/artifact), `situation` (and families),
+//!       `Modality` strength lattice, `Outcome`, `Claim` with `seen_green` gate
+//! - P3: `TobeChange` (re-reading trigger), `BrokeEvent` (practical breakdown feedback),
+//!       unified monotonic `timeline_seq` across all historical events
+//! - P6: `AskItem` (explicit human decision handback), `DecisionEvent` (human sign-off)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -96,7 +102,7 @@ impl fmt::Display for Rational {
     }
 }
 
-/// Typed scalar value in PX 0.4.
+/// Typed scalar value in PX.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     Bool(bool),
@@ -162,7 +168,7 @@ pub struct UseSpec {
     pub needs: Vec<String>,
 }
 
-/// Append-only history event kind.
+/// Append-only history event kind (PX 0.4 + PX 0.5 retraction/commit integration).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventKind {
     Observe {
@@ -194,18 +200,345 @@ pub enum EventKind {
 pub struct Event {
     pub id: String,
     pub seq: usize,
+    pub timeline_seq: usize,
     pub line: usize,
     pub kind: EventKind,
 }
 
-/// Complete parsed PX 0.4 program.
+// ============================================================================
+// PX 0.5 Practice, Historicity, Modality & Human Handback Primitives (P1-P6)
+// ============================================================================
+
+/// P1: Ongoing human "to be" — what the activity is becoming.
+/// By design, `Tobe` has NO `done` field or syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tobe {
+    pub id: String,
+    pub text: String,
+    pub by: Option<String>,
+    pub line: usize,
+    pub timeline_seq: usize,
+}
+
+/// P3: Explicit human change to a `tobe`, triggering re-reading of subordinate relations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TobeChange {
+    pub id: String,
+    pub tobe_id: String,
+    pub new_text: String,
+    pub because: String,
+    pub by: Option<String>,
+    pub line: usize,
+    pub timeline_seq: usize,
+}
+
+/// P1: Uncancellable practical relation anchored to a `tobe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relation {
+    pub id: String,
+    pub statement: String,
+    pub under: String,
+    pub cancel: String,
+    pub source: Option<String>,
+    pub author: Option<String>,
+    pub use_name: Option<String>,
+    pub line: usize,
+}
+
+/// P6: Explicit jargon exemption with rationale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowTerm {
+    pub term: String,
+    pub because: String,
+    pub line: usize,
+}
+
+/// P2: Kind of external verification/observation instrument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubjectKind {
+    /// Formal proof assistant (e.g., Lean 4 kernel). Max modality: Necessary.
+    Proof,
+    /// Structural/architectural model checker (e.g., SSoT). Max modality: Model.
+    Model,
+    /// Property-based / universal family checker. Max modality: General.
+    Property,
+    /// Static boundary/lint/readonly checker (e.g., AEL). Max modality: General.
+    Static,
+    /// Concrete example tests. Max modality: Cases (General only over non-empty family).
+    Cases,
+    /// Quantitative telemetry/benchmark observation. Max modality: Measured.
+    Measured,
+    /// Recorded real-world trace replay. Max modality: Cases (General only over non-empty family).
+    Replay,
+}
+
+impl SubjectKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "proof" => Some(Self::Proof),
+            "model" => Some(Self::Model),
+            "property" => Some(Self::Property),
+            "static" => Some(Self::Static),
+            "cases" => Some(Self::Cases),
+            "measured" => Some(Self::Measured),
+            "replay" => Some(Self::Replay),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proof => "proof",
+            Self::Model => "model",
+            Self::Property => "property",
+            Self::Static => "static",
+            Self::Cases => "cases",
+            Self::Measured => "measured",
+            Self::Replay => "replay",
+        }
+    }
+}
+
+/// P2/Gap 5: Declarative external observation or formal instrument handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    pub id: String,
+    pub kind: SubjectKind,
+    pub run: Option<String>,
+    pub instrument: Option<String>,
+    pub artifact: Option<String>,
+    pub green: Option<String>,
+    pub red: Option<String>,
+    pub unreadable: Option<String>,
+    pub note: Option<String>,
+    pub line: usize,
+}
+
+/// P2: Concrete situation or member of a situation family (`each` / `family`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Situation {
+    pub id: String,
+    pub description: String,
+    pub setup: Option<String>,
+    pub family: Option<String>,
+    pub rev: Option<String>,
+    pub expected: Option<Outcome>,
+    pub line: usize,
+}
+
+/// P2: Evidential modality lattice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Modality {
+    Sorry,
+    Unchanged,
+    Measured,
+    Cases,
+    General,
+    Model,
+    Necessary,
+}
+
+impl Modality {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "necessary" => Some(Self::Necessary),
+            "model" => Some(Self::Model),
+            "general" => Some(Self::General),
+            "cases" => Some(Self::Cases),
+            "measured" => Some(Self::Measured),
+            "unchanged" => Some(Self::Unchanged),
+            "sorry" => Some(Self::Sorry),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Necessary => "necessary",
+            Self::Model => "model",
+            Self::General => "general",
+            Self::Cases => "cases",
+            Self::Measured => "measured",
+            Self::Unchanged => "unchanged",
+            Self::Sorry => "sorry",
+        }
+    }
+
+    /// Plain activity-language rendering for human handback (zero formal jargon).
+    pub fn human_label_zh(self) -> &'static str {
+        match self {
+            Self::Necessary => "经严格逻辑证明在规则下必然保住",
+            Self::Model => "在已建结构模型范围内核验保住",
+            Self::General => "在已覆盖的同类情形范围内普遍保住",
+            Self::Cases => "仅在试过的具体情形下保住",
+            Self::Measured => "仅在实测条件下观测到保住",
+            Self::Unchanged => "仅对比前后未观察到退化",
+            Self::Sorry => "尚未核验（留白）",
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Sorry => 0,
+            Self::Unchanged => 1,
+            Self::Measured => 2,
+            Self::Cases => 2,
+            Self::General => 3,
+            Self::Model => 4,
+            Self::Necessary => 5,
+        }
+    }
+}
+
+/// P2: Raw observation outcome from an instrument or command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Outcome {
+    Green,
+    Red,
+    Unreadable,
+}
+
+impl Outcome {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "green" => Some(Self::Green),
+            "red" => Some(Self::Red),
+            "unreadable" => Some(Self::Unreadable),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Red => "red",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// P2: Epistemic verdict asserted by a claim about a relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClaimVerdict {
+    /// Relation holds within the declared modality.
+    Holds,
+    /// Guard/boundary flips cleanly between baseline (green) and violation (red).
+    Flips,
+    /// Variation produced no adverse effect on the relation.
+    NoEffect,
+    /// Evidence directly refutes the relation.
+    Violated,
+    /// Explicitly unverified gap (Lean `sorry`).
+    Sorry,
+    /// Unbound prose / open hole awaiting grounding.
+    Hole,
+}
+
+impl ClaimVerdict {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "holds" => Some(Self::Holds),
+            "flips" => Some(Self::Flips),
+            "noeffect" => Some(Self::NoEffect),
+            "violated" => Some(Self::Violated),
+            "sorry" => Some(Self::Sorry),
+            "hole" => Some(Self::Hole),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Holds => "holds",
+            Self::Flips => "flips",
+            Self::NoEffect => "noeffect",
+            Self::Violated => "violated",
+            Self::Sorry => "sorry",
+            Self::Hole => "hole",
+        }
+    }
+
+    pub fn is_supporting(self) -> bool {
+        matches!(self, Self::Holds | Self::Flips | Self::NoEffect)
+    }
+}
+
+/// P2: Evidential claim linking a relation to an instrument/situation/use with explicit modality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub id: String,
+    pub timeline_seq: usize,
+    pub line: usize,
+    pub relation: String,
+    pub modality: Modality,
+    pub verdict: ClaimVerdict,
+    pub subject: Option<String>,
+    pub situation: Option<String>,
+    pub family: Option<String>,
+    pub outcome: Option<Outcome>,
+    pub rev: Option<String>,
+    pub seen_green: Option<String>,
+    pub detail: Option<String>,
+    pub use_name: Option<String>,
+}
+
+/// P3: Practical breakdown feedback written back into history when a relation breaks in reality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokeEvent {
+    pub id: String,
+    pub timeline_seq: usize,
+    pub line: usize,
+    pub relation: String,
+    pub description: String,
+    pub by: Option<String>,
+    pub at: Option<String>,
+}
+
+/// P6: Explicit human-decision point (`leaping-ahead`, never silently decided by AI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskItem {
+    pub id: String,
+    pub timeline_seq: usize,
+    pub line: usize,
+    pub question: String,
+    pub under: Option<String>,
+    pub relation: Option<String>,
+    pub options: Option<String>,
+    pub why: Option<String>,
+}
+
+/// P6: Explicit human decision answering an `AskItem`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionEvent {
+    pub id: String,
+    pub timeline_seq: usize,
+    pub line: usize,
+    pub ask_id: String,
+    pub by: String,
+    pub decision: String,
+}
+
+/// Complete parsed PX 0.5 program (strict superset of PX 0.4).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Program {
+    // PX 0.4 situated worlds, uses, and provenance events
     pub have: BTreeSet<String>,
     pub probe_costs: BTreeMap<String, Rational>,
     pub worlds: Vec<World>,
     pub uses: Vec<UseSpec>,
     pub events: Vec<Event>,
+
+    // PX 0.5 practice, historicity, modality, and handback layer
+    pub tobes: Vec<Tobe>,
+    pub tobe_changes: Vec<TobeChange>,
+    pub relations: Vec<Relation>,
+    pub allows: Vec<AllowTerm>,
+    pub subjects: Vec<Subject>,
+    pub situations: Vec<Situation>,
+    pub claims: Vec<Claim>,
+    pub brokes: Vec<BrokeEvent>,
+    pub asks: Vec<AskItem>,
+    pub decisions: Vec<DecisionEvent>,
 }
 
 impl Program {
@@ -215,6 +548,43 @@ impl Program {
 
     pub fn use_spec(&self, name: &str) -> Option<&UseSpec> {
         self.uses.iter().find(|u| u.name == name)
+    }
+
+    pub fn tobe(&self, id: &str) -> Option<&Tobe> {
+        self.tobes.iter().find(|t| t.id == id)
+    }
+
+    pub fn relation(&self, id: &str) -> Option<&Relation> {
+        self.relations.iter().find(|r| r.id == id)
+    }
+
+    pub fn subject(&self, id: &str) -> Option<&Subject> {
+        self.subjects.iter().find(|s| s.id == id)
+    }
+
+    pub fn situation(&self, id: &str) -> Option<&Situation> {
+        self.situations.iter().find(|s| s.id == id)
+    }
+
+    pub fn claim(&self, id: &str) -> Option<&Claim> {
+        self.claims.iter().find(|c| c.id == id)
+    }
+
+    pub fn ask(&self, id: &str) -> Option<&AskItem> {
+        self.asks.iter().find(|a| a.id == id)
+    }
+
+    /// True if the file uses any PX 0.5 practice-layer statement.
+    pub fn has_practice_layer(&self) -> bool {
+        !self.tobes.is_empty()
+            || !self.tobe_changes.is_empty()
+            || !self.relations.is_empty()
+            || !self.subjects.is_empty()
+            || !self.situations.is_empty()
+            || !self.claims.is_empty()
+            || !self.brokes.is_empty()
+            || !self.asks.is_empty()
+            || !self.decisions.is_empty()
     }
 
     pub fn probe_cost(&self, attr: &str) -> f64 {

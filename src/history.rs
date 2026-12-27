@@ -60,12 +60,14 @@ pub struct ResolvedHistory {
     pub active_evidence: Vec<EvidenceItem>,
     pub blocked_circular: Vec<ProvenanceNode>,
     pub commits: Vec<CommitRecord>,
+    pub retracted_claims: BTreeMap<String, String>,
     pub current_evidence_fingerprint: String,
 }
 
 pub fn resolve_history(prog: &Program) -> Result<ResolvedHistory, String> {
     let mut index_by_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut retracted_by: BTreeMap<String, String> = BTreeMap::new();
+    let mut retracted_claims: BTreeMap<String, String> = BTreeMap::new();
     let mut node_hashes: Vec<String> = Vec::with_capacity(prog.events.len());
     let mut node_assumptions: Vec<BTreeSet<String>> = Vec::with_capacity(prog.events.len());
     let mut node_parents: Vec<Vec<String>> = Vec::with_capacity(prog.events.len());
@@ -143,36 +145,53 @@ pub fn resolve_history(prog: &Program) -> Result<ResolvedHistory, String> {
                 ));
             }
             EventKind::Retract { target, reason } => {
-                let Some(&t_idx) = index_by_id.get(target) else {
+                if let Some(&t_idx) = index_by_id.get(target) {
+                    if matches!(prog.events[t_idx].kind, EventKind::Retract { .. }) {
+                        return Err(format!(
+                            "line {}: cannot retract another retract event '{}'",
+                            ev.line, target
+                        ));
+                    }
+                    parents.push(target.clone());
+                    retracted_by.entry(target.clone()).or_insert_with(|| ev.id.clone());
+                    live_retracted.insert(target.clone());
+                    canonical.push_str(&format!(
+                        "retract|{}|target={}|{}",
+                        ev.id,
+                        node_hashes[t_idx],
+                        reason.as_deref().unwrap_or("")
+                    ));
+                } else if let Some(claim) = prog.claim(target) {
+                    if claim.timeline_seq >= ev.timeline_seq {
+                        return Err(format!(
+                            "line {}: retract '{}' references non-preceding claim '{}'",
+                            ev.line, ev.id, target
+                        ));
+                    }
+                    retracted_claims
+                        .entry(target.clone())
+                        .or_insert_with(|| ev.id.clone());
+                    canonical.push_str(&format!(
+                        "retract_claim|{}|target={}|{}",
+                        ev.id,
+                        target,
+                        reason.as_deref().unwrap_or("")
+                    ));
+                } else {
                     return Err(format!(
                         "line {}: retract '{}' references unknown or non-preceding event '{}'",
                         ev.line, ev.id, target
                     ));
-                };
-                if matches!(prog.events[t_idx].kind, EventKind::Retract { .. }) {
-                    return Err(format!(
-                        "line {}: cannot retract another retract event '{}'",
-                        ev.line, target
-                    ));
                 }
-                parents.push(target.clone());
-                retracted_by.entry(target.clone()).or_insert_with(|| ev.id.clone());
-                live_retracted.insert(target.clone());
-                canonical.push_str(&format!(
-                    "retract|{}|target={}|{}",
-                    ev.id,
-                    node_hashes[t_idx],
-                    reason.as_deref().unwrap_or("")
-                ));
             }
             EventKind::Commit {
                 actor,
                 use_name,
                 note,
             } => {
-                if prog.use_spec(use_name).is_none() {
+                if prog.use_spec(use_name).is_none() && prog.tobe(use_name).is_none() {
                     return Err(format!(
-                        "line {}: commit '{}' references unknown use '{}'",
+                        "line {}: commit '{}' references unknown use or tobe '{}'",
                         ev.line, ev.id, use_name
                     ));
                 }
@@ -331,6 +350,7 @@ pub fn resolve_history(prog: &Program) -> Result<ResolvedHistory, String> {
         active_evidence,
         blocked_circular,
         commits,
+        retracted_claims,
         current_evidence_fingerprint: current_fp,
     })
 }
