@@ -1,9 +1,9 @@
-# Praxis 自举核验文件（用加固后的 PX 0.5 + praxis-core 检验 Praxis 自身）
+# Praxis 自举核验文件（用第二阶段加固后的 PX 0.5 + praxis-core 检验 Praxis 自身）
 # 依据：docs/THEORY.md §3 & §5.2、docs/THREAT_MODEL.md、docs/SOUNDNESS_RECORD.md
 
 tobe g_praxis "让把活委托给代理的人，不必读完代码和过程流水账，也能一眼看清哪些基本关系保住了、哪些没保住、哪些只能由自己拍板" by=owner
 
-# --- 1. 已通过实机观测并密码学绑定日志的基本关系 ---
+# --- 1. 已通过实机双见证观测并密码学绑定源码集合的基本关系（14 条） ---
 
 relation r_anti_false_green "空检查、空情形族、不可读结果或含留白的外部证明不能冒充已保住" {
     under=g_praxis,
@@ -56,7 +56,7 @@ relation r_claim_log_binding "声明里的核验结果必须密码学绑定到�
 
 relation r_cn_jargon_guard "面向人文本中的常见中英文内部黑话会触发基础提示并在严格模式下拦截" {
     under=g_praxis,
-    cancel="换用常见中文工程词即可绕过基础黑话提示（注：近义词绕过风险已如实登记于威胁模型）",
+    cancel="换用常见中文工程词即可绕过基础黑话提示",
     depends=[r_clean_handback],
     source="PX 0.5 原位加固 M3"
 }
@@ -68,6 +68,34 @@ relation r_taint_vague_diff "上游破损沿关系链精准隔离而不误伤独
     source="PX 0.5 原位加固 M5/M6"
 }
 
+relation r_scope_binding "多文件实现源码的任意增删改动都会立刻令旧绿灯过期并隔离下游，动手修改前可先查明受控契约" {
+    under=g_praxis,
+    cancel="干活方改了实现代码却不改检验命令，旧绿灯继续蒙混过关",
+    depends=[r_claim_log_binding],
+    source="PX 0.5 第二阶段加固 P2-1"
+}
+
+relation r_git_trust_anchor "即使删掉或重写本地锁文件，篡改受保护版本库基线中的已定规格仍会被只读复核当场拒收" {
+    under=g_praxis,
+    cancel="干活方在同一工作区删锁重签就能绕过防篡改保护",
+    depends=[r_anti_tamper],
+    source="PX 0.5 第二阶段加固 P2-2"
+}
+
+relation r_seen_red_dual "每条可执行绿灯都必须配对故障注入下的真实失败见证，空壳永真脚本在严格模式下无法过关" {
+    under=g_praxis,
+    cancel="干活方写一条永远成功退出的空壳检验脚本即可骗过实机观测",
+    depends=[r_anti_false_green, r_anti_false_red],
+    source="PX 0.5 第二阶段加固 P2-3"
+}
+
+relation r_morphological_fuzz "交还文本自动拦下内部代码标识符泄漏以及数量和分区篡改，多层串联关系与畸形输入均不崩溃" {
+    under=g_praxis,
+    cancel="内部参数名、错误代号或被改写的保住条数悄悄混进给委托人看的摘要，或极端输入导致核验程序崩溃",
+    depends=[r_cn_jargon_guard, r_taint_vague_diff],
+    source="PX 0.5 第二阶段加固 P2-4/P2-5"
+}
+
 # --- 2. 仍未实证关闭的真实缺口（诚实留白，绝不伪绿） ---
 
 relation r_first_glance_blind "未参与开发的独立委托人仅看交还文本时，虚假把握率显著低于干活方汇报与纯文字摘要" {
@@ -76,138 +104,232 @@ relation r_first_glance_blind "未参与开发的独立委托人仅看交还文�
     source="docs/THEORY.md §5.2 门槛 1"
 }
 
-# --- 声明式检验对象（全部指向真实的离线纯 Rust 测试，绝不写空命令） ---
+# --- 声明式检验对象（全部绑定多文件 scope 与真实故障注入 probe_fail） ---
 
 subject s_mut_i {
     kind=cases,
-    run="cargo test --offline --test kernel_v05 mutation_i_blocks_empty_check_vacuous_family_unreadable_and_lean_sorry"
+    scope=["crates/praxis-kernel/src/praxis.rs", "tests/kernel_v05.rs"],
+    run="cargo test --offline --test kernel_v05 mutation_i_blocks_empty_check_vacuous_family_unreadable_and_lean_sorry",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"true\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 subject s_mut_ii {
     kind=cases,
-    run="cargo test --offline --test kernel_v05 mutation_ii_blocks_broken_env_false_red_without_same_version_seen_green"
+    scope=["crates/praxis-kernel/src/praxis.rs", "tests/kernel_v05.rs"],
+    run="cargo test --offline --test kernel_v05 mutation_ii_blocks_broken_env_false_red_without_same_version_seen_green",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=red, verdict=holds, rev=\"v1\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 subject s_mut_iii {
     kind=cases,
-    run="cargo test --offline --test kernel_v05 mutation_iii_blocks_modality_overclaim_and_allows_valid_family_general"
+    scope=["crates/praxis-kernel/src/praxis.rs", "tests/kernel_v05.rs"],
+    run="cargo test --offline --test kernel_v05 mutation_iii_blocks_modality_overclaim_and_allows_valid_family_general",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=necessary, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 subject s_mut_iv_and_oracle {
     kind=property,
-    run="cargo test --offline --test kernel_v04 property_oracle_mus_mcs_and_sensitivity_200_random_cases && cargo test --offline --test kernel_v05 mutation_iv_blocks_circular_derivation_supporting_relation"
+    scope=["crates/praxis-kernel/src/history.rs", "crates/praxis-kernel/src/eval.rs", "tests/kernel_v04.rs", "tests/kernel_v05.rs"],
+    run="cargo test --offline --test kernel_v04 property_oracle_mus_mcs_and_sensitivity_200_random_cases && cargo test --offline --test kernel_v05 mutation_iv_blocks_circular_derivation_supporting_relation",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'world w1 { a=1, b=1 }\nworld w2 { a=0, b=1 }\nuse u { ask=[a] }\nderive d1 b=1 assuming=[w1]\ntobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\", use=u }\nclaim c for r { modality=model, use=u, verdict=holds }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 subject s_mut_v {
     kind=cases,
-    run="cargo test --offline --test kernel_v05 mutation_v_and_gap5_cli_pin_tamper_exit3_and_observe_replay"
+    scope=["crates/praxis-kernel/src/pin.rs", "src/pin.rs", "tests/kernel_v05.rs"],
+    run="cargo test --offline --test kernel_v05 mutation_v_and_gap5_cli_pin_tamper_exit3_and_observe_replay",
+    probe_fail="d=$(mktemp -d /tmp/px_pf_XXXXXX) && printf 'tobe g \"x\"\nrelation r \"orig\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && cargo run --offline --quiet --bin praxis -- pin \"$d/a.px\" && printf 'tobe g \"x\"\nrelation r \"tampered\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && cargo run --offline --quiet --bin praxis -- check \"$d/a.px\"; rc=$?; rm -rf \"$d\"; exit $rc"
 }
 
 subject s_hist {
     kind=cases,
-    run="cargo test --offline --test kernel_v05 historicity_selective_tobe_change_reread_and_broke_feedback"
+    scope=["crates/praxis-kernel/src/praxis.rs", "crates/praxis-kernel/src/render.rs", "tests/kernel_v05.rs"],
+    run="cargo test --offline --test kernel_v05 historicity_selective_tobe_change_reread_and_broke_feedback",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g done \"x\"\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 subject s_handback {
     kind=cases,
-    run="cargo test --offline --test kernel_v05 mutation_vi_unbound_prose_hole_jargon_firewall_and_clean_handback"
+    scope=["crates/praxis-kernel/src/render.rs", "tests/kernel_v05.rs"],
+    run="cargo test --offline --test kernel_v05 mutation_vi_unbound_prose_hole_jargon_firewall_and_clean_handback",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"使用 JSON 接口\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 subject s_obs_binding_core {
     kind=cases,
-    run="cargo test --offline --test hardening_rattle_ssot m1_m2_praxis_core_clean_obs_binding_tamper_and_stale_detection"
+    scope=["crates/praxis-kernel/src/obs.rs", "crates/praxis-kernel/src/praxis.rs", "crates/praxis-core/src/main.rs", "tests/hardening_rattle_ssot.rs"],
+    run="cargo test --offline --test hardening_rattle_ssot m1_m2_praxis_core_clean_obs_binding_tamper_and_stale_detection",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis-core -- \"$f\" --require-obs-log; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 subject s_the_net_jargon {
     kind=cases,
-    run="cargo test --offline --test hardening_rattle_ssot m3_the_net_catches_omissions_overclaims_and_cn_jargon"
+    scope=["crates/praxis-kernel/src/render.rs", "crates/praxis-kernel/src/praxis.rs", "tests/hardening_rattle_ssot.rs"],
+    run="cargo test --offline --test hardening_rattle_ssot m3_the_net_catches_omissions_overclaims_and_cn_jargon",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"保证单元测试覆盖率达标\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 subject s_taint_vague_diff {
     kind=cases,
-    run="cargo test --offline --test hardening_rattle_ssot m5_admitted_program_bfs_taint_isolation_and_cycle_rejection && cargo test --offline --test hardening_rattle_ssot m6_vague_relation_blocks_with_distinguishing_scenario_until_human_decide && cargo test --offline --test hardening_rattle_ssot m6_semantic_diff_distinguishes_equivalent_sampled_refinement_weakening_breaking_and_affected"
+    scope=["crates/praxis-kernel/src/gate.rs", "crates/praxis-kernel/src/diff.rs", "crates/praxis-kernel/src/praxis.rs", "tests/hardening_rattle_ssot.rs"],
+    run="cargo test --offline --test hardening_rattle_ssot m5_admitted_program_bfs_taint_isolation_and_cycle_rejection && cargo test --offline --test hardening_rattle_ssot m6_vague_relation_blocks_with_distinguishing_scenario_until_human_decide && cargo test --offline --test hardening_rattle_ssot m6_semantic_diff_distinguishes_equivalent_sampled_refinement_weakening_breaking_and_affected",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r1 \"a\" { under=g, depends=[r2], cancel=\"c\" }\nrelation r2 \"b\" { under=g, depends=[r1], cancel=\"c\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
-# --- 声明（全部由实机 `praxis observe` 产出并绑定 `obs_hash`） ---
+subject s_scope_binding {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/obs.rs", "crates/praxis-kernel/src/praxis.rs", "src/praxis.rs", "crates/praxis-core/src/main.rs", "tests/fuzz_and_phase2.rs"],
+    run="cargo test --offline --test fuzz_and_phase2 p2_1_scope_binding_staleness_invalid_scope_and_pre_edit_contract",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, scope=[\"../escape.rs\"], run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
+subject s_git_trust_anchor {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/pin.rs", "crates/praxis-kernel/src/trust.rs", "src/pin.rs", "crates/praxis-core/src/main.rs", "tests/fuzz_and_phase2.rs"],
+    run="cargo test --offline --test fuzz_and_phase2 p2_2_git_base_trust_anchor_blocks_deleted_or_repinned_pins",
+    probe_fail="d=$(mktemp -d /tmp/px_pf_XXXXXX) && git -C \"$d\" init -q && git -C \"$d\" config user.email t@t && git -C \"$d\" config user.name t && printf 'tobe g \"x\"\nrelation r \"orig\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && git -C \"$d\" add a.px && git -C \"$d\" commit -q -m init && printf 'tobe g \"x\"\nrelation r \"drifted\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && cargo run --offline --quiet --bin praxis-core -- \"$d/a.px\" --git-base HEAD; rc=$?; rm -rf \"$d\"; exit $rc"
+}
+
+subject s_seen_red_dual {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/praxis.rs", "src/runner.rs", "crates/praxis-core/src/main.rs", "tests/fuzz_and_phase2.rs"],
+    run="cargo test --offline --test fuzz_and_phase2 p2_3_symmetric_seen_red_anti_vacuous_gate",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis-core -- \"$f\" --require-seen-red; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
+subject s_morphological_fuzz {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/praxis.rs", "crates/praxis-kernel/src/render.rs", "crates/praxis-kernel/src/gate.rs", "tests/fuzz_and_phase2.rs"],
+    run="cargo test --offline --test fuzz_and_phase2 p2_4_asd_ste100_morphological_code_leak_guard_and_structural_net && cargo test --offline --test fuzz_and_phase2 p2_5_deterministic_fuzz_500_rounds_and_2000_node_deep_dag_no_panic",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"不要暴露 scope_sha256 字段\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
+# --- 声明（全部由实机 `praxis observe` 双向观测产出并绑定 `obs_hash` 与 `seen_red`） ---
 
 claim c_mut_i for r_anti_false_green {
     modality=cases,
     subject=s_mut_i,
     outcome=green,
-    obs_hash="8d6b762d9dbb",
-    rev="0.5.0-hardened"
+    obs_hash="6bd927919255",
+    seen_red="cc704634fd26",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_mut_ii for r_anti_false_red {
     modality=cases,
     subject=s_mut_ii,
     outcome=green,
-    obs_hash="b306db9601a1",
-    rev="0.5.0-hardened"
+    obs_hash="39eb9b178ec1",
+    seen_red="3908c8a2e848",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_mut_iii for r_modality_bound {
     modality=cases,
     subject=s_mut_iii,
     outcome=green,
-    obs_hash="21215cf3a07d",
-    rev="0.5.0-hardened"
+    obs_hash="bdcdeff0040e",
+    seen_red="d9c7dd27d8bb",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_mut_iv for r_anti_circular {
     modality=general,
     subject=s_mut_iv_and_oracle,
     outcome=green,
-    obs_hash="aba31ed29c1c",
-    rev="0.5.0-hardened"
+    obs_hash="6e8ae7250920",
+    seen_red="cd5528abd1ef",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_mut_v for r_anti_tamper {
     modality=cases,
     subject=s_mut_v,
     outcome=green,
-    obs_hash="eed22db6339f",
-    rev="0.5.0-hardened"
+    obs_hash="e66b504cce5e",
+    seen_red="65ab15cbe904",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_hist for r_historicity {
     modality=cases,
     subject=s_hist,
     outcome=green,
-    obs_hash="88cd5638eccf",
-    rev="0.5.0-hardened"
+    obs_hash="b4b2710e2e14",
+    seen_red="17b180486b8b",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_handback_unit for r_clean_handback {
     modality=cases,
     subject=s_handback,
     outcome=green,
-    obs_hash="742a34e0fe71",
-    rev="0.5.0-hardened"
+    obs_hash="6fdd6f973717",
+    seen_red="3f0b4f7ab47f",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_obs_binding for r_claim_log_binding {
     modality=cases,
     subject=s_obs_binding_core,
     outcome=green,
-    obs_hash="cb46c48b67e0",
-    rev="0.5.0-hardened"
+    obs_hash="7e7ae4727c38",
+    seen_red="a1feac344330",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_cn_jargon for r_cn_jargon_guard {
     modality=cases,
     subject=s_the_net_jargon,
     outcome=green,
-    obs_hash="8026c04996a2",
-    rev="0.5.0-hardened"
+    obs_hash="f13b163aa692",
+    seen_red="5aacfb8475f4",
+    rev="0.5.0-hardened-p2"
 }
 
 claim c_taint_vague_diff for r_taint_vague_diff {
     modality=cases,
     subject=s_taint_vague_diff,
     outcome=green,
-    obs_hash="62df3903b42d",
-    rev="0.5.0-hardened"
+    obs_hash="15498134608c",
+    seen_red="583b92993639",
+    rev="0.5.0-hardened-p2"
+}
+
+claim c_scope_binding for r_scope_binding {
+    modality=cases,
+    subject=s_scope_binding,
+    outcome=green,
+    obs_hash="e675763e44ad",
+    seen_red="8f78049cbea3",
+    rev="0.5.0-hardened-p2"
+}
+
+claim c_git_trust_anchor for r_git_trust_anchor {
+    modality=cases,
+    subject=s_git_trust_anchor,
+    outcome=green,
+    obs_hash="d6eb8104603c",
+    seen_red="2f7d47635c37",
+    rev="0.5.0-hardened-p2"
+}
+
+claim c_seen_red_dual for r_seen_red_dual {
+    modality=cases,
+    subject=s_seen_red_dual,
+    outcome=green,
+    obs_hash="a75a43d29900",
+    seen_red="067f812dbd0f",
+    rev="0.5.0-hardened-p2"
+}
+
+claim c_morphological_fuzz for r_morphological_fuzz {
+    modality=cases,
+    subject=s_morphological_fuzz,
+    outcome=green,
+    obs_hash="afb735623ab2",
+    seen_red="f5aa5b7992d2",
+    rev="0.5.0-hardened-p2"
 }
 
 # 唯一尚未关闭的真实缺口：诚实留白，绝不伪绿
@@ -219,9 +341,9 @@ claim c_gap_blind_eval for r_first_glance_blind {
 
 # --- 待委托人拍板事项 ---
 
-ask a_jargon_next "基础双语黑话表可被近义词绕过，下一步是先补形态级代码标识符拦截，还是先跑真实任务盲评再用翻车点反推受控词表？" {
+ask a_real_eval_next "内核两阶段硬伤均已补齐，下一步真实多文件盲评对照实验优先选用哪类实际业务任务？" {
     under=g_praxis,
     relation=r_first_glance_blind,
-    options="先补形态级代码标识符拦截 | 先跑真实任务第一眼盲评用翻车点反推受控词表",
-    why="涉及研发优先级与受控词表边界取舍，只能由委托人拍板"
+    options="真实多文件后端改动任务 | 真实科研数据处理与核验任务",
+    why="涉及真实盲评基准与受众领域选择，只能由委托人拍板"
 }

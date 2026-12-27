@@ -54,7 +54,7 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
         pins.insert(format!("relation:{}", r.id), sha256_hex(canon.as_bytes()));
     }
     for s in &prog.subjects {
-        let canon = format!(
+        let mut canon = format!(
             "subject|{}|kind={}|run={}|inst={}|art={}|g={}|r={}|u={}",
             s.id,
             s.kind.as_str(),
@@ -65,6 +65,12 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
             s.red.as_deref().unwrap_or(""),
             s.unreadable.as_deref().unwrap_or("")
         );
+        if !s.scope.is_empty() {
+            canon.push_str(&format!("|scope={}", s.scope.join(",")));
+        }
+        if let Some(pf) = &s.probe_fail {
+            canon.push_str(&format!("|probe_fail={pf}"));
+        }
         pins.insert(format!("subject:{}", s.id), sha256_hex(canon.as_bytes()));
         if let Some(art) = &s.artifact {
             if let Some(bytes) = artifacts.get(art) {
@@ -114,6 +120,13 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
     }
 
     pins
+}
+
+/// Compute canonical SHA-256 pins purely over in-file specification units
+/// (`tobe`, `relation`, `subject`, `situation`, `world`, `use`, `have`, `probe`),
+/// excluding on-disk `artifact:*` digests. Used by `--git-base <rev>` trust-anchor verification.
+pub fn compute_spec_pins_pure(prog: &Program) -> BTreeMap<String, String> {
+    compute_pins_pure(prog, &ArtifactMap::new())
 }
 
 /// Format a deterministic pin lockfile.

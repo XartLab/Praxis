@@ -9,7 +9,7 @@
 #   5. Full offline workspace build + tests under RUSTFLAGS="-D warnings"
 #   6. Live Agent Skill Worked Example check (`skills/praxis/SKILL.md`)
 #   7. Byte-identical determinism diff (`check`, `handback`, `praxis-core`)
-#   8. Automated kernel soundness mutation suite (8/8 clean-compiling mutants must be KILLED)
+#   8. Automated kernel soundness mutation suite (16/16 clean-compiling mutants must be KILLED)
 #
 # Usage:
 #   ./devloop.sh          # Full 8-gate release verification
@@ -159,9 +159,9 @@ import pathlib, sys
 
 root = pathlib.Path(sys.argv[1])
 # Single-point allowlist: ONLY crates/praxis-kernel/src/praxis.rs may invoke TrustedAdmission::granted_by_user,
-# and exact count must remain 3 (SpecEditBypass, UnloggedPaperGreen w/ log, UnloggedPaperGreen w/o log).
+# and exact count must remain 4 (SpecEditBypass, GitAnchorBypass, UnloggedPaperGreen w/ log, UnloggedPaperGreen w/o log).
 allowed_file = "crates/praxis-kernel/src/praxis.rs"
-expected_count = 3
+expected_count = 4
 
 hits = []
 for rs in list((root / "crates").rglob("*.rs")) + list((root / "src").rglob("*.rs")):
@@ -223,14 +223,14 @@ for target_px in "$ROOT/examples/v05/delegated_release.px" "$ROOT/examples/v05/h
 done
 echo "  OK: byte-identical determinism verified on check --json, handback --full, and praxis-core"
 
-# Gate 8: Automated kernel soundness mutation suite (8/8 mutants must compile cleanly and be KILLED).
+# Gate 8: Automated kernel soundness mutation suite (16/16 mutants must compile cleanly and be KILLED).
 if [ "$QUICK" -eq 1 ]; then
   echo "[Gate 8/8] SKIPPED due to --quick"
   echo "QUICK_SKIP: kernel-mutation-tests"
   exit 0
 fi
 
-echo "[Gate 8/8] Running 8/8 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+echo "[Gate 8/8] Running 16/16 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 mkdir -p "$MUT_STAGE"
@@ -264,6 +264,7 @@ if warm.returncode != 0:
     sys.exit(f"FAIL [Gate 8]: warm mutation build failed:\n{warm.stderr}")
 
 mutants = [
+    # --- Phase 1 Kernel Soundness Mutants (M1..M8) ---
     (
         "M1_empty_check_bypass",
         "crates/praxis-kernel/src/praxis.rs",
@@ -281,8 +282,8 @@ mutants = [
     (
         "M3_stale_obs_bypass",
         "crates/praxis-kernel/src/praxis.rs",
-        "else if rec.command_sha256 != cur_cmd_sha\n                                        || rec.artifact_sha256 != cur_art_sha",
-        "else if false && (rec.command_sha256 != cur_cmd_sha || rec.artifact_sha256 != cur_art_sha)",
+        "else if rec.command_sha256 != cur_cmd_sha\n                                        || rec.artifact_sha256 != cur_art_sha\n                                        || scope_drifted",
+        "else if false && (rec.command_sha256 != cur_cmd_sha || rec.artifact_sha256 != cur_art_sha || scope_drifted)",
         ["--test", "hardening_rattle_ssot"],
     ),
     (
@@ -314,11 +315,68 @@ mutants = [
         ["--test", "hardening_rattle_ssot"],
     ),
     (
-        "M8_the_net_bypass",
+        "M8_the_net_overclaim_bypass",
         "crates/praxis-kernel/src/render.rs",
-        "if !r.status.is_held() && !default_body.contains(&r.relation.statement) {",
-        "if false && !r.status.is_held() && !default_body.contains(&r.relation.statement) {",
+        "if lower_body.contains(&phrase.to_ascii_lowercase()) {",
+        "if false && lower_body.contains(&phrase.to_ascii_lowercase()) {",
         ["--test", "hardening_rattle_ssot"],
+    ),
+    # --- Phase 2 Kernel Soundness Mutants (M9..M16) ---
+    (
+        "M9_scope_sha256_stale_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "cur_scope_sha.is_empty() || rec.scope_sha256 != cur_scope_sha",
+        "false && (cur_scope_sha.is_empty() || rec.scope_sha256 != cur_scope_sha)",
+        ["--test", "fuzz_and_phase2"],
+    ),
+    (
+        "M10_invalid_scope_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "if let Some(err_msg) = invalid_scope_subjects.get(&subj.id) {",
+        "if let Some(err_msg) = invalid_scope_subjects.get(&subj.id).filter(|_| false) {",
+        ["--test", "fuzz_and_phase2"],
+    ),
+    (
+        "M11_git_anchor_bypass_audit_omission",
+        "crates/praxis-kernel/src/praxis.rs",
+        "if opts.git_anchor_bypass {",
+        "if false && opts.git_anchor_bypass {",
+        ["--test", "fuzz_and_phase2"],
+    ),
+    (
+        "M12_spec_pins_empty_bypass",
+        "crates/praxis-kernel/src/pin.rs",
+        "compute_pins_pure(prog, &ArtifactMap::new())",
+        "{ let _ = prog; BTreeMap::new() }",
+        ["--test", "fuzz_and_phase2"],
+    ),
+    (
+        "M13_require_seen_red_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "} else if opts.require_seen_red {",
+        "} else if false && opts.require_seen_red {",
+        ["--test", "fuzz_and_phase2"],
+    ),
+    (
+        "M14_seen_red_outcome_validation_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "|| red_rec.outcome != Outcome::Red",
+        "|| (false && red_rec.outcome != Outcome::Red)",
+        ["--test", "fuzz_and_phase2"],
+    ),
+    (
+        "M15_morphological_code_leak_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "bytes.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())",
+        "false && bytes.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())",
+        ["--test", "fuzz_and_phase2"],
+    ),
+    (
+        "M16_the_net_opening_count_bypass",
+        "crates/praxis-kernel/src/render.rs",
+        "if m != expected_held.len() || n != total_rels {",
+        "if false && (m != expected_held.len() || n != total_rels) {",
+        ["--test", "fuzz_and_phase2"],
     ),
 ]
 
@@ -360,4 +418,4 @@ for name, rel_path, old, new, test_args in mutants:
 print(f"  OK: {killed}/{len(mutants)} clean-compiling kernel soundness mutants KILLED (100%)")
 PY
 
-echo "ALL 8 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 8/8 mutants killed)."
+echo "ALL 8 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 16/16 mutants killed)."

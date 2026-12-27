@@ -16,6 +16,8 @@ use crate::ir::escape_str;
 pub enum AdmissionKind {
     /// `--allow-spec-edit` bypassed pin lock verification.
     SpecEditBypass,
+    /// `--allow-spec-edit` bypassed `--git-base <rev>` read-only trust anchor drift.
+    GitAnchorBypass,
     /// `outcome=green` claim accepted on paper without a cryptographically bound `.obs.jsonl` record.
     UnloggedPaperGreen,
     /// Explicit `allow "<term>" because "..."` jargon firewall exemption.
@@ -26,13 +28,17 @@ impl AdmissionKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SpecEditBypass => "SPEC_EDIT_BYPASS",
+            Self::GitAnchorBypass => "GIT_ANCHOR_BYPASS",
             Self::UnloggedPaperGreen => "UNLOGGED_PAPER_GREEN",
             Self::JargonExemption => "JARGON_EXEMPTION",
         }
     }
 
     pub fn is_agent_exploitable(self) -> bool {
-        matches!(self, Self::SpecEditBypass | Self::UnloggedPaperGreen)
+        matches!(
+            self,
+            Self::SpecEditBypass | Self::GitAnchorBypass | Self::UnloggedPaperGreen
+        )
     }
 }
 
@@ -117,6 +123,7 @@ pub struct VerdictAxioms {
     pub kernel_checked: bool,
     pub clean: bool,
     pub pin_status: String,
+    pub git_base_status: String,
     pub obs_log_status: String,
     pub trusted_admissions: Vec<TrustedAdmission>,
     pub assumptions: Vec<NumberedAssumption>,
@@ -130,6 +137,9 @@ pub fn format_verdict_axioms(va: &VerdictAxioms) -> String {
     lines.push(format!("kernel_checked: {}", va.kernel_checked));
     lines.push(format!("clean: {}", va.clean));
     lines.push(format!("pin_status: {}", va.pin_status));
+    if !va.git_base_status.is_empty() && va.git_base_status != "not_checked" {
+        lines.push(format!("git_base_status: {}", va.git_base_status));
+    }
     lines.push(format!("obs_log_status: {}", va.obs_log_status));
     lines.push(format!(
         "trusted_admissions_count: {}",
@@ -222,12 +232,18 @@ pub fn verdict_axioms_to_json(va: &VerdictAxioms) -> String {
             )
         })
         .collect();
+    let git_part = if va.git_base_status.is_empty() || va.git_base_status == "not_checked" {
+        String::new()
+    } else {
+        format!(",\"git_base_status\":\"{}\"", escape_str(&va.git_base_status))
+    };
     format!(
-        "{{\"kernel_version\":\"{}\",\"kernel_checked\":{},\"clean\":{},\"pin_status\":\"{}\",\"obs_log_status\":\"{}\",\"trusted_admissions\":[{}],\"assumptions\":[{}]}}",
+        "{{\"kernel_version\":\"{}\",\"kernel_checked\":{},\"clean\":{},\"pin_status\":\"{}\"{},\"obs_log_status\":\"{}\",\"trusted_admissions\":[{}],\"assumptions\":[{}]}}",
         escape_str(va.kernel_version),
         va.kernel_checked,
         va.clean,
         escape_str(&va.pin_status),
+        git_part,
         escape_str(&va.obs_log_status),
         tas.join(","),
         assumps.join(",")

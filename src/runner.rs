@@ -5,13 +5,13 @@
 //! on every log mutation so `.obs.jsonl` is guaranteed decoder-verified on disk.
 
 pub use praxis_kernel::obs::{
-    compute_record_hash, parse_and_verify_obs_jsonl, parse_record_json, record_to_json,
-    ObsChainError, ObservationRecord, GENESIS_HASH,
+    compute_record_hash, compute_scope_sha256, parse_and_verify_obs_jsonl, parse_record_json,
+    record_to_json, ObsChainError, ObservationRecord, GENESIS_HASH,
 };
 
 use crate::history::sha256_hex;
 use crate::ir::{Outcome, Program, SubjectKind};
-use crate::praxis::lean_source_contains_sorry;
+use crate::praxis::{expand_scope_files, lean_source_contains_sorry};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +33,7 @@ pub struct ReplayItem {
     pub replayed_outcome: Option<Outcome>,
     pub command_matches_spec: bool,
     pub artifact_matches_spec: bool,
+    pub scope_matches_spec: bool,
     pub outcome_matches: Option<bool>,
 }
 
@@ -200,6 +201,13 @@ pub fn observe_subject(
         }
     }
 
+    let scope_sha256 = if subj.scope.is_empty() {
+        String::new()
+    } else {
+        let files = expand_scope_files(base_dir, &subj.scope).map_err(RunnerError::Error)?;
+        compute_scope_sha256(&files)
+    };
+
     let rev = rev_override
         .map(|s| s.to_string())
         .or_else(|| {
@@ -251,6 +259,146 @@ pub fn observe_subject(
         rev,
         command_sha256,
         artifact_sha256,
+        scope_sha256,
+        exit_code,
+        outcome,
+        stdout_sha256,
+        stderr_sha256,
+        prev_hash,
+        record_hash: String::new(),
+        note,
+    };
+    rec.record_hash = compute_record_hash(&rec);
+
+    existing.push(rec.clone());
+    write_obs_log_atomic(log_path, &existing)?;
+
+    Ok(rec)
+}
+
+/// Execute a symmetric anti-vacuous failure witness (`praxis observe --witness-fail [--fail-cmd ...]`).
+///
+/// Refuses exit 0 (`Green`) and `Unreadable` (exit 126/127/spawn error) so only a genuine failing
+/// probe (`Outcome::Red`) can be appended to `.obs.jsonl` as a `seen_red` witness.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_subject_witness_fail(
+    prog: &Program,
+    subject_id: &str,
+    fail_cmd_override: Option<&str>,
+    situation_id: Option<&str>,
+    rev_override: Option<&str>,
+    base_dir: &Path,
+    cwd: &Path,
+    log_path: &Path,
+) -> Result<ObservationRecord, RunnerError> {
+    if prog.relations.is_empty() {
+        return Err(RunnerError::Error(
+            "proposition must precede tool: refuse to run 'observe --witness-fail' on a file with 0 declared relations".to_string(),
+        ));
+    }
+
+    let subj = prog
+        .subject(subject_id)
+        .ok_or_else(|| RunnerError::Error(format!("unknown subject '{subject_id}'")))?;
+
+    if let Some(sid) = situation_id {
+        if prog.situation(sid).is_none() {
+            return Err(RunnerError::Error(format!("unknown situation '{sid}'")));
+        }
+    }
+
+    let fail_cmd = fail_cmd_override
+        .or(subj.probe_fail.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RunnerError::Error(format!(
+                "subject '{}' has no 'probe_fail' declared and no --fail-cmd was provided",
+                subj.id
+            ))
+        })?;
+
+    let mut existing = if log_path.exists() {
+        read_and_verify_log(log_path)?
+    } else {
+        Vec::new()
+    };
+    let seq = existing.len();
+    let prev_hash = existing
+        .last()
+        .map(|r| r.record_hash.clone())
+        .unwrap_or_else(|| GENESIS_HASH.to_string());
+
+    let artifact_sha256 = match &subj.artifact {
+        Some(art) => {
+            let bytes = fs::read(base_dir.join(art)).map_err(|e| {
+                RunnerError::Error(format!("artifact '{art}' missing/unreadable: {e}"))
+            })?;
+            sha256_hex(&bytes)
+        }
+        None => String::new(),
+    };
+
+    let scope_sha256 = if subj.scope.is_empty() {
+        String::new()
+    } else {
+        let files = expand_scope_files(base_dir, &subj.scope).map_err(RunnerError::Error)?;
+        compute_scope_sha256(&files)
+    };
+
+    let rev = rev_override
+        .map(|s| s.to_string())
+        .or_else(|| {
+            situation_id
+                .and_then(|sid| prog.situation(sid))
+                .and_then(|s| s.rev.clone())
+        })
+        .unwrap_or_else(|| detect_git_rev(cwd));
+
+    let (exit_code, outcome, stdout_sha256, stderr_sha256, snippet) =
+        execute_shell_cmd(fail_cmd, cwd);
+
+    match outcome {
+        Outcome::Red => {}
+        Outcome::Green => {
+            return Err(RunnerError::Error(format!(
+                "witness-fail rejected for subject '{}': failure probe exited 0 (Green) — vacuous probe cannot witness seen_red",
+                subj.id
+            )));
+        }
+        Outcome::Unreadable => {
+            return Err(RunnerError::Error(format!(
+                "witness-fail rejected for subject '{}': failure probe was Unreadable (exit_code={exit_code}, '{snippet}') — broken command cannot witness seen_red",
+                subj.id
+            )));
+        }
+    }
+
+    let timestamp_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let note = if snippet.is_empty() {
+        "witness-fail: exited non-zero".to_string()
+    } else {
+        format!("witness-fail: {snippet}")
+    };
+
+    let mut rec = ObservationRecord {
+        seq,
+        timestamp_s,
+        subject_id: subj.id.clone(),
+        subject_kind: subj.kind.as_str().to_string(),
+        instrument: subj
+            .instrument
+            .clone()
+            .unwrap_or_else(|| "shell".to_string()),
+        situation_id: situation_id.unwrap_or("").to_string(),
+        rev,
+        command_sha256: sha256_hex(fail_cmd.as_bytes()),
+        artifact_sha256,
+        scope_sha256,
         exit_code,
         outcome,
         stdout_sha256,
@@ -286,7 +434,18 @@ pub fn replay_log(
             )));
         };
         let cur_cmd_hash = sha256_hex(subj.run.as_deref().unwrap_or("").as_bytes());
-        let command_matches_spec = cur_cmd_hash == r.command_sha256;
+        let cur_probe_fail_hash = subj
+            .probe_fail
+            .as_deref()
+            .map(|p| sha256_hex(p.as_bytes()));
+        let is_probe_fail_rec = cur_probe_fail_hash
+            .as_deref()
+            .map(|h| h == r.command_sha256)
+            .unwrap_or(false);
+        let is_adhoc_witness =
+            cur_probe_fail_hash.is_none() && r.outcome == Outcome::Red && r.note.starts_with("witness-fail:");
+        let command_matches_spec =
+            cur_cmd_hash == r.command_sha256 || is_probe_fail_rec || is_adhoc_witness;
 
         let cur_art_hash = match &subj.artifact {
             Some(art) => fs::read(base_dir.join(art))
@@ -296,8 +455,24 @@ pub fn replay_log(
         };
         let artifact_matches_spec = cur_art_hash == r.artifact_sha256;
 
+        let cur_scope_hash = if subj.scope.is_empty() {
+            String::new()
+        } else {
+            expand_scope_files(base_dir, &subj.scope)
+                .map(|f| compute_scope_sha256(&f))
+                .unwrap_or_default()
+        };
+        let scope_matches_spec = cur_scope_hash == r.scope_sha256
+            || (r.outcome == Outcome::Red
+                && cur_cmd_hash == r.command_sha256
+                && !subj.scope.is_empty());
+
         let (replayed_outcome, outcome_matches) = if exec_verify {
-            let cmd = subj.run.as_deref().unwrap_or("");
+            let cmd = if is_probe_fail_rec {
+                subj.probe_fail.as_deref().unwrap_or("")
+            } else {
+                subj.run.as_deref().unwrap_or("")
+            };
             let (_, out, _, _, _) = if cmd.trim().is_empty() {
                 (
                     -1,
@@ -321,6 +496,7 @@ pub fn replay_log(
             replayed_outcome,
             command_matches_spec,
             artifact_matches_spec,
+            scope_matches_spec,
             outcome_matches,
         });
     }

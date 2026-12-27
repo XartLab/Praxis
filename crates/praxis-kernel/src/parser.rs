@@ -1009,6 +1009,8 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 let run = take_opt_str_rich(&mut fields, "run", &ctx, line)?;
                 let instrument = take_opt_str_rich(&mut fields, "instrument", &ctx, line)?;
                 let artifact = take_opt_str_rich(&mut fields, "artifact", &ctx, line)?;
+                let scope = take_opt_list_rich(&mut fields, "scope");
+                let probe_fail = take_opt_str_rich(&mut fields, "probe_fail", &ctx, line)?;
                 let green = take_opt_str_rich(&mut fields, "green", &ctx, line)?;
                 let red = take_opt_str_rich(&mut fields, "red", &ctx, line)?;
                 let unreadable = take_opt_str_rich(&mut fields, "unreadable", &ctx, line)?;
@@ -1020,6 +1022,8 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     run,
                     instrument,
                     artifact,
+                    scope,
+                    probe_fail,
                     green,
                     red,
                     unreadable,
@@ -1118,6 +1122,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 };
                 let rev = take_opt_str_rich(&mut fields, "rev", &ctx, line)?;
                 let seen_green = take_opt_str_rich(&mut fields, "seen_green", &ctx, line)?;
+                let seen_red = take_opt_str_rich(&mut fields, "seen_red", &ctx, line)?;
                 let obs_hash = take_opt_str_rich(&mut fields, "obs_hash", &ctx, line)?;
                 let detail = take_opt_str_rich(&mut fields, "detail", &ctx, line)?;
                 let use_name = take_opt_str_rich(&mut fields, "use", &ctx, line)?;
@@ -1138,6 +1143,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     outcome,
                     rev,
                     seen_green,
+                    seen_red,
                     obs_hash,
                     detail,
                     use_name,

@@ -13,14 +13,14 @@
 //! - P6/M3: Bilingual EN+ZH jargon firewall
 
 use crate::eval::{eval_use, EvalStatus, UseEval};
-use crate::gate::{admit_program, GateReport};
+use crate::gate::{admit_program, downstream_dependents, GateReport};
 use crate::history::{sha256_hex, ResolvedHistory};
 use crate::inquire::{inquire_adaptive, PlanNode, Strategy};
 use crate::ir::{
-    BrokeEvent, Claim, ClaimVerdict, Determinacy, Modality, Outcome, Program, Relation, Subject,
-    SubjectKind,
+    escape_str, BrokeEvent, Claim, ClaimVerdict, Determinacy, Modality, Outcome, Program, Relation,
+    Subject, SubjectKind,
 };
-use crate::obs::ObservationRecord;
+use crate::obs::{compute_scope_sha256, ObservationRecord};
 use crate::pin::ArtifactMap;
 use crate::trust::{
     AdmissionKind, AssumptionGroup, NumberedAssumption, TrustedAdmission, VerdictAxioms,
@@ -34,14 +34,24 @@ pub struct VerifyOptions {
     pub artifacts: ArtifactMap,
     /// Pre-recorded I/O errors encountered by the host while reading declared artifacts.
     pub missing_artifacts: BTreeMap<String, String>,
+    /// Pre-loaded deterministic `(rel_path -> bytes)` snapshots for every `subject.scope` declaration.
+    pub scope_snapshots: BTreeMap<String, ArtifactMap>,
+    /// Pre-recorded scope expansion errors (path traversal `..`, missing file, empty glob).
+    pub scope_errors: BTreeMap<String, String>,
     /// Optional cryptographically verified observation log records.
     pub obs_log: Option<Vec<ObservationRecord>>,
     /// If true, every subject-bound supporting claim MUST match a fresh `.obs.jsonl` record.
     pub require_obs_log: bool,
+    /// If true, every executable subject's `outcome=green` claim MUST bind a valid `seen_red` witness.
+    pub require_seen_red: bool,
     /// If true, pin verification was bypassed via `--allow-spec-edit` (records `TrustedAdmission` -> `clean = false`).
     pub allow_spec_edit: bool,
+    /// If true, `--git-base <rev>` drift was bypassed via `--allow-spec-edit` (records `GitAnchorBypass` -> `clean = false`).
+    pub git_anchor_bypass: bool,
     /// Human-readable pin check status for `.verdict.axioms` reporting.
     pub pin_status: String,
+    /// Human-readable `--git-base` trust anchor status for `.verdict.axioms` reporting.
+    pub git_base_status: String,
     /// Human-readable observation log status for `.verdict.axioms` reporting.
     pub obs_log_status: String,
 }
@@ -217,6 +227,7 @@ pub struct PraxisReport {
     pub numbered_assumptions: Vec<NumberedAssumption>,
     pub gate_report: GateReport,
     pub pin_status: String,
+    pub git_base_status: String,
     pub obs_log_status: String,
 }
 
@@ -238,6 +249,11 @@ impl PraxisReport {
                 "not_checked".to_string()
             } else {
                 self.pin_status.clone()
+            },
+            git_base_status: if self.git_base_status.is_empty() {
+                "not_checked".to_string()
+            } else {
+                self.git_base_status.clone()
             },
             obs_log_status: if self.obs_log_status.is_empty() {
                 "none".to_string()
@@ -375,7 +391,175 @@ fn contains_jargon_token_en(haystack_lower: &str, term_lower: &str) -> bool {
     false
 }
 
-/// Scan human-facing text against both EN and ZH jargon denylists (respecting `allow` exemptions).
+const CODE_FILE_EXTENSIONS: &[&str] = &[
+    ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".cpp", ".cc", ".c", ".h", ".hpp",
+    ".px", ".jsonl", ".toml", ".yaml", ".yml", ".json", ".sh", ".lean", ".sql",
+];
+
+const CODE_PATH_PREFIXES: &[&str] = &[
+    "src/", "crates/", "tests/", "scripts/", "lib/", "pkg/", "cmd/", "./", "../",
+];
+
+fn is_cli_flag_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'-' || bytes[1] != b'-' {
+        return false;
+    }
+    if !bytes[2].is_ascii_lowercase() {
+        return false;
+    }
+    bytes[2..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && bytes[2..].iter().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_internal_error_code_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'E' || bytes[1] != b'_' {
+        return false;
+    }
+    bytes[2..]
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        && bytes[2..].iter().any(|b| b.is_ascii_uppercase())
+}
+
+fn is_namespace_or_code_path_token(tok: &str) -> bool {
+    if let Some((lhs, rhs)) = tok.split_once("::") {
+        if !lhs.is_empty()
+            && !rhs.is_empty()
+            && lhs
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+            && rhs
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+        {
+            return true;
+        }
+    }
+    let lower = tok.to_ascii_lowercase();
+    for ext in CODE_FILE_EXTENSIONS {
+        if lower.ends_with(ext) && lower.len() > ext.len() {
+            let stem = &lower[..lower.len() - ext.len()];
+            if stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.'))
+                && stem.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                return true;
+            }
+        }
+    }
+    for pref in CODE_PATH_PREFIXES {
+        if lower.starts_with(pref) && lower.len() > pref.len() {
+            let rest = &lower[pref.len()..];
+            if rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.'))
+                && rest.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_snake_case_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_lowercase() || !tok.contains('_') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = tok.split('_').collect();
+    parts.len() >= 2 && parts.iter().all(|p| !p.is_empty())
+}
+
+fn is_camel_or_pascal_case_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    // At least one internal lower->Upper transition (`camelCase` or `PascalCase`).
+    // Ordinary capitalized words (`Praxis`, `Lean`, `Rust`) and acronyms (`PX`, `HTTP`) do NOT match.
+    bytes.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+}
+
+fn split_morphological_tokens(text: &str) -> Vec<&str> {
+    let is_delim = |c: char| -> bool {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | '"'
+                    | '\''
+                    | ';'
+                    | '!'
+                    | '?'
+                    | '|'
+                    | '`'
+                    | '='
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '、'
+                    | '！'
+                    | '？'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '《'
+                    | '》'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '—'
+            )
+            // Also split around CJK characters so ASCII code tokens embedded inside Chinese text
+            // (e.g. `修改obs_hash字段` or `调用HonestTier分类`) are cleanly isolated!
+            || (!c.is_ascii())
+    };
+    let mut out = Vec::new();
+    for raw in text.split(is_delim) {
+        let trimmed = raw.trim_end_matches(|c: char| matches!(c, '.' | ':' | '-'));
+        let trimmed = if trimmed.starts_with("--") {
+            trimmed
+        } else {
+            trimmed.trim_start_matches(|c: char| matches!(c, ':' | '-'))
+        };
+        if !trimmed.is_empty() {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+/// Scan human-facing text against EN+ZH jargon denylists AND 5-category ASD-STE100
+/// morphological code-leak detectors (respecting `allow` exemptions).
 pub fn scan_jargon(
     text: &str,
     line: usize,
@@ -383,12 +567,13 @@ pub fn scan_jargon(
     allowed_lower: &BTreeSet<String>,
     out: &mut Vec<JargonLeak>,
 ) {
+    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
     let lower = text.to_ascii_lowercase();
     for &term in JARGON_DENYLIST_EN {
         if allowed_lower.contains(term) {
             continue;
         }
-        if contains_jargon_token_en(&lower, term) {
+        if contains_jargon_token_en(&lower, term) && seen_lower.insert(term.to_string()) {
             out.push(JargonLeak {
                 line,
                 entity: entity.to_string(),
@@ -397,24 +582,43 @@ pub fn scan_jargon(
             });
         }
     }
-    // Check ZH terms (longest first in list; avoid reporting a shorter substring already covered by a longer match
-    // at the same position unless the shorter term itself is not exempted).
+    // Check ZH terms (longest first in list; avoid reporting a shorter substring already covered by a longer match).
     let mut matched_zh: Vec<&str> = Vec::new();
     for &term in JARGON_DENYLIST_ZH {
         if allowed_lower.contains(term) {
             continue;
         }
-        // If an allowed longer term covers this shorter term in `text`, skip? Only if exact term is allowed;
-        // if an already-matched longer term contains this shorter term, don't emit duplicate noise.
         if matched_zh.iter().any(|longer| longer.contains(term)) {
             continue;
         }
-        if text.contains(term) {
+        if text.contains(term) && seen_lower.insert(term.to_string()) {
             matched_zh.push(term);
             out.push(JargonLeak {
                 line,
                 entity: entity.to_string(),
                 term: term.to_string(),
+                excerpt: text.to_string(),
+            });
+        }
+    }
+    // Check 5 ASD-STE100 morphological code-leak categories:
+    // (1) --cli-flag, (2) E_* internal error codes, (3) :: namespace / code file paths & extensions,
+    // (4) snake_case identifiers, (5) camelCase / PascalCase compound code identifiers.
+    for tok in split_morphological_tokens(text) {
+        let tok_lower = tok.to_ascii_lowercase();
+        if allowed_lower.contains(&tok_lower) {
+            continue;
+        }
+        let is_code_leak = is_cli_flag_token(tok)
+            || is_internal_error_code_token(tok)
+            || is_namespace_or_code_path_token(tok)
+            || is_snake_case_token(tok)
+            || is_camel_or_pascal_case_token(tok);
+        if is_code_leak && seen_lower.insert(tok_lower) {
+            out.push(JargonLeak {
+                line,
+                entity: entity.to_string(),
+                term: tok.to_string(),
                 excerpt: text.to_string(),
             });
         }
@@ -572,6 +776,30 @@ pub fn verify_praxis_pure(
         });
     }
 
+    // Record Git base trust-anchor bypass as an explicit TrustedAdmission (forces clean = false).
+    if opts.git_anchor_bypass {
+        let ta = TrustedAdmission::granted_by_user(
+            AdmissionKind::GitAnchorBypass,
+            "git-base".to_string(),
+            format!(
+                "caller bypassed read-only Git trust anchor ({}) via --allow-spec-edit",
+                opts.git_base_status
+            ),
+        );
+        trusted_admissions.push(ta);
+        numbered_assumptions.push(NumberedAssumption {
+            id: ac.next_id(AssumptionGroup::TrustedAdmission),
+            group: AssumptionGroup::TrustedAdmission,
+            category: "TRUSTED_ADMISSION_GIT_ANCHOR_BYPASS",
+            entity: "git-base".to_string(),
+            summary: "read-only Git base spec anchor bypassed via --allow-spec-edit".to_string(),
+            evidence_basis: "explicit user CLI flag over git-base drift".to_string(),
+            affected_relations: prog.relations.iter().map(|r| r.id.clone()).collect(),
+            breakable_by: "unauthorized edits to pinned spec compared against Git base ref".to_string(),
+            agent_exploitable: true,
+        });
+    }
+
     // 1. P1: Proposition before Tool.
     if prog.relations.is_empty() && (!prog.subjects.is_empty() || !prog.claims.is_empty()) {
         hard_violations.push(HardViolation {
@@ -696,9 +924,10 @@ pub fn verify_praxis_pure(
         }
     }
 
-    // Inspect subjects & pre-loaded artifacts (zero filesystem I/O!).
+    // Inspect subjects & pre-loaded artifacts/scopes (zero filesystem I/O!).
     let mut lean_sorry_subjects: BTreeSet<String> = BTreeSet::new();
     let mut missing_artifact_subjects: BTreeMap<String, String> = BTreeMap::new();
+    let mut invalid_scope_subjects: BTreeMap<String, String> = BTreeMap::new();
     for s in &prog.subjects {
         let affected = rels_by_subject
             .get(s.id.as_str())
@@ -776,6 +1005,30 @@ pub fn verify_praxis_pure(
                     && lean_source_contains_sorry(&text)
                 {
                     lean_sorry_subjects.insert(s.id.clone());
+                }
+            }
+        }
+        if !s.scope.is_empty() {
+            for pat in &s.scope {
+                let p = pat.trim();
+                let escapes = p.is_empty()
+                    || p.starts_with('/')
+                    || p.starts_with('\\')
+                    || p.split(['/', '\\']).any(|seg| seg == "..");
+                if escapes {
+                    invalid_scope_subjects.insert(
+                        s.id.clone(),
+                        format!(
+                            "scope pattern '{}' is invalid (must be a non-empty workspace-relative path without '..')",
+                            pat
+                        ),
+                    );
+                    break;
+                }
+            }
+            if !invalid_scope_subjects.contains_key(&s.id) {
+                if let Some(err_msg) = opts.scope_errors.get(&s.id) {
+                    invalid_scope_subjects.insert(s.id.clone(), err_msg.clone());
                 }
             }
         }
@@ -1003,6 +1256,15 @@ pub fn verify_praxis_pure(
                     });
                     claim_ok = false;
                 }
+                if let Some(err_msg) = invalid_scope_subjects.get(&subj.id) {
+                    hard_violations.push(HardViolation {
+                        code: "E_INVALID_SCOPE",
+                        line: c.line,
+                        entity: c.id.clone(),
+                        message: format!("subject '{}': {}", subj.id, err_msg),
+                    });
+                    claim_ok = false;
+                }
                 if lean_sorry_subjects.contains(&subj.id) && c.modality == Modality::Necessary {
                     hard_violations.push(HardViolation {
                         code: "E_LEAN_SORRY",
@@ -1039,17 +1301,34 @@ pub fn verify_praxis_pure(
                 claim_ok = false;
             }
 
-            // M2: Cryptographic `claim ↔ .obs.jsonl` binding & live freshness verification.
+            // M2 + P2-1: Cryptographic `claim ↔ .obs.jsonl` binding & live command/artifact/scope freshness verification.
+            let cur_cmd_sha = sha256_hex(subj.run.as_deref().unwrap_or("").as_bytes());
+            let cur_art_sha = match &subj.artifact {
+                Some(art) => opts
+                    .artifacts
+                    .get(art)
+                    .map(|b| sha256_hex(b))
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            let cur_scope_sha = if subj.scope.is_empty() {
+                String::new()
+            } else {
+                opts.scope_snapshots
+                    .get(&subj.id)
+                    .filter(|m| !m.is_empty())
+                    .map(compute_scope_sha256)
+                    .unwrap_or_default()
+            };
+
             if c.verdict.is_supporting() {
                 if let Some(claimed_outcome) = c.outcome {
-                    let cur_cmd_sha = sha256_hex(subj.run.as_deref().unwrap_or("").as_bytes());
-                    let cur_art_sha = match &subj.artifact {
-                        Some(art) => opts
-                            .artifacts
-                            .get(art)
-                            .map(|b| sha256_hex(b))
-                            .unwrap_or_default(),
-                        None => String::new(),
+                    let check_scope_drifted = |rec: &ObservationRecord| -> bool {
+                        if subj.scope.is_empty() {
+                            !rec.scope_sha256.is_empty()
+                        } else {
+                            cur_scope_sha.is_empty() || rec.scope_sha256 != cur_scope_sha
+                        }
                     };
 
                     if let Some(ref prefix) = c.obs_hash {
@@ -1088,6 +1367,7 @@ pub fn verify_praxis_pure(
                                         (Some(cs), rs) if !rs.is_empty() => cs == rs,
                                         _ => true,
                                     };
+                                    let scope_drifted = check_scope_drifted(rec);
                                     if rec.subject_id != subj.id
                                         || rec.outcome != claimed_outcome
                                         || !sit_ok
@@ -1110,14 +1390,20 @@ pub fn verify_praxis_pure(
                                         claim_ok = false;
                                     } else if rec.command_sha256 != cur_cmd_sha
                                         || rec.artifact_sha256 != cur_art_sha
+                                        || scope_drifted
                                     {
+                                        let reason = if scope_drifted {
+                                            "scoped source files (scope_sha256)"
+                                        } else {
+                                            "command_sha256 or artifact_sha256"
+                                        };
                                         hard_violations.push(HardViolation {
                                             code: "E_STALE_OBSERVATION",
                                             line: c.line,
                                             entity: c.id.clone(),
                                             message: format!(
-                                                "claim '{}' obs_hash='{}' is stale: current command_sha256 or artifact_sha256 drifted from log record #{}",
-                                                c.id, prefix, rec.seq
+                                                "claim '{}' obs_hash='{}' is stale: current {} drifted from log record #{}",
+                                                c.id, prefix, reason, rec.seq
                                             ),
                                         });
                                         taint_sources
@@ -1152,16 +1438,23 @@ pub fn verify_praxis_pure(
                         });
                         match matched {
                             Some(rec) => {
+                                let scope_drifted = check_scope_drifted(rec);
                                 if rec.command_sha256 != cur_cmd_sha
                                     || rec.artifact_sha256 != cur_art_sha
+                                    || scope_drifted
                                 {
+                                    let reason = if scope_drifted {
+                                        "scope_sha256"
+                                    } else {
+                                        "command_sha256 or artifact_sha256"
+                                    };
                                     hard_violations.push(HardViolation {
                                         code: "E_STALE_OBSERVATION",
                                         line: c.line,
                                         entity: c.id.clone(),
                                         message: format!(
-                                            "claim '{}' matched log record #{} on subject '{}' but command_sha256 or artifact_sha256 drifted (re-run praxis observe)",
-                                            c.id, rec.seq, subj.id
+                                            "claim '{}' matched log record #{} on subject '{}' but {} drifted (re-run praxis observe)",
+                                            c.id, rec.seq, subj.id, reason
                                         ),
                                     });
                                     taint_sources
@@ -1249,6 +1542,144 @@ pub fn verify_praxis_pure(
                             agent_exploitable: true,
                         });
                     }
+                }
+            }
+
+            // P2-3: Symmetric anti-vacuous test gate (`seen_red` witness for executable `outcome=green` claims).
+            if c.verdict.is_supporting()
+                && c.outcome == Some(Outcome::Green)
+                && subj.run.as_deref().map(|r| !is_noop_command(r)).unwrap_or(false)
+            {
+                if let Some(ref red_prefix) = c.seen_red {
+                    let rp = red_prefix.trim().to_ascii_lowercase();
+                    if rp.len() < 8 || !rp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        hard_violations.push(HardViolation {
+                            code: "E_NO_SEEN_RED",
+                            line: c.line,
+                            entity: c.id.clone(),
+                            message: format!(
+                                "claim '{}' has malformed seen_red '{}' (requires >= 8 hex chars)",
+                                c.id, red_prefix
+                            ),
+                        });
+                        claim_ok = false;
+                    } else if let Some(records) = &opts.obs_log {
+                        let matched_red = records
+                            .iter()
+                            .rev()
+                            .find(|r| r.record_hash.starts_with(&rp));
+                        match matched_red {
+                            None => {
+                                hard_violations.push(HardViolation {
+                                    code: "E_NO_SEEN_RED",
+                                    line: c.line,
+                                    entity: c.id.clone(),
+                                    message: format!(
+                                        "claim '{}' cites seen_red='{}' which does not exist in verified observation log",
+                                        c.id, red_prefix
+                                    ),
+                                });
+                                claim_ok = false;
+                            }
+                            Some(red_rec) => {
+                                let probe_fail_sha = subj
+                                    .probe_fail
+                                    .as_deref()
+                                    .map(|p| sha256_hex(p.as_bytes()));
+                                let cmd_matches_probe = probe_fail_sha
+                                    .as_deref()
+                                    .map(|h| red_rec.command_sha256 == h)
+                                    .unwrap_or(false);
+                                let cmd_matches_run = red_rec.command_sha256 == cur_cmd_sha;
+                                let is_adhoc_witness = probe_fail_sha.is_none()
+                                    && red_rec.note.starts_with("witness-fail:");
+
+                                let valid_cmd =
+                                    cmd_matches_probe || cmd_matches_run || is_adhoc_witness;
+                                // If bound to a declared `probe_fail` or ad-hoc `--witness-fail` on current tree,
+                                // require scope/artifact freshness so edited code requires re-witnessing.
+                                let fresh_for_probe = if cmd_matches_probe || is_adhoc_witness {
+                                    let scope_ok = if subj.scope.is_empty() {
+                                        red_rec.scope_sha256.is_empty()
+                                    } else {
+                                        !cur_scope_sha.is_empty()
+                                            && red_rec.scope_sha256 == cur_scope_sha
+                                    };
+                                    scope_ok && red_rec.artifact_sha256 == cur_art_sha
+                                } else {
+                                    // TDD red-then-green on `subj.run`: prior broken code had a different scope hash.
+                                    red_rec.artifact_sha256 == cur_art_sha || !subj.scope.is_empty()
+                                };
+
+                                if red_rec.subject_id != subj.id
+                                    || red_rec.outcome != Outcome::Red
+                                    || !valid_cmd
+                                    || !fresh_for_probe
+                                {
+                                    hard_violations.push(HardViolation {
+                                        code: "E_NO_SEEN_RED",
+                                        line: c.line,
+                                        entity: c.id.clone(),
+                                        message: format!(
+                                            "claim '{}' seen_red='{}' is invalid or stale for subject '{}' (log record #{}: subject={}, outcome={})",
+                                            c.id,
+                                            red_prefix,
+                                            subj.id,
+                                            red_rec.seq,
+                                            red_rec.subject_id,
+                                            red_rec.outcome.as_str()
+                                        ),
+                                    });
+                                    claim_ok = false;
+                                } else {
+                                    for a in &mut numbered_assumptions {
+                                        if a.category == "SHELL_CORRESPONDENCE"
+                                            && a.entity == subj.id
+                                        {
+                                            a.evidence_basis = "SHA-256 command fingerprint + exit code + verified seen_red dual witness".to_string();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        hard_violations.push(HardViolation {
+                            code: "E_NO_SEEN_RED",
+                            line: c.line,
+                            entity: c.id.clone(),
+                            message: format!(
+                                "claim '{}' declares seen_red='{}' but no .obs.jsonl log was provided",
+                                c.id, red_prefix
+                            ),
+                        });
+                        claim_ok = false;
+                    }
+                } else if opts.require_seen_red {
+                    hard_violations.push(HardViolation {
+                        code: "E_NO_SEEN_RED",
+                        line: c.line,
+                        entity: c.id.clone(),
+                        message: format!(
+                            "anti-vacuous gate: green claim '{}' on executable subject '{}' requires a verified 'seen_red' failure witness (--require-seen-red enforced)",
+                            c.id, subj.id
+                        ),
+                    });
+                    claim_ok = false;
+                } else {
+                    numbered_assumptions.push(NumberedAssumption {
+                        id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+                        group: AssumptionGroup::ArtifactOrCommand,
+                        category: "NO_SEEN_RED_WITNESS",
+                        entity: c.id.clone(),
+                        summary: format!(
+                            "green claim '{}' on subject '{}' has no paired seen_red failure witness",
+                            c.id, subj.id
+                        ),
+                        evidence_basis: "green observation only (test sensitivity to faults unproved)".to_string(),
+                        affected_relations: vec![c.relation.clone()],
+                        breakable_by: "vacuous or tautological test that always exits 0 even when code is broken".to_string(),
+                        agent_exploitable: true,
+                    });
                 }
             }
 
@@ -1826,6 +2257,7 @@ pub fn verify_praxis_pure(
         gate_report,
         pin_status: opts.pin_status.clone(),
         obs_log_status: opts.obs_log_status.clone(),
+        git_base_status: opts.git_base_status.clone(),
     }
 }
 
@@ -1885,4 +2317,216 @@ fn make_held(fresh: &[&Claim], ever_broke: bool) -> RelationStatus {
         claim_ids,
         ever_broke,
     }
+}
+
+/// One relation entry in a pre-edit file contract report (`praxis contract --file <path>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractRelation {
+    pub relation_id: String,
+    pub under_tobe: String,
+    pub claim_text: String,
+    pub status_tag: String,
+    pub honest_tier: String,
+    pub subject_ids: Vec<String>,
+    pub downstream_relations: Vec<String>,
+}
+
+/// Pre-edit contract report showing all subjects, relations, blast radius, and commands covering a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractReport {
+    pub target_file: String,
+    pub matched_subjects: Vec<String>,
+    pub relations: Vec<ContractRelation>,
+    pub run_commands: Vec<(String, String)>,
+}
+
+fn normalize_contract_path(p: &str) -> String {
+    let mut s = p.trim().replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+/// Pure zero-I/O pre-edit contract query (`praxis contract <file.px> --file <path>`).
+///
+/// Matches `target_file` against each subject's expanded `scope` file list (`subject_files`),
+/// declared `artifact`, or literal `scope` entries, then returns every governed relation,
+/// its transitive downstream `depends` blast radius, and exact observation commands.
+pub fn contract_for_file(
+    prog: &Program,
+    report: &PraxisReport,
+    target_file: &str,
+    subject_files: &BTreeMap<String, Vec<String>>,
+) -> ContractReport {
+    let norm_target = normalize_contract_path(target_file);
+    let mut matched_subjects = Vec::new();
+    let mut matched_set = BTreeSet::new();
+    let mut run_commands = Vec::new();
+
+    for s in &prog.subjects {
+        let mut hit = false;
+        if let Some(files) = subject_files.get(&s.id) {
+            if files
+                .iter()
+                .any(|f| normalize_contract_path(f) == norm_target)
+            {
+                hit = true;
+            }
+        }
+        if !hit {
+            if let Some(art) = &s.artifact {
+                if normalize_contract_path(art) == norm_target {
+                    hit = true;
+                }
+            }
+        }
+        if !hit {
+            if s.scope
+                .iter()
+                .any(|pat| normalize_contract_path(pat) == norm_target)
+            {
+                hit = true;
+            }
+        }
+        if hit && matched_set.insert(s.id.clone()) {
+            matched_subjects.push(s.id.clone());
+            if let Some(cmd) = &s.run {
+                run_commands.push((s.id.clone(), cmd.clone()));
+            }
+        }
+    }
+
+    let mut relations = Vec::new();
+    for re in &report.relations {
+        let mut rel_subjects = Vec::new();
+        for c in &re.active_claims {
+            if let Some(sid) = &c.subject {
+                if matched_set.contains(sid) && !rel_subjects.contains(sid) {
+                    rel_subjects.push(sid.clone());
+                }
+            }
+        }
+        if !rel_subjects.is_empty() {
+            let downstream = downstream_dependents(prog, &re.relation.id);
+            let status_tag = match &re.status {
+                RelationStatus::Held { .. } => "HELD",
+                RelationStatus::Broken { .. } => "BROKEN",
+                RelationStatus::Violated { .. } => "VIOLATED",
+                RelationStatus::Conflict { .. } => "CONFLICT",
+                RelationStatus::Blocked { .. } => "BLOCKED",
+                RelationStatus::VagueUndecided { .. } => "VAGUE_UNDECIDED",
+                RelationStatus::NeedsReread { .. } => "NEEDS_REREAD",
+                RelationStatus::SorryOrHole { .. } => "SORRY_OR_HOLE",
+                RelationStatus::Unheld => "UNHELD",
+            };
+            relations.push(ContractRelation {
+                relation_id: re.relation.id.clone(),
+                under_tobe: re.relation.under.clone(),
+                claim_text: re.relation.statement.clone(),
+                status_tag: status_tag.to_string(),
+                honest_tier: re.honest_tier.as_str().to_string(),
+                subject_ids: rel_subjects,
+                downstream_relations: downstream,
+            });
+        }
+    }
+
+    ContractReport {
+        target_file: norm_target,
+        matched_subjects,
+        relations,
+        run_commands,
+    }
+}
+
+pub fn contract_to_text(rep: &ContractReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("CONTRACT FOR FILE: {}", rep.target_file));
+    if rep.matched_subjects.is_empty() {
+        lines.push("  (no declared subject covers this file via scope or artifact)".to_string());
+        return lines.join("\n");
+    }
+    lines.push(format!(
+        "  Matched subjects ({}): {}",
+        rep.matched_subjects.len(),
+        rep.matched_subjects.join(", ")
+    ));
+    lines.push(format!("  Governed relations ({}):", rep.relations.len()));
+    for r in &rep.relations {
+        let down = if r.downstream_relations.is_empty() {
+            String::new()
+        } else {
+            format!(" | downstream: {}", r.downstream_relations.join(", "))
+        };
+        lines.push(format!(
+            "    - {} [{} | {}] (under {}, subjects: {}){}: {}",
+            r.relation_id,
+            r.status_tag,
+            r.honest_tier,
+            r.under_tobe,
+            r.subject_ids.join(","),
+            down,
+            r.claim_text
+        ));
+    }
+    if !rep.run_commands.is_empty() {
+        lines.push("  Re-observe commands after editing:".to_string());
+        for (sid, cmd) in &rep.run_commands {
+            lines.push(format!("    - {sid}: {cmd}"));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn contract_to_json(rep: &ContractReport) -> String {
+    let subjects_j: Vec<String> = rep
+        .matched_subjects
+        .iter()
+        .map(|s| format!("\"{}\"", escape_str(s)))
+        .collect();
+    let rels_j: Vec<String> = rep
+        .relations
+        .iter()
+        .map(|r| {
+            let sids: Vec<String> = r
+                .subject_ids
+                .iter()
+                .map(|s| format!("\"{}\"", escape_str(s)))
+                .collect();
+            let down: Vec<String> = r
+                .downstream_relations
+                .iter()
+                .map(|s| format!("\"{}\"", escape_str(s)))
+                .collect();
+            format!(
+                "{{\"relation_id\":\"{}\",\"under_tobe\":\"{}\",\"claim_text\":\"{}\",\"status\":\"{}\",\"honest_tier\":\"{}\",\"subjects\":[{}],\"downstream_relations\":[{}]}}",
+                escape_str(&r.relation_id),
+                escape_str(&r.under_tobe),
+                escape_str(&r.claim_text),
+                escape_str(&r.status_tag),
+                escape_str(&r.honest_tier),
+                sids.join(","),
+                down.join(",")
+            )
+        })
+        .collect();
+    let cmds_j: Vec<String> = rep
+        .run_commands
+        .iter()
+        .map(|(sid, cmd)| {
+            format!(
+                "{{\"subject\":\"{}\",\"run\":\"{}\"}}",
+                escape_str(sid),
+                escape_str(cmd)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"target_file\":\"{}\",\"matched_subjects\":[{}],\"relations\":[{}],\"run_commands\":[{}]}}",
+        escape_str(&rep.target_file),
+        subjects_j.join(","),
+        rels_j.join(","),
+        cmds_j.join(",")
+    )
 }

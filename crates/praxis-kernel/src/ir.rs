@@ -31,7 +31,17 @@ impl Rational {
         if den == 0 {
             return Err("rational denominator cannot be zero".to_string());
         }
-        let (mut n, mut d) = if den < 0 { (-num, -den) } else { (num, den) };
+        let (mut n, mut d) = if den < 0 {
+            let nn = num
+                .checked_neg()
+                .ok_or_else(|| "rational numerator overflow".to_string())?;
+            let nd = den
+                .checked_neg()
+                .ok_or_else(|| "rational denominator overflow".to_string())?;
+            (nn, nd)
+        } else {
+            (num, den)
+        };
         if n == 0 {
             return Ok(Self { num: 0, den: 1 });
         }
@@ -360,6 +370,8 @@ pub struct Subject {
     pub run: Option<String>,
     pub instrument: Option<String>,
     pub artifact: Option<String>,
+    pub scope: Vec<String>,
+    pub probe_fail: Option<String>,
     pub green: Option<String>,
     pub red: Option<String>,
     pub unreadable: Option<String>,
@@ -531,6 +543,7 @@ pub struct Claim {
     pub outcome: Option<Outcome>,
     pub rev: Option<String>,
     pub seen_green: Option<String>,
+    pub seen_red: Option<String>,
     pub obs_hash: Option<String>,
     pub detail: Option<String>,
     pub use_name: Option<String>,

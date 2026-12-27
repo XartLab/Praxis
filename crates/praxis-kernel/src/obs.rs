@@ -24,6 +24,7 @@ pub struct ObservationRecord {
     pub rev: String,
     pub command_sha256: String,
     pub artifact_sha256: String,
+    pub scope_sha256: String,
     pub exit_code: i32,
     pub outcome: Outcome,
     pub stdout_sha256: String,
@@ -45,9 +46,26 @@ impl std::fmt::Display for ObsChainError {
     }
 }
 
+/// Deterministic SHA-256 fingerprint over a sorted map of `(normalized_rel_path -> raw_bytes)`.
+/// Returns empty string when the scope map is empty.
+pub fn compute_scope_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut manifest = String::new();
+    for (rel_path, bytes) in files {
+        manifest.push_str(rel_path);
+        manifest.push('=');
+        manifest.push_str(&sha256_hex(bytes));
+        manifest.push('\n');
+    }
+    sha256_hex(manifest.as_bytes())
+}
+
 /// Canonical SHA-256 hash of an observation record over all tamper-sensitive fields.
+/// 100% byte-compatible with Phase 1 `.obs.jsonl` records when `scope_sha256` is empty.
 pub fn compute_record_hash(r: &ObservationRecord) -> String {
-    let canon = format!(
+    let mut canon = format!(
         "obs|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         r.seq,
         r.timestamp_s,
@@ -64,13 +82,23 @@ pub fn compute_record_hash(r: &ObservationRecord) -> String {
         r.stderr_sha256,
         r.prev_hash
     );
+    if !r.scope_sha256.is_empty() {
+        canon.push_str("|scope=");
+        canon.push_str(&r.scope_sha256);
+    }
     sha256_hex(canon.as_bytes())
 }
 
 /// Deterministic flat-JSON serialization of one observation record.
+/// Omits `"scope_sha256"` when empty to preserve byte-identical legacy `.obs.jsonl` output.
 pub fn record_to_json(r: &ObservationRecord) -> String {
+    let scope_part = if r.scope_sha256.is_empty() {
+        String::new()
+    } else {
+        format!(",\"scope_sha256\":\"{}\"", escape_str(&r.scope_sha256))
+    };
     format!(
-        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\",\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
+        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
         r.seq,
         r.timestamp_s,
         escape_str(&r.subject_id),
@@ -80,6 +108,7 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
         escape_str(&r.rev),
         escape_str(&r.command_sha256),
         escape_str(&r.artifact_sha256),
+        scope_part,
         r.exit_code,
         r.outcome.as_str(),
         escape_str(&r.stdout_sha256),
@@ -260,6 +289,8 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
     let outcome = Outcome::parse(&outcome_s)
         .ok_or_else(|| format!("invalid outcome '{outcome_s}'"))?;
 
+    let scope_sha256 = map.get("scope_sha256").cloned().unwrap_or_default();
+
     Ok(ObservationRecord {
         seq: get("seq")?.parse().map_err(|_| "bad seq")?,
         timestamp_s: get("timestamp_s")?.parse().map_err(|_| "bad timestamp_s")?,
@@ -270,6 +301,7 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         rev: get("rev")?,
         command_sha256: get("command_sha256")?,
         artifact_sha256: get("artifact_sha256")?,
+        scope_sha256,
         exit_code: get("exit_code")?.parse().map_err(|_| "bad exit_code")?,
         outcome,
         stdout_sha256: get("stdout_sha256")?,

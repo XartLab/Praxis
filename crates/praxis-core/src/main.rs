@@ -9,7 +9,8 @@
 
 use praxis_kernel::obs::parse_and_verify_obs_jsonl;
 use praxis_kernel::pin::{
-    compute_pins_pure, parse_pins, verify_pins, ArtifactMap, PinDrift, EXIT_SPEC_TAMPER,
+    compute_pins_pure, compute_spec_pins_pure, parse_pins, verify_pins, ArtifactMap, PinDrift,
+    EXIT_SPEC_TAMPER,
 };
 use praxis_kernel::praxis::{verify_praxis_pure, VerifyOptions};
 use praxis_kernel::trust::{format_verdict_axioms, verdict_axioms_to_json};
@@ -17,7 +18,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 enum CoreErr {
     Error(String),
@@ -27,11 +28,11 @@ enum CoreErr {
 fn usage() -> &'static str {
     "praxis-core 0.5.0 — independent minimal re-checker (TCB = praxis-kernel only)\n\n\
      Usage:\n\
-       praxis-core <file.px> [--pins <file.pins>] [--log <file.obs.jsonl>] [--require-obs-log] [--allow-spec-edit] [--out-axioms <file>] [--json]\n\n\
+       praxis-core <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--allow-spec-edit] [--out-axioms <file>] [--json]\n\n\
      Exit codes:\n\
        0  kernel_checked=true (check verdict.axioms / `clean` for TrustedAdmission status)\n\
        1  Parse, I/O, or kernel hard violation\n\
-       3  Tamper detected (pin drift or .obs.jsonl hash-chain corruption)\n"
+       3  Tamper detected (pin drift, git-base spec drift, or .obs.jsonl hash-chain corruption)\n"
 }
 
 fn main() -> ExitCode {
@@ -62,29 +63,292 @@ fn default_sidecar(px_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn load_artifacts_from_disk(
-    prog: &praxis_kernel::ir::Program,
-    base_dir: &Path,
-) -> (ArtifactMap, BTreeMap<String, String>) {
-    let mut artifacts = ArtifactMap::new();
-    let mut missing = BTreeMap::new();
-    for s in &prog.subjects {
-        if let Some(art) = &s.artifact {
-            if artifacts.contains_key(art) || missing.contains_key(art) {
+fn normalize_rel_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    s.strip_prefix("./").unwrap_or(&s).to_string()
+}
+
+fn validate_scope_pattern(pat: &str) -> Result<String, String> {
+    let p = pat.trim().replace('\\', "/");
+    let p = p.strip_prefix("./").unwrap_or(&p).to_string();
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.split('/').any(|seg| seg == "..")
+        || p.contains('\0')
+    {
+        return Err(format!(
+            "invalid scope pattern '{}' (must be a workspace-relative path without '..')",
+            pat
+        ));
+    }
+    Ok(p)
+}
+
+fn glob_name_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(rest) = pattern.strip_prefix('*') {
+        return name.ends_with(rest);
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return name.starts_with(prefix);
+    }
+    if let Some((pre, suf)) = pattern.split_once('*') {
+        return name.len() >= pre.len() + suf.len()
+            && name.starts_with(pre)
+            && name.ends_with(suf);
+    }
+    name == pattern
+}
+
+fn expand_scope_files(base_dir: &Path, patterns: &[String]) -> Result<ArtifactMap, String> {
+    let mut files = ArtifactMap::new();
+    for raw_pat in patterns {
+        let pat = validate_scope_pattern(raw_pat)?;
+        if let Some((dir_part, file_glob)) = pat.split_once("/**/") {
+            let root = if dir_part.is_empty() {
+                base_dir.to_path_buf()
+            } else {
+                base_dir.join(dir_part)
+            };
+            if !root.exists() {
                 continue;
             }
-            let p = base_dir.join(art);
-            match fs::read(&p) {
-                Ok(bytes) => {
-                    artifacts.insert(art.clone(), bytes);
+            let mut stack = vec![root];
+            while let Some(dir) = stack.pop() {
+                let entries = fs::read_dir(&dir)
+                    .map_err(|e| format!("cannot read scope dir '{}': {e}", dir.display()))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| format!("scope dir entry error: {e}"))?;
+                    let path = entry.path();
+                    let fname = entry.file_name();
+                    let fname_s = fname.to_string_lossy();
+                    if path.is_dir() {
+                        if matches!(fname_s.as_ref(), ".git" | "target" | "node_modules") {
+                            continue;
+                        }
+                        stack.push(path);
+                    } else if path.is_file() && glob_name_matches(file_glob, &fname_s) {
+                        let rel = path.strip_prefix(base_dir).unwrap_or(&path);
+                        let bytes = fs::read(&path).map_err(|e| {
+                            format!("cannot read scoped file '{}': {e}", path.display())
+                        })?;
+                        files.insert(normalize_rel_path(rel), bytes);
+                    }
+                }
+            }
+        } else if let Some(file_glob) = pat.strip_prefix("**/") {
+            let mut stack = vec![base_dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let entries = fs::read_dir(&dir)
+                    .map_err(|e| format!("cannot read scope dir '{}': {e}", dir.display()))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| format!("scope dir entry error: {e}"))?;
+                    let path = entry.path();
+                    let fname = entry.file_name();
+                    let fname_s = fname.to_string_lossy();
+                    if path.is_dir() {
+                        if matches!(fname_s.as_ref(), ".git" | "target" | "node_modules") {
+                            continue;
+                        }
+                        stack.push(path);
+                    } else if path.is_file() && glob_name_matches(file_glob, &fname_s) {
+                        let rel = path.strip_prefix(base_dir).unwrap_or(&path);
+                        let bytes = fs::read(&path).map_err(|e| {
+                            format!("cannot read scoped file '{}': {e}", path.display())
+                        })?;
+                        files.insert(normalize_rel_path(rel), bytes);
+                    }
+                }
+            }
+        } else if pat.contains('*') {
+            let (dir_part, file_glob) = match pat.rsplit_once('/') {
+                Some((d, g)) => (d, g),
+                None => ("", pat.as_str()),
+            };
+            let dir = if dir_part.is_empty() {
+                base_dir.to_path_buf()
+            } else {
+                base_dir.join(dir_part)
+            };
+            if !dir.exists() {
+                continue;
+            }
+            let entries = fs::read_dir(&dir)
+                .map_err(|e| format!("cannot read scope dir '{}': {e}", dir.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("scope dir entry error: {e}"))?;
+                let path = entry.path();
+                let fname = entry.file_name();
+                let fname_s = fname.to_string_lossy();
+                if path.is_file() && glob_name_matches(file_glob, &fname_s) {
+                    let rel = path.strip_prefix(base_dir).unwrap_or(&path);
+                    let bytes = fs::read(&path).map_err(|e| {
+                        format!("cannot read scoped file '{}': {e}", path.display())
+                    })?;
+                    files.insert(normalize_rel_path(rel), bytes);
+                }
+            }
+        } else {
+            let full = base_dir.join(&pat);
+            if full.is_dir() {
+                return Err(format!(
+                    "scope entry '{}' is a directory; use a glob like '{}/**/*.rs'",
+                    raw_pat, pat
+                ));
+            }
+            let bytes = fs::read(&full)
+                .map_err(|e| format!("scoped file '{}' unreadable: {e}", raw_pat))?;
+            files.insert(pat, bytes);
+        }
+    }
+    if files.is_empty() {
+        return Err(format!(
+            "scope patterns {:?} matched 0 files under '{}'",
+            patterns,
+            base_dir.display()
+        ));
+    }
+    Ok(files)
+}
+
+#[allow(clippy::type_complexity)]
+fn load_artifacts_and_scopes_from_disk(
+    prog: &praxis_kernel::ir::Program,
+    base_dir: &Path,
+) -> (
+    ArtifactMap,
+    BTreeMap<String, String>,
+    BTreeMap<String, ArtifactMap>,
+    BTreeMap<String, String>,
+) {
+    let mut artifacts = ArtifactMap::new();
+    let mut missing = BTreeMap::new();
+    let mut scope_snapshots = BTreeMap::new();
+    let mut scope_errors = BTreeMap::new();
+    for s in &prog.subjects {
+        if let Some(art) = &s.artifact {
+            if !artifacts.contains_key(art) && !missing.contains_key(art) {
+                let p = base_dir.join(art);
+                match fs::read(&p) {
+                    Ok(bytes) => {
+                        artifacts.insert(art.clone(), bytes);
+                    }
+                    Err(e) => {
+                        missing.insert(art.clone(), e.to_string());
+                    }
+                }
+            }
+        }
+        if !s.scope.is_empty()
+            && !scope_snapshots.contains_key(&s.id)
+            && !scope_errors.contains_key(&s.id)
+        {
+            match expand_scope_files(base_dir, &s.scope) {
+                Ok(files) => {
+                    scope_snapshots.insert(s.id.clone(), files);
                 }
                 Err(e) => {
-                    missing.insert(art.clone(), e.to_string());
+                    scope_errors.insert(s.id.clone(), e);
                 }
             }
         }
     }
-    (artifacts, missing)
+    (artifacts, missing, scope_snapshots, scope_errors)
+}
+
+fn check_git_base_anchor(
+    prog: &praxis_kernel::ir::Program,
+    px_path: &Path,
+    base_dir: &Path,
+    git_rev: &str,
+    allow_spec_edit: bool,
+) -> Result<(bool, String), CoreErr> {
+    let canon_px = fs::canonicalize(px_path).map_err(|e| {
+        CoreErr::Error(format!(
+            "cannot resolve canonical path for '{}': {e}",
+            px_path.display()
+        ))
+    })?;
+    let top_out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(base_dir)
+        .output()
+        .map_err(|e| CoreErr::Error(format!("cannot run git rev-parse: {e}")))?;
+    if !top_out.status.success() {
+        return Err(CoreErr::Error(format!(
+            "git-base check requires a git repository: {}",
+            String::from_utf8_lossy(&top_out.stderr).trim()
+        )));
+    }
+    let repo_root_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let repo_root = fs::canonicalize(&repo_root_raw).unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
+    let rel_px = canon_px
+        .strip_prefix(&repo_root)
+        .map_err(|_| {
+            CoreErr::Error(format!(
+                "file '{}' is outside git repository '{}'",
+                canon_px.display(),
+                repo_root.display()
+            ))
+        })?;
+    let git_rel = normalize_rel_path(rel_px);
+    let spec = format!("{git_rev}:{git_rel}");
+    let show_out = Command::new("git")
+        .args(["show", &spec])
+        .current_dir(&repo_root)
+        .output()
+        .map_err(|e| CoreErr::Error(format!("cannot run git show '{spec}': {e}")))?;
+    if !show_out.status.success() {
+        return Err(CoreErr::Error(format!(
+            "git show '{spec}' failed: {}",
+            String::from_utf8_lossy(&show_out.stderr).trim()
+        )));
+    }
+    let base_src = String::from_utf8(show_out.stdout)
+        .map_err(|e| CoreErr::Error(format!("git show '{spec}' is not UTF-8: {e}")))?;
+    let (base_prog, _) = praxis_kernel::load(&base_src)
+        .map_err(|e| CoreErr::Error(format!("cannot parse baseline spec '{spec}': {e}")))?;
+
+    let base_pins = compute_spec_pins_pure(&base_prog);
+    let cur_pins = compute_spec_pins_pure(prog);
+    let drifts = verify_pins(&base_pins, &cur_pins);
+    if !drifts.is_empty() {
+        if allow_spec_edit {
+            return Ok((
+                true,
+                format!("bypassed({git_rev}, {} drift(s))", drifts.len()),
+            ));
+        }
+        let mut lines = vec![format!(
+            "spec drifted against read-only Git anchor '{}' ({} drift(s)):",
+            spec,
+            drifts.len()
+        )];
+        for d in drifts {
+            match d {
+                PinDrift::Modified {
+                    key,
+                    expected,
+                    actual,
+                } => lines.push(format!(
+                    "  - MODIFIED {key} (git {git_rev} {}.. != working {}..)",
+                    &expected[..12],
+                    &actual[..12]
+                )),
+                PinDrift::Deleted { key, expected } => lines.push(format!(
+                    "  - DELETED {key} (git {git_rev} {}..)",
+                    &expected[..12]
+                )),
+            }
+        }
+        return Err(CoreErr::Tamper(lines.join("\n")));
+    }
+    Ok((
+        false,
+        format!("verified({git_rev}, {} entries)", base_pins.len()),
+    ))
 }
 
 /// Write `.verdict.axioms` using temp -> read-back verify -> atomic rename.
@@ -118,9 +382,11 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
         .unwrap_or_else(|| Path::new("."));
 
     let mut pins_override: Option<PathBuf> = None;
+    let mut git_base_rev: Option<String> = None;
     let mut log_override: Option<PathBuf> = None;
     let mut out_axioms: Option<PathBuf> = None;
     let mut require_obs_log = false;
+    let mut require_seen_red = false;
     let mut allow_spec_edit = false;
     let mut as_json = false;
 
@@ -133,6 +399,14 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
                     args.get(i)
                         .ok_or_else(|| CoreErr::Error("--pins requires a path".to_string()))?,
                 ));
+            }
+            "--git-base" => {
+                i += 1;
+                git_base_rev = Some(
+                    args.get(i)
+                        .ok_or_else(|| CoreErr::Error("--git-base requires a git revision".to_string()))?
+                        .clone(),
+                );
             }
             "--log" => {
                 i += 1;
@@ -148,6 +422,7 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
                 })?));
             }
             "--require-obs-log" => require_obs_log = true,
+            "--require-seen-red" => require_seen_red = true,
             "--allow-spec-edit" => allow_spec_edit = true,
             "--json" => as_json = true,
             other => return Err(CoreErr::Error(format!("unknown flag '{other}'"))),
@@ -158,7 +433,8 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
     let source = fs::read_to_string(px_path)
         .map_err(|e| CoreErr::Error(format!("cannot read '{}': {e}", px_path.display())))?;
     let (prog, hist) = praxis_kernel::load(&source).map_err(CoreErr::Error)?;
-    let (artifacts, missing_artifacts) = load_artifacts_from_disk(&prog, base_dir);
+    let (artifacts, missing_artifacts, scope_snapshots, scope_errors) =
+        load_artifacts_and_scopes_from_disk(&prog, base_dir);
 
     // 1. Independently verify `.pins` unless explicitly bypassed with `--allow-spec-edit`.
     let pin_status = if allow_spec_edit {
@@ -203,6 +479,12 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
         }
     };
 
+    // 1b. Read-only Git trust anchor (`--git-base <rev>`): blocks deleted/re-pinned `.pins` forgery.
+    let (git_anchor_bypass, git_base_status) = match git_base_rev.as_deref() {
+        Some(rev) => check_git_base_anchor(&prog, px_path, base_dir, rev, allow_spec_edit)?,
+        None => (false, "not_checked".to_string()),
+    };
+
     // 2. Independently load & cryptographically verify `.obs.jsonl` hash chain if present or specified.
     let (obs_log, obs_log_status) = match log_override {
         Some(lp) => {
@@ -232,11 +514,16 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
     let opts = VerifyOptions {
         artifacts,
         missing_artifacts,
+        scope_snapshots,
+        scope_errors,
         obs_log,
         require_obs_log,
+        require_seen_red,
         allow_spec_edit,
+        git_anchor_bypass,
         pin_status,
         obs_log_status,
+        git_base_status,
     };
 
     let report = verify_praxis_pure(&prog, &hist, &opts);

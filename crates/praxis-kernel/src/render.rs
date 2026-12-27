@@ -227,11 +227,69 @@ pub fn render_handback(
     out.join("\n")
 }
 
-/// `The Net` bidirectional verifier over rendered default human handback text.
+/// Strip intentional renderer-emitted formal identifier clauses (`传导根因：...` and
+/// `最小区分场景（...）：...`) before running morphological code-leak detection on `default_body`,
+/// so blocked relation IDs (`r_a -> r_b`) and `inquire` world attributes do not false-positive
+/// while any real code identifier leaked anywhere else in handback is still caught.
+fn strip_formal_diagnostic_clauses(body: &str) -> String {
+    let mut cleaned = Vec::new();
+    for line in body.lines() {
+        let mut s = line.to_string();
+        if let Some(pos) = s.find("传导根因：") {
+            let tail = &s[pos..];
+            if let Some(end_rel) = tail.find("（若取消此条：") {
+                s = format!("{}{}", &s[..pos], &tail[end_rel..]);
+            } else {
+                s.truncate(pos);
+            }
+        }
+        if let Some(pos) = s.find("最小区分场景（") {
+            let tail = &s[pos..];
+            if let Some(end_rel) = tail.find("（若取消此条：") {
+                s = format!("{}{}", &s[..pos], &tail[end_rel..]);
+            } else {
+                s.truncate(pos);
+            }
+        }
+        cleaned.push(s);
+    }
+    cleaned.join("\n")
+}
+
+/// Parse `（M/N 条有对应依据）` from the opening verdict sentence if present.
+fn parse_opening_fraction(opening: &str) -> Option<(usize, usize)> {
+    let marker = "条有对应依据";
+    let end = opening.find(marker)?;
+    let before = opening[..end].trim_end();
+    let start = before.rfind('（')? + '（'.len_utf8();
+    let frac = before[start..].trim();
+    let (m_s, n_s) = frac.split_once('/')?;
+    let m = m_s.trim().parse::<usize>().ok()?;
+    let n = n_s.trim().parse::<usize>().ok()?;
+    Some((m, n))
+}
+
+/// Parse `当前 N 条基本关系均已在各自证据范围内保住` from the opening verdict sentence if present.
+fn parse_opening_all_held(opening: &str) -> Option<usize> {
+    let prefix = "当前 ";
+    let suffix = " 条基本关系均已在各自证据范围内保住";
+    let end = opening.find(suffix)?;
+    let head = &opening[..end];
+    let start = head.rfind(prefix)? + prefix.len();
+    head[start..].trim().parse::<usize>().ok()
+}
+
+/// `The Net` bidirectional structural verifier over rendered default human handback text.
 ///
-/// Guarantees that no unheld/blocked/vague relation or open `ask` was silently omitted,
-/// no forbidden completion claim slipped in, and no unexempted EN/ZH jargon leaked into
-/// the default human-facing body.
+/// Guarantees:
+/// 1. Structural section parsing: `尚未保住或需优先处理` and `当前在对应证据范围内保住的基本关系`
+///    bullet counts match exact kernel counts, no non-held relation appears in the held section,
+///    and no held relation is misclassified into the non-held section;
+/// 2. Opening `M/N` or `all N held` count strictly matches the kernel's held/total relation counts;
+/// 3. Every non-held relation's statement appears in the attention section and every open `ask`
+///    appears in the human decision block;
+/// 4. Zero unauthorized completion / modality-overclaim phrases;
+/// 5. Zero newly introduced unexempted EN/ZH jargon or ASD-STE100 morphological code leaks.
 pub fn verify_handback_net(
     prog: &Program,
     report: &PraxisReport,
@@ -242,25 +300,151 @@ pub fn verify_handback_net(
     let default_body = rendered.split("\n---\n").next().unwrap_or(rendered);
 
     if report.hard_violations.is_empty() {
-        // 1. Every non-held relation MUST be visibly surfaced.
-        for r in &report.relations {
-            if !r.status.is_held() && !default_body.contains(&r.relation.statement) {
+        let total_rels = report.relations.len();
+        let expected_held: Vec<&RelationEval> =
+            report.relations.iter().filter(|r| r.status.is_held()).collect();
+        let expected_attention: Vec<&RelationEval> =
+            report.relations.iter().filter(|r| !r.status.is_held()).collect();
+
+        // 1. Structural round-trip section parsing.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Sec {
+            Opening,
+            Attention,
+            Held,
+            Ask,
+            Other,
+        }
+        let mut sec = Sec::Opening;
+        let mut attention_bullets: Vec<&str> = Vec::new();
+        let mut held_bullets: Vec<&str> = Vec::new();
+        let mut ask_bullets: Vec<&str> = Vec::new();
+        let opening_line = default_body.lines().next().unwrap_or("");
+
+        for line in default_body.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed == "尚未保住或需优先处理：" {
+                sec = Sec::Attention;
+                continue;
+            } else if trimmed == "当前在对应证据范围内保住的基本关系：" {
+                sec = Sec::Held;
+                continue;
+            } else if trimmed == "待你拍板：" {
+                sec = Sec::Ask;
+                continue;
+            } else if trimmed.starts_with("边界提醒：") {
+                sec = Sec::Other;
+                continue;
+            }
+            if let Some(bullet) = trimmed.strip_prefix("- ") {
+                match sec {
+                    Sec::Attention => attention_bullets.push(bullet),
+                    Sec::Held => held_bullets.push(bullet),
+                    Sec::Ask => ask_bullets.push(bullet),
+                    Sec::Opening | Sec::Other => {}
+                }
+            }
+        }
+
+        // 2. Verify opening M/N or all-held count against actual kernel counts.
+        if let Some((m, n)) = parse_opening_fraction(opening_line) {
+            if m != expected_held.len() || n != total_rels {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: opening count {m}/{n} disagrees with kernel {}/{}",
+                    expected_held.len(),
+                    total_rels
+                ));
+            }
+        }
+        if let Some(n) = parse_opening_all_held(opening_line) {
+            if n != total_rels || expected_held.len() != total_rels {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: opening claims all {n} relations held, but kernel has {}/{} held",
+                    expected_held.len(),
+                    total_rels
+                ));
+            }
+        }
+
+        // 3. Verify section bullet counts & strict partition membership.
+        if held_bullets.len() != expected_held.len() {
+            mismatches.push(format!(
+                "E_HANDBACK_NET_MISMATCH: held section lists {} item(s), expected {}",
+                held_bullets.len(),
+                expected_held.len()
+            ));
+        }
+        if attention_bullets.len() != expected_attention.len() {
+            mismatches.push(format!(
+                "E_HANDBACK_NET_MISMATCH: attention section lists {} item(s), expected {}",
+                attention_bullets.len(),
+                expected_attention.len()
+            ));
+        }
+
+        // Forbid any non-held relation appearing in the held section, and require every non-held in attention section.
+        for r in &expected_attention {
+            if !default_body.contains(&r.relation.statement) {
                 mismatches.push(format!(
                     "E_HANDBACK_NET_MISMATCH: non-held relation '{}' statement omitted from handback",
                     r.relation.id
                 ));
             }
-        }
-        // 2. Every open `ask` MUST appear in the human decision block.
-        for a in report.open_asks() {
-            if !default_body.contains(&a.question) {
+            if !attention_bullets
+                .iter()
+                .any(|b| b.contains(&r.relation.statement))
+            {
                 mismatches.push(format!(
-                    "E_HANDBACK_NET_MISMATCH: open ask '{}' question omitted from handback",
+                    "E_HANDBACK_NET_MISMATCH: non-held relation '{}' missing from attention section",
+                    r.relation.id
+                ));
+            }
+            if held_bullets.iter().any(|b| b.contains(&r.relation.statement)) {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: non-held relation '{}' illegally placed inside held section",
+                    r.relation.id
+                ));
+            }
+        }
+        for b in &held_bullets {
+            if !b.starts_with("[已保住]") {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: non-held tag leaked inside held section: '{}'",
+                    b
+                ));
+            }
+        }
+        for r in &expected_held {
+            if !held_bullets.iter().any(|b| b.contains(&r.relation.statement)) {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: held relation '{}' missing from held section",
+                    r.relation.id
+                ));
+            }
+            if attention_bullets
+                .iter()
+                .any(|b| b.contains(&r.relation.statement))
+            {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: held relation '{}' misplaced inside attention section",
+                    r.relation.id
+                ));
+            }
+        }
+
+        // 4. Every open `ask` MUST appear in the human decision block.
+        for a in report.open_asks() {
+            if !default_body.contains(&a.question)
+                || !ask_bullets.iter().any(|b| b.contains(&a.question))
+            {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: open ask '{}' question omitted from handback decision section",
                     a.id
                 ));
             }
         }
-        // 3. No unauthorized completion/modality-upgrade phrases.
+
+        // 5. No unauthorized completion/modality-upgrade phrases.
         let lower_body = default_body.to_ascii_lowercase();
         for &phrase in FORBIDDEN_COMPLETION_PHRASES {
             if lower_body.contains(&phrase.to_ascii_lowercase()) {
@@ -270,24 +454,21 @@ pub fn verify_handback_net(
                 ));
             }
         }
-        // 4. Bilingual EN+ZH jargon firewall on the rendered body itself.
-        // Only flag jargon leaks that were NOT already present inside the author's own input text
-        // (unless the caller wants strict jargon on inputs too — which is checked via `report.jargon_leaks`).
-        // Here we check all jargon in rendered body against `prog.allows` so any renderer-introduced
-        // OR unexempted jargon leak is caught cleanly.
+
+        // 6. Bilingual EN+ZH jargon + 5-category ASD-STE100 morphological code-leak firewall on rendered body.
         let mut allowed_lower = BTreeSet::new();
         for a in &prog.allows {
             allowed_lower.insert(a.term.to_ascii_lowercase());
         }
-        // Check rendered body minus author-verbatim quotes if we only want to test renderer purity,
-        // OR check the entire default_body directly! Wait: existing test `mutation_vi` puts jargon
-        // inside a `relation` on purpose and asserts `report.jargon_leaks` catches it without
-        // blocking default non-strict `render_handback`. So in `verify_handback_net`, flag any jargon
-        // term found in `default_body` that is NOT already accounted for in `report.jargon_leaks`
-        // (i.e. newly introduced by the renderer or unrecorded), PLUS offer `verify_handback_net_strict`
-        // when `--strict-jargon` is active!
+        let cleaned_body = strip_formal_diagnostic_clauses(default_body);
         let mut rendered_leaks: Vec<JargonLeak> = Vec::new();
-        scan_jargon(default_body, 0, "handback", &allowed_lower, &mut rendered_leaks);
+        scan_jargon(
+            &cleaned_body,
+            0,
+            "handback",
+            &allowed_lower,
+            &mut rendered_leaks,
+        );
         let input_leak_terms: BTreeSet<&str> = report
             .jargon_leaks
             .iter()
@@ -296,7 +477,7 @@ pub fn verify_handback_net(
         for leak in rendered_leaks {
             if !input_leak_terms.contains(leak.term.as_str()) {
                 mismatches.push(format!(
-                    "E_HANDBACK_NET_MISMATCH: unexempted jargon '{}' leaked into rendered handback",
+                    "E_HANDBACK_NET_MISMATCH: unexempted jargon/code-token '{}' leaked into rendered handback",
                     leak.term
                 ));
             }

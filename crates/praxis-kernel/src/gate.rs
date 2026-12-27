@@ -101,54 +101,52 @@ pub fn admit_program<'a>(
         }
     }
 
-    // Detect multi-node cycles in `depends` using deterministic DFS coloring.
+    // Detect multi-node cycles in `depends` using deterministic ITERATIVE DFS coloring
+    // (explicit heap stack: O(1) call-stack depth, safe on 5,000+ node chains).
     // 0 = unvisited, 1 = visiting (on stack), 2 = done.
     let mut color: BTreeMap<String, u8> = BTreeMap::new();
-    let mut stack: Vec<String> = Vec::new();
+    let mut path: Vec<String> = Vec::new();
+    let mut frames: Vec<(String, usize)> = Vec::new();
     let mut cycle_nodes: BTreeSet<String> = BTreeSet::new();
 
-    fn dfs_cycle(
-        u: &str,
-        forward: &BTreeMap<String, Vec<String>>,
-        color: &mut BTreeMap<String, u8>,
-        stack: &mut Vec<String>,
-        cycles: &mut Vec<Vec<String>>,
-        cycle_nodes: &mut BTreeSet<String>,
-    ) {
-        color.insert(u.to_string(), 1);
-        stack.push(u.to_string());
-        if let Some(deps) = forward.get(u) {
-            for dep in deps {
-                match color.get(dep).copied().unwrap_or(0) {
-                    0 => dfs_cycle(dep, forward, color, stack, cycles, cycle_nodes),
+    for r in &prog.relations {
+        if color.get(&r.id).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(r.id.clone(), 1);
+        path.push(r.id.clone());
+        frames.push((r.id.clone(), 0));
+
+        while let Some((u, idx)) = frames.last_mut() {
+            let next_dep = forward_edges
+                .get(u.as_str())
+                .and_then(|deps| deps.get(*idx))
+                .cloned();
+            if let Some(dep) = next_dep {
+                *idx += 1;
+                match color.get(&dep).copied().unwrap_or(0) {
+                    0 => {
+                        color.insert(dep.clone(), 1);
+                        path.push(dep.clone());
+                        frames.push((dep, 0));
+                    }
                     1 => {
-                        if let Some(pos) = stack.iter().position(|x| x == dep) {
-                            let mut cyc = stack[pos..].to_vec();
+                        if let Some(pos) = path.iter().position(|x| x == &dep) {
+                            let mut cyc = path[pos..].to_vec();
                             cyc.push(dep.clone());
                             for n in &cyc {
                                 cycle_nodes.insert(n.clone());
                             }
-                            cycles.push(cyc);
+                            report.dependency_cycles.push(cyc);
                         }
                     }
                     _ => {}
                 }
+            } else {
+                let done_node = frames.pop().map(|(n, _)| n).unwrap_or_default();
+                path.pop();
+                color.insert(done_node, 2);
             }
-        }
-        stack.pop();
-        color.insert(u.to_string(), 2);
-    }
-
-    for r in &prog.relations {
-        if color.get(&r.id).copied().unwrap_or(0) == 0 {
-            dfs_cycle(
-                &r.id,
-                &forward_edges,
-                &mut color,
-                &mut stack,
-                &mut report.dependency_cycles,
-                &mut cycle_nodes,
-            );
         }
     }
     for cyc in &report.dependency_cycles {

@@ -1,0 +1,40 @@
+name: Praxis Core Read-Only Trust Anchor
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  praxis-core-gate:
+    name: Independent TCB Re-check (praxis-core + Git Anchor)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout with base history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build zero-external-crate workspace binaries
+        run: |
+          RUSTFLAGS="-D warnings" cargo build --workspace --offline --bins
+
+      - name: Run offline kernel & hardening test suite
+        run: |
+          RUSTFLAGS="-D warnings" cargo test --workspace --offline
+
+      - name: Verify praxis.px against read-only Git base anchor + obs log + seen_red
+        run: |
+          BASE_REF="HEAD"
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            BASE_REF="origin/${{ github.base_ref }}"
+          fi
+          ./target/debug/praxis-core praxis.px \
+            --git-base "${BASE_REF}" \
+            --require-obs-log \
+            --require-seen-red
+          ./target/debug/praxis diff --base "${BASE_REF}" praxis.px --fail-on breaking

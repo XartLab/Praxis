@@ -1,8 +1,8 @@
 //! Host filesystem adapter over pure `praxis_kernel::pin` with AnTT-style `read_back` atomic writes.
 
 pub use praxis_kernel::pin::{
-    compute_pins_pure, format_pins, parse_pins, verify_pins, ArtifactMap, PinDrift,
-    EXIT_SPEC_TAMPER,
+    compute_pins_pure, compute_spec_pins_pure, format_pins, parse_pins, verify_pins, ArtifactMap,
+    PinDrift, EXIT_SPEC_TAMPER,
 };
 
 use crate::ir::Program;

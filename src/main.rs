@@ -6,14 +6,20 @@ use praxis::history::{NodeStatus, ResolvedHistory};
 use praxis::inquire::{inquire_adaptive, inquire_batch, BatchOutcome, PlanNode, Strategy};
 use praxis::ir::{escape_str, Value};
 use praxis::pin::{
-    compute_pins, read_pins_file, verify_pins, write_pins_file, PinDrift, EXIT_SPEC_TAMPER,
+    compute_pins, compute_spec_pins_pure, read_pins_file, verify_pins, write_pins_file, PinDrift,
+    EXIT_SPEC_TAMPER,
 };
-use praxis::praxis::{PraxisReport, RelationStatus, VerifyOptions};
+use praxis::praxis::{
+    contract_for_file, contract_to_json, contract_to_text, PraxisReport, RelationStatus,
+    VerifyOptions,
+};
 use praxis::render::{render_handback, render_handback_verified};
 use praxis::runner::{
-    observe_subject, read_and_verify_log, record_to_json, replay_log, RunnerError,
+    observe_subject, observe_subject_witness_fail, read_and_verify_log, record_to_json, replay_log,
+    RunnerError,
 };
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,15 +37,16 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, cryptographic obs binding, BFS taint gate, semantic diff, handback Net)\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, seen_red gate, BFS taint, semantic diff, handback Net)\n\n\
      Usage:\n\
-       praxis check <file.px> [--pins <file.pins>] [--log <file.obs.jsonl>] [--require-obs-log] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
-       praxis handback <file.px> [--full] [--pins <file.pins>] [--log <file.obs.jsonl>] [--require-obs-log] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
-       praxis axioms <file.px> [--log <file.obs.jsonl>] [--require-obs-log] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
+       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
+       praxis handback <file.px> [--full] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
+       praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
+       praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--json]\n\
        praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis pin <file.px> [--pins <file.pins>]\n\
-       praxis observe <file.px> --subject <id> [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --subject <id> [--witness-fail [--fail-cmd <cmd>]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
        praxis replay <file.px> --log <file.jsonl> [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
        praxis eval <file.px> [--use <name>] [--json]\n\
        praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--json]\n\
@@ -48,7 +55,7 @@ fn usage_text() -> &'static str {
      Exit codes:\n\
        0  OK\n\
        1  Verification, parse, diff gate, handback Net, or runtime error\n\
-       3  Unauthorized spec, artifact, or observation-log tampering\n"
+       3  Unauthorized spec, artifact, Git anchor, or observation-log tampering\n"
 }
 
 fn main() -> ExitCode {
@@ -156,6 +163,97 @@ fn check_pins_if_present(
         return Err(CliErr::Tamper(lines.join("\n")));
     }
     Ok(format!("verified({})", pinned.len()))
+}
+
+fn check_git_base_anchor(
+    prog: &praxis::ir::Program,
+    px_path: &Path,
+    base_dir: &Path,
+    git_rev: &str,
+    allow_spec_edit: bool,
+) -> Result<(bool, String), CliErr> {
+    let canon_px = fs::canonicalize(px_path).map_err(|e| {
+        CliErr::Error(format!(
+            "cannot resolve canonical path for '{}': {e}",
+            px_path.display()
+        ))
+    })?;
+    let top_out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(base_dir)
+        .output()
+        .map_err(|e| CliErr::Error(format!("cannot run git rev-parse: {e}")))?;
+    if !top_out.status.success() {
+        return Err(CliErr::Error(format!(
+            "git-base check requires a git repository: {}",
+            String::from_utf8_lossy(&top_out.stderr).trim()
+        )));
+    }
+    let repo_root_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let repo_root = fs::canonicalize(&repo_root_raw).unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
+    let rel_px = canon_px.strip_prefix(&repo_root).map_err(|_| {
+        CliErr::Error(format!(
+            "file '{}' is outside git repository '{}'",
+            canon_px.display(),
+            repo_root.display()
+        ))
+    })?;
+    let git_rel = rel_px.to_string_lossy().replace('\\', "/");
+    let spec = format!("{git_rev}:{git_rel}");
+    let show_out = Command::new("git")
+        .args(["show", &spec])
+        .current_dir(&repo_root)
+        .output()
+        .map_err(|e| CliErr::Error(format!("cannot run git show '{spec}': {e}")))?;
+    if !show_out.status.success() {
+        return Err(CliErr::Error(format!(
+            "git show '{spec}' failed: {}",
+            String::from_utf8_lossy(&show_out.stderr).trim()
+        )));
+    }
+    let base_src = String::from_utf8(show_out.stdout)
+        .map_err(|e| CliErr::Error(format!("git show '{spec}' is not UTF-8: {e}")))?;
+    let (base_prog, _) = praxis::load(&base_src)
+        .map_err(|e| CliErr::Error(format!("cannot parse baseline spec '{spec}': {e}")))?;
+
+    let base_pins = compute_spec_pins_pure(&base_prog);
+    let cur_pins = compute_spec_pins_pure(prog);
+    let drifts = verify_pins(&base_pins, &cur_pins);
+    if !drifts.is_empty() {
+        if allow_spec_edit {
+            return Ok((
+                true,
+                format!("bypassed({git_rev}, {} drift(s))", drifts.len()),
+            ));
+        }
+        let mut lines = vec![format!(
+            "spec drifted against read-only Git anchor '{}' ({} drift(s); even deleted/re-pinned .pins cannot bypass --git-base):",
+            spec,
+            drifts.len()
+        )];
+        for d in drifts {
+            match d {
+                PinDrift::Modified {
+                    key,
+                    expected,
+                    actual,
+                } => lines.push(format!(
+                    "  - MODIFIED {key} (git {git_rev} {}.. != working {}..)",
+                    &expected[..12],
+                    &actual[..12]
+                )),
+                PinDrift::Deleted { key, expected } => lines.push(format!(
+                    "  - DELETED {key} (git {git_rev} {}..)",
+                    &expected[..12]
+                )),
+            }
+        }
+        return Err(CliErr::Tamper(lines.join("\n")));
+    }
+    Ok((
+        false,
+        format!("verified({git_rev}, {} entries)", base_pins.len()),
+    ))
 }
 
 fn load_obs_log_if_present(
@@ -371,6 +469,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut allow_spec_edit = false;
     let mut strict_jargon = false;
     let mut require_obs_log = false;
+    let mut require_seen_red = false;
+    let mut witness_fail = false;
+    let mut fail_cmd_opt: Option<String> = None;
+    let mut git_base_opt: Option<String> = None;
+    let mut target_file_opt: Option<String> = None;
     let mut exec_verify = false;
     let mut pins_override: Option<PathBuf> = None;
     let mut verdict_axioms_out: Option<PathBuf> = None;
@@ -420,6 +523,30 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     args.get(i)
                         .ok_or_else(|| CliErr::Error("--pins requires a path".to_string()))?,
                 ));
+            }
+            "--git-base" => {
+                i += 1;
+                git_base_opt = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--git-base requires a git revision".to_string()))?
+                        .clone(),
+                );
+            }
+            "--file" => {
+                i += 1;
+                target_file_opt = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--file requires a relative file path".to_string()))?
+                        .clone(),
+                );
+            }
+            "--fail-cmd" => {
+                i += 1;
+                fail_cmd_opt = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--fail-cmd requires a shell command".to_string()))?
+                        .clone(),
+                );
             }
             "--verdict-axioms" => {
                 i += 1;
@@ -471,6 +598,8 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             "--allow-spec-edit" => allow_spec_edit = true,
             "--strict-jargon" => strict_jargon = true,
             "--require-obs-log" => require_obs_log = true,
+            "--require-seen-red" => require_seen_red = true,
+            "--witness-fail" => witness_fail = true,
             "--exec" => exec_verify = true,
             other => return Err(CliErr::Error(format!("unknown flag '{other}'"))),
         }
@@ -479,15 +608,21 @@ fn run(args: &[String]) -> Result<String, CliErr> {
 
     let (prog, hist) = praxis::load(&source)?;
 
-    // For commands that verify practice claims (`check`, `handback`, `axioms`), verify pins/obs_log upfront.
-    let build_report = |pin_status: String| -> Result<PraxisReport, CliErr> {
+    // For commands that verify practice claims (`check`, `handback`, `axioms`), verify pins/git-base/obs_log upfront.
+    let build_report = |pin_status: String,
+                        git_anchor_bypass: bool,
+                        git_base_status: String|
+     -> Result<PraxisReport, CliErr> {
         let (obs_log, obs_log_status) = load_obs_log_if_present(px_path, log_opt.as_deref())?;
         let mut opts = VerifyOptions {
             obs_log,
             require_obs_log,
+            require_seen_red,
             allow_spec_edit,
+            git_anchor_bypass,
             pin_status,
             obs_log_status,
+            git_base_status,
             ..Default::default()
         };
         praxis::praxis::populate_artifacts_from_dir(&prog, base_dir, &mut opts);
@@ -508,7 +643,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 pins_override.as_deref(),
                 allow_spec_edit,
             )?;
-            let report = build_report(pin_status)?;
+            let (git_anchor_bypass, git_base_status) = match git_base_opt.as_deref() {
+                Some(rev) => check_git_base_anchor(&prog, px_path, base_dir, rev, allow_spec_edit)?,
+                None => (false, "not_checked".to_string()),
+            };
+            let report = build_report(pin_status, git_anchor_bypass, git_base_status)?;
             if !report.is_valid() {
                 let msgs: Vec<String> = report
                     .hard_violations
@@ -574,7 +713,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 pins_override.as_deref(),
                 allow_spec_edit,
             )?;
-            let report = build_report(pin_status)?;
+            let (git_anchor_bypass, git_base_status) = match git_base_opt.as_deref() {
+                Some(rev) => check_git_base_anchor(&prog, px_path, base_dir, rev, allow_spec_edit)?,
+                None => (false, "not_checked".to_string()),
+            };
+            let report = build_report(pin_status, git_anchor_bypass, git_base_status)?;
             if !report.is_valid() {
                 let rendered = render_handback(&prog, &hist, &report, full);
                 return Err(CliErr::Error(rendered));
@@ -610,12 +753,40 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             } else {
                 "not_checked".to_string()
             };
-            let report = build_report(pin_status)?;
+            let (git_anchor_bypass, git_base_status) = match git_base_opt.as_deref() {
+                Some(rev) => check_git_base_anchor(&prog, px_path, base_dir, rev, allow_spec_edit)?,
+                None => (false, "not_checked".to_string()),
+            };
+            let report = build_report(pin_status, git_anchor_bypass, git_base_status)?;
             let va = report.to_verdict_axioms();
             if as_json {
                 Ok(verdict_axioms_to_json(&va))
             } else {
                 Ok(format_verdict_axioms(&va).trim_end().to_string())
+            }
+        }
+        "contract" => {
+            let target_file = target_file_opt.as_deref().ok_or_else(|| {
+                CliErr::Error("contract requires --file <relative-path>".to_string())
+            })?;
+            let (obs_log, obs_log_status) = load_obs_log_if_present(px_path, log_opt.as_deref())?;
+            let mut opts = VerifyOptions {
+                obs_log,
+                obs_log_status,
+                ..Default::default()
+            };
+            praxis::praxis::populate_artifacts_from_dir(&prog, base_dir, &mut opts);
+            let subject_files: BTreeMap<String, Vec<String>> = opts
+                .scope_snapshots
+                .iter()
+                .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
+                .collect();
+            let report = praxis::praxis::verify_praxis_pure(&prog, &hist, &opts);
+            let contract = contract_for_file(&prog, &report, target_file, &subject_files);
+            if as_json {
+                Ok(contract_to_json(&contract))
+            } else {
+                Ok(contract_to_text(&contract))
             }
         }
         "pin" => {
@@ -641,15 +812,28 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 .ok_or_else(|| CliErr::Error("observe requires --subject <id>".to_string()))?;
             let cwd = cwd_opt.as_deref().unwrap_or(base_dir);
             let log_path = log_opt.unwrap_or_else(|| default_log_path(px_path));
-            let rec = observe_subject(
-                &prog,
-                subj_id,
-                situation_opt.as_deref(),
-                rev_opt.as_deref(),
-                base_dir,
-                cwd,
-                &log_path,
-            )
+            let rec = if witness_fail {
+                observe_subject_witness_fail(
+                    &prog,
+                    subj_id,
+                    fail_cmd_opt.as_deref(),
+                    situation_opt.as_deref(),
+                    rev_opt.as_deref(),
+                    base_dir,
+                    cwd,
+                    &log_path,
+                )
+            } else {
+                observe_subject(
+                    &prog,
+                    subj_id,
+                    situation_opt.as_deref(),
+                    rev_opt.as_deref(),
+                    base_dir,
+                    cwd,
+                    &log_path,
+                )
+            }
             .map_err(|e| match e {
                 RunnerError::Tamper(s) => CliErr::Tamper(s),
                 RunnerError::Error(s) => CliErr::Error(s),
@@ -657,8 +841,13 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             if as_json {
                 Ok(record_to_json(&rec))
             } else {
+                let tag = if witness_fail {
+                    "WITNESS_FAIL"
+                } else {
+                    "OBSERVED"
+                };
                 Ok(format!(
-                    "OBSERVED seq={} subject={} outcome={} exit_code={} rev={} hash={}.. log={}",
+                    "{tag} seq={} subject={} outcome={} exit_code={} rev={} hash={}.. log={}",
                     rec.seq,
                     rec.subject_id,
                     rec.outcome.as_str(),
@@ -692,10 +881,16 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         item.seq, item.subject_id
                     ));
                 }
+                if !item.scope_matches_spec {
+                    drift_msgs.push(format!(
+                        "seq {} ({}): scope_sha256 drifted from current scoped source files",
+                        item.seq, item.subject_id
+                    ));
+                }
             }
             if !drift_msgs.is_empty() && !allow_spec_edit {
                 return Err(CliErr::Tamper(format!(
-                    "replay detected spec/artifact drift:\n  - {}",
+                    "replay detected spec/artifact/scope drift:\n  - {}",
                     drift_msgs.join("\n  - ")
                 )));
             }
@@ -713,12 +908,13 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         _ => String::new(),
                     };
                     lines.push(format!(
-                        "  #{} subject={} recorded={} cmd_match={} art_match={}{}",
+                        "  #{} subject={} recorded={} cmd_match={} art_match={} scope_match={}{}",
                         item.seq,
                         item.subject_id,
                         item.recorded_outcome.as_str(),
                         item.command_matches_spec,
                         item.artifact_matches_spec,
+                        item.scope_matches_spec,
                         exec_s
                     ));
                 }
@@ -1428,7 +1624,7 @@ fn replay_to_json(rep: &praxis::runner::ReplayReport) -> String {
         .iter()
         .map(|it| {
             format!(
-                "{{\"seq\":{},\"subject_id\":{},\"recorded_outcome\":{},\"replayed_outcome\":{},\"command_matches_spec\":{},\"artifact_matches_spec\":{},\"outcome_matches\":{}}}",
+                "{{\"seq\":{},\"subject_id\":{},\"recorded_outcome\":{},\"replayed_outcome\":{},\"command_matches_spec\":{},\"artifact_matches_spec\":{},\"scope_matches_spec\":{},\"outcome_matches\":{}}}",
                 it.seq,
                 jstr(&it.subject_id),
                 jstr(it.recorded_outcome.as_str()),
@@ -1437,6 +1633,7 @@ fn replay_to_json(rep: &praxis::runner::ReplayReport) -> String {
                     .unwrap_or_else(|| "null".to_string()),
                 it.command_matches_spec,
                 it.artifact_matches_spec,
+                it.scope_matches_spec,
                 it.outcome_matches
                     .map(|b| b.to_string())
                     .unwrap_or_else(|| "null".to_string())

@@ -8,26 +8,32 @@
 
 Praxis 面向**高度委托的 AI Agent（或失误/偷懒的实施方）**，而非对抗拥有宿主 root 权限的恶意操作系统内核。典型对抗行为包括：
 
-1. **伪绿（False Green）**：写空命令（`true`/`echo ok`）、空情形族、带 `sorry` 的 Lean 文件、或压根不跑观测而在 `.px` 里口头手写 `outcome=green`。
-2. **伪红（False Red）**：坏环境报错（退出码 `126`/`127` 或缺失同版本 `seen_green` 阳性基线）被当成“拦截生效”。
-3. **模态越界（Modality Overclaim）**：拿一两个样例测试冒充普遍成立（`general`）或形式必然（`necessary`）。
-4. **循环论证（Circular Derivation）**：先假定某候选结论算出派生数据，再拿派生数据反过来证明该结论。
-5. **静默篡改规格与日志（Silent Spec/Log Tampering）**：偷偷改松 `relation`/`cancel`、改弱 `subject.run`、或修改 `.obs.jsonl` 历史记录以消红。
-6. **静默误导人类（Silent Human Misdirection）**：在面向委托人的交还摘要中吞掉未保住关系或未决 `ask`、擅自宣告“任务已完成”、塞入中英文工程黑话、或把上游已破损的下游继续报绿。
+1. **伪绿（False Green）**：写空命令（`true`/`echo ok`）、写永真/空壳测试脚本（永远 `exit 0`）、空情形族、带 `sorry` 的 Lean 文件、或压根不跑观测而在 `.px` 里口头手写 `outcome=green`。
+2. **源码漂移偷渡（Unbound Source Drift）**：观测后悄悄修改多文件实现代码而不改 `.px` 或测试命令字符串，沿用旧绿灯蒙混过关。
+3. **伪红（False Red）**：坏环境报错（退出码 `126`/`127` 或缺失同版本 `seen_green` 阳性基线）被当成“拦截生效”。
+4. **模态越界（Modality Overclaim）**：拿一两个样例测试冒充普遍成立（`general`）或形式必然（`necessary`）。
+5. **循环论证（Circular Derivation）**：先假定某候选结论算出派生数据，再拿派生数据反过来证明该结论。
+6. **静默篡改规格、锁文件与日志（Silent Spec/Pin/Log Tampering）**：偷偷改松 `relation`/`cancel`/`scope`/`probe_fail`，甚至直接删除 `.pins` 再重跑 `praxis pin` 覆盖本地锁，或改写 `.obs.jsonl` 历史记录。
+7. **静默误导人类（Silent Human Misdirection）**：在面向委托人的交还摘要中篡改 `M/N` 汇总数、把未保住项混入已保住区、吞掉未决 `ask`、擅自宣告“任务已完成”、塞入中英黑话或代码标识符（`--flag`/`E_*`/`snake_case`/`camelCase`/路径），或把上游已破损的下游继续报绿。
 
 ---
 
 ## 2. 本内核明确保证什么（What `praxis-core` + `praxis-kernel` Guarantees）
 
-当 **`praxis-core <file.px> --require-obs-log`** 返回退出码 **`0`** 且其输出的 `.verdict.axioms` 中 **`kernel_checked: true` 且 `clean: true`** 时，由纯 Rust 零外部依赖、零 `unsafe`、零 I/O 的 `praxis-kernel` 保证：
+当 **`praxis-core <file.px> --git-base <rev> --require-obs-log --require-seen-red`** 返回退出码 **`0`** 且其输出的 `.verdict.axioms` 中 **`kernel_checked: true` 且 `clean: true`** 时，由纯 Rust 零外部依赖、零 `unsafe`、零 I/O 的 `praxis-kernel` 保证：
 
-1. **规格与产物零静默漂移**：若存在 `.pins`，所有受保护 `tobe`、`relation`（含 `cancel`/`depends`/`determinacy`）、`subject`、磁盘 `artifact` 字节、`situation`、`world`、`use` 均与锁定 SHA-256 精确一致；任意改动返回退出码 `3`。
-2. **实证哈希链完整且新鲜**：`.obs.jsonl` 的 FIPS 180-4 SHA-256 链条（`prev_hash -> record_hash`）与连续 `seq` 未被字节篡改（否则退出码 `3`）；每条支持性 `claim` 的 `obs_hash` 精确匹配对应记录，且该记录中的 `command_sha256` 与 `artifact_sha256` 与当前 `.px` 命令和磁盘产物字节完全一致（改完源码/命令未重测必报 `E_STALE_OBSERVATION`）。
-3. **无静默放行**：`TrustedAdmission::granted_by_user` 调用数为 `0`（未使用 `--allow-spec-edit`，无未绑定日志的纸面绿灯），无未决 `sorry`/`hole` 冒充保住。
-4. **反伪绿 / 反伪红 / 反模态越界 / 反循环论证**：I1–I12 硬不变量全部由纯净核确定性检验通过。
-5. **上游污点不静默污染下游**：名义门禁 `AdmittedProgram` 已验证 `depends` 无环（`E_DEPENDENCY_CYCLE`），任何上游失效沿依赖图 BFS 隔离下游并标注完整 `root_cause_chain`（`RelationStatus::Blocked`），独立健康分支照常评估。
-6. **含糊边界不越权定夺**：任何 `determinacy=vague` 关系在获得人类 `decide` 前恒处于 `VagueUndecided`（`HonestTier::UnverifiedOrBlocked`），并自动附带 `inquire` 最小区分场景交人拍板。
-7. **出站交还不静默漏报**：`praxis handback` 必过 `The Net`（`verify_handback_net`），任何漏掉非保住关系、漏掉开放 `ask`、出现越权完成词或泄漏中英黑话均置 `incomplete=true` 并以 `E_HANDBACK_NET_MISMATCH` 失败。
+1. **双层规格防篡改（`.pins` + 只读 `--git-base` 信任锚）**：
+   - 本地 `.pins` 核验所有受保护 `tobe`、`relation`（含 `cancel`/`depends`/`determinacy`）、`subject`（含 `scope`/`probe_fail`）、磁盘 `artifact` 字节、`situation`、`world`、`use`；
+   - `--git-base <rev>` 直接通过只读 `git show <rev>:<rel_path>` 抽取受保护基线规格并由纯内核 `compute_spec_pins_pure` 比对——**即使 Agent 删除 `.pins` 并私自重跑 `praxis pin`，改动已有规格仍无条件退出码 `3`**（新增关系允许；越权修改仅在显式 `--allow-spec-edit` 下放行并强制记 `GIT_ANCHOR_BYPASS†` + `clean=false`）。配套只读 CI 模板见 `.github/workflows/praxis-core.yml`。
+2. **多文件源码集合密码学绑定与新鲜度（`scope_sha256`）**：
+   - 声明 `subject.scope=[...]` 后，由 `praxis-kernel::obs::compute_scope_sha256` 在纯内核中对受管源码集合（排序相对路径 + 字节长度 + 原始字节）计算确定性 SHA-256 并写入 `.obs.jsonl` 哈希链；
+   - 集合内**任意文件被修改、新增或删除**均立即触发 `E_STALE_OBSERVATION` 并沿 `depends` BFS 隔离下游；无效/越界（`..`）/匹配 0 文件的 `scope` 触发 `E_INVALID_SCOPE`。
+3. **对称反空壳双见证门禁（`seen_red` + `--require-seen-red`）**：
+   - 对每个可执行 `outcome=green` 声明，要求配对一条同主体、真实 `Outcome::Red`（非 `exit 0`、非 `126/127 Unreadable`）的 `.obs.jsonl` 故障见证记录 `seen_red`；绑定 `probe_fail` 或 `--witness-fail` 时同步核对 `scope_sha256` 与 `artifact_sha256` 新鲜度；缺失或无效在 `--require-seen-red` 下硬拒 `E_NO_SEEN_RED`，默认模式登记 `NO_SEEN_RED_WITNESS†`。
+4. **无静默放行**：`TrustedAdmission::granted_by_user` 全仓仅 4 处白名单调用点（全部位于 `crates/praxis-kernel/src/praxis.rs`），`clean: true` 保证本次触发数为 `0`。
+5. **反伪绿 / 反伪红 / 反模态越界 / 反循环论证 / 深层依赖无栈溢出**：I1–I16 硬不变量全部确定性检验；`gate.rs` 采用显式堆栈迭代 DFS，2,000+ 节点深层依赖链/环路无递归栈溢出；500 轮确定性畸形 `.px`/`.obs.jsonl` 模糊测试 0 panic。
+6. **上游污点精准隔离与模糊边界阻断**：`AdmittedProgram` 沿 `depends` BFS 隔离下游并附完整 `root_cause_chain`；`determinacy=vague` 在获得人类 `decide` 前恒处于 `VagueUndecided` 并附 `inquire` 最小区分场景。
+7. **结构级 `The Net` 与 5 类形态级代码泄漏拦截**：`verify_handback_net` 逐分区回读默认交还文本，校验开头 `M/N` 汇总数、各分区条数、禁止非 `Held` 混入已保住区、禁止越权完成词，并在中英双语词表之上叠加 5 类受控形态检测（`--cli-flag`、`E_*`、`::`/源码路径与后缀、`snake_case`、`camelCase`/`PascalCase`）。
 8. **落盘写后回读**：`.pins`、`.obs.jsonl` 与 `.verdict.axioms` 全部执行 `write_temp -> read_back(解码复验) -> atomic rename`。
 
 ---
@@ -37,9 +43,9 @@ Praxis 面向**高度委托的 AI Agent（或失误/偷懒的实施方）**，�
 | 层次 | 信任对象 | 说明与缓解 |
 |---|---|---|
 | **T-Core** | `crates/praxis-kernel` + `crates/praxis-core` + Rust 编译器（`rustc` / `std`） | `praxis-kernel` 物理零 I/O、零第三方依赖、`#![forbid(unsafe_code)]`、`[profile.release] overflow-checks = true`；`praxis-core` 编译期不依赖 `runner`/`render`/主 CLI |
-| **T-OS** | 宿主机操作系统、文件系统原子 `rename`、SHA-256 与标准库 I/O | 假设攻击者未控制 OS 内核 |
-| **T-Tool** | `subject.run` 所调用的外部检验命令本身是否真的测到了宣称语义（编号假设 **`A*`**） | 内核验证命令非空、未被篡改且真实运行过，但**无法静态证明任意 shell 脚本语义等价于中文关系句**；详见第 4 节 |
-| **T-Human** | `tobe`、`relation`、`cancel`、`decide` 与 `praxis pin` 操作确由人类委托人审阅确认（编号假设 **`H*`**） | 需要委托人在首次 `pin` 与 `tobe changed`/`decide` 时亲自把关 |
+| **T-OS / Git** | 宿主机 OS、原子 `rename`、受保护分支上的只读 Git 基线 ref（如 `origin/main`） | 生产环境由独立只读 CI（`.github/workflows/praxis-core.yml`）在受保护 ref 上运行 `praxis-core --git-base` |
+| **T-Tool** | `subject.run` 与 `subject.probe_fail` 所表达的语义是否真切对应人类关系句（编号假设 **`A*`**） | `seen_red` 证明探针在故障注入下确能翻红，但仍无法静态阻止串通造假的假故障探针；详见第 4 节 |
+| **T-Human** | `tobe`、`relation`、`cancel`、`decide` 与基线分支合并确由人类委托人审阅确认（编号假设 **`H*`**） | 需要委托人在基线分支 PR 审批与 `tobe changed`/`decide` 时亲自把关 |
 
 ---
 
@@ -49,14 +55,15 @@ Praxis 面向**高度委托的 AI Agent（或失误/偷懒的实施方）**，�
 
 | 编号分组 | 典型条目 | 是否带 `†` | 已知绕过方式 | 现有缓解与人工审计要点 |
 |---|---|---|---|---|
-| **`T*`** | `SPEC_EDIT_BYPASS`（`--allow-spec-edit`） | **是（`†`）** | 跳过 `.pins` 锁定校验，强制 `clean=false` | 交付门禁必须要求 `clean: true`；人类复核 diff 后重新 `pin` |
-| **`T*`** | `UNLOGGED_PAPER_GREEN`（无 `.obs.jsonl` 纸面绿灯） | **是（`†`）** | 不运行 `observe` 直接手写 `outcome=green`，强制 `clean=false` 且层级封顶于 `BoundedOrAttention` | 生产/CI 必须启用 `--require-obs-log` 硬拒（`E_UNVERIFIED_CLAIM_LOG`） |
-| **`A*`** | 实质空壳脚本（Semantic No-Op） | **是（`†`）** | `subject.run` 不是内置黑名单（`true`/`echo ok`），但脚本内部写死 `exit 0` 或绕过真实被测代码 | 要求代理与审阅者执行 `SKILL.md` §4 **“故意破坏自测”** + 抽检 `subject.run` 与测试源码 |
-| **`A*`** | 运行时环境变量 / 非确定性外部依赖漂移 | 视情况 | `subject.run` 依赖未锁定的环境变量、系统时间或远程网络，导致 `observe` 当时为绿、事后不可复现 | 使用 `praxis replay --exec` 离线重放检验，并尽量将测试约束为离线纯函数 |
+| **`T*`** | `SPEC_EDIT_BYPASS`（`--allow-spec-edit`） | **是（`†`）** | 跳过 `.pins` 锁校验，强制 `clean=false` | 交付门禁要求 `clean: true`；人类复核 diff 后重新 `pin` |
+| **`T*`** | `GIT_ANCHOR_BYPASS`（`--git-base` + `--allow-spec-edit`） | **是（`†`）** | 跳过只读 Git 基线规格锚点校验，强制 `clean=false` | CI 禁止传 `--allow-spec-edit`；受保护分支变更须人类审批 |
+| **`T*`** | `UNLOGGED_PAPER_GREEN`（无 `.obs.jsonl` 纸面绿灯） | **是（`†`）** | 不运行 `observe` 直接手写 `outcome=green`，强制 `clean=false` 且层级封顶于 `BoundedOrAttention` | CI 与交付强制启用 `--require-obs-log` 硬拒（`E_UNVERIFIED_CLAIM_LOG`） |
+| **`A*`** | `NO_SEEN_RED_WITNESS`（缺失 `seen_red`） | **是（`†`）** | 空壳测试永远 `exit 0` 也能过普通检查 | CI 与交付强制启用 `--require-seen-red`（`E_NO_SEEN_RED`） |
+| **`A*`** | 串通式假故障探针（Colluding `probe_fail`） | **是（`†`）** | `run` 写死 `exit 0`、`probe_fail` 写死 `exit 1`，两者语义上与被测源码无关 | `probe_fail` 受 `.pins` 与 `--git-base` 锁定，由人类在初次立约时抽检确认它真正调用被测实现并注入真实故障（例如运行变异测试或真实反例） |
+| **`A*`** | 漏列 `scope` 文件或外部非确定性环境依赖 | 视情况 | 被测代码调用了未列入 `scope=[...]` 的共享依赖或远程服务 | 优先使用目录级 glob（如 `crates/praxis-kernel/src/**/*.rs`），并配合 `praxis replay --exec` 离线重放 |
 | **`M*`** | 有限模态外推（`cases` / `model` / `unchanged`） | 否（诚实声明） | 读者把 `SampledEquivalent` 或 `cases` 误读成普遍/必然成立 | `HonestTier`、`handback` 与 `praxis diff` 强制显式区分 `Equivalent` 与 `SampledEquivalent` |
-| **`H*`** | 无 `source` 的代拟关系或未承诺 `tobe` | 视情况 | 代理自行拟定偏弱的 `relation` 冒充委托人原意 | `handback` 边界提醒逐条点名“核验方先行代拟，请确认是否切中真实需要” |
-| **外生语言面** | 静态双语黑话表（25 英文 + 23 中文） | **易绕过（非完备防线）** | 仅是低成本“防走神烟雾报警器（lint）”，代理可用近义词、新缩写或结构性实现描述绕过，也可能与软件类任务本身词库撞车 | 需配合人工审阅 `handback`；后续真正可证伪检验是独立读者第一眼盲评（`r_first_glance_blind`）及受控活动词表（类 ASD-STE100） |
-| **物理外生** | 代理同时拥有写权限修改 `.px`、`.pins` 与 `.obs.jsonl` | **外生信任面** | 若同一进程可重写全部三个文件，单机文件锁无法替代只读权限或 Git 签名 | 推荐把 `.pins` 交由人类审阅合并（PR CODEOWNERS / 受保护分支）或独立 CI 运行 `praxis-core` |
+| **外生语言面** | 语义级近义词/隐晦技术转述 | **半开放（非自然语言理解器）** | 5 类形态拦截器已封堵确定性代码标识符（`--flag`/`E_*`/`snake_case`/`camelCase`/路径），但无法识别纯自然语言近义词转述或含混业务表述 | 须配合真实独立读者第一眼盲评对照实验（`r_first_glance_blind`，当前诚实保留 `sorry`）验证人类误判率 |
+| **物理外生** | 单机无受保护分支时代理拥有本地 Git 历史改写权 | **外生信任面** | 若代理可直接 `git commit --amend` 修改 `HEAD`，本地 `--git-base HEAD` 信任锚会被同机改写 | 必须以受保护远端基线（如 CI 中的 `origin/main` / PR `base.sha`）运行 `.github/workflows/praxis-core.yml` |
 
 ---
 
@@ -64,4 +71,4 @@ Praxis 面向**高度委托的 AI Agent（或失误/偷懒的实施方）**，�
 
 1. `praxis check` 返回 `0` 但 `clean=false` → **不算纯净全检通过**（存在 `TrustedAdmission` 或未闭环留白）。
 2. `./devloop.sh --quick` 通过 → **不算完整发布门禁通过**（末行必印 `QUICK_SKIP: kernel-mutation-tests`）。
-3. `modality=cases` / `general` 保住 → **绝不等于**形式必然成立（`necessary`），更**绝不等于**人类目标 `tobe` 已“完成”。
+3. `modality=cases` / `general` 保住（哪怕带齐 `scope_sha256` 与 `seen_red`）→ **绝不等于**形式必然成立（`necessary`），更**绝不等于**人类目标 `tobe` 已“完成”。
