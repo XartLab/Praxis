@@ -534,8 +534,8 @@ if [ "$QUICK" -eq 1 ]; then
   exit 0
 fi
 
-# Gate 9: Automated kernel soundness mutation suite (36/36 clean-compiling mutants must be KILLED).
-echo "[Gate 9/10] Running 36/36 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+# Gate 9: Automated kernel soundness mutation suite (39/39 clean-compiling mutants must be KILLED).
+echo "[Gate 9/10] Running 39/39 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 COLD_TARGET="/tmp/praxis_cold_budget_$$"
@@ -841,6 +841,14 @@ mutants = [
         "if false && !prog.glossaries.is_empty() {",
         ["-p", "praxis", "--test", "phase5_modular_glossary"],
     ),
+    # --- Phase 5 Wave 4B Kernel Soundness Mutant (M39, Issue #17) ---
+    (
+        "M39_ts_strict_eq_mutation_bypass",
+        "crates/praxis-kernel/src/mutate.rs",
+        'if three == b"===" {',
+        'if false && three == b"===" {',
+        ["-p", "praxis", "--test", "phase5_ts_go_mutate"],
+    ),
 ]
 
 killed = 0
@@ -941,4 +949,4 @@ print(
 )
 PY
 
-echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 36/36 mutants killed, E_* catalog synced, offline compile budget OK)."
+echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 39/39 mutants killed, E_* catalog synced, offline compile budget OK)."

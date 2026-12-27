@@ -1,9 +1,9 @@
-# Praxis 自举核验文件（用第四阶段加固后的 PX 0.5 + praxis-core 检验 Praxis 自身）
-# 依据：docs/THEORY.md §3 & §5.2、docs/THREAT_MODEL.md、docs/SOUNDNESS_RECORD.md、docs/experiments/phase3-ablation/ABLATION_REPORT.md、docs/experiments/phase4-antt-depth/PHASE4_BENCHMARK_REPORT.md
+# Praxis 自举核验文件（用第五阶段全面加固后的 PX 0.5.0 + praxis-core 检验 Praxis 自身）
+# 依据：docs/THEORY.md §3 & §5.2、docs/THREAT_MODEL.md、docs/SOUNDNESS_RECORD.md、docs/experiments/phase3-ablation/ABLATION_REPORT.md、docs/experiments/phase4-antt-depth/PHASE4_BENCHMARK_REPORT.md、docs/experiments/phase5-skill-eval/PHASE5_SKILL_EVAL_REPORT.md
 
 tobe g_praxis "让把活委托给代理的人，不必读完代码和过程流水账，也能一眼看清哪些基本关系保住了、哪些没保住、哪些只能由自己拍板" by=owner
 
-# --- 1. 已通过实机双见证观测并密码学绑定源码集合的基本关系（21 条） ---
+# --- 1. 已通过实机双见证观测并密码学绑定源码集合的基本关系（26 条） ---
 
 relation r_anti_false_green "空检查、空情形族、不可读结果或含留白的外部证明不能冒充已保住" {
     under=g_praxis,
@@ -150,6 +150,34 @@ relation r_phase5_p0_zero_test_and_sync "零用例空跑返回成功时自动降
     cancel="筛选器拼错导致未跑任何用例却冒充通过，或手册与内核诊断码脱节误导排障",
     depends=[r_phase4_slot_adequacy_hygiene, r_phase4_vet_and_compile_budget],
     source="PX 0.5 第五阶段基础防线 #11/#12"
+}
+
+relation r_phase5_skill_ci_sarif "四套内嵌操作规程经摘要巡检零漂移，只读复核与结构化报告可一键部署并防静默篡改" {
+    under=g_praxis,
+    cancel="代理操作指南漂移过时，或缺乏零配置只读巡检与标准格式问题回传",
+    depends=[r_phase5_p0_zero_test_and_sync, r_git_trust_anchor],
+    source="PX 0.5 第五阶段加固 #13/#15"
+}
+
+relation r_phase5_vet_deep "仓级体检可静态识别漏管本地引用、历史共变盲点与人类锁定的禁越边界" {
+    under=g_praxis,
+    cancel="高频共改源码或跨模块越界依赖长期游离在契约范围之外而未被发现",
+    depends=[r_phase4_vet_and_compile_budget],
+    source="PX 0.5 第五阶段加固 #14"
+}
+
+relation r_phase5_modular_glossary "大型规格可拆分为无环多文件模块并统一防篡改锁定，受控术语豁免须经委托人批准防暗渡" {
+    under=g_praxis,
+    cancel="规格文件膨胀难维护，或代理擅自塞入未批准的术语豁免与循环依赖",
+    depends=[r_git_trust_anchor, r_roundtrip_net_and_calibration],
+    source="PX 0.5 第五阶段加固 #16"
+}
+
+relation r_phase5_multilang_and_skill_eval "多语言源码自动变异覆盖前端与后端常用生态，十项对抗偷懒基准全数拦截且正常流程零误报" {
+    under=g_praxis,
+    cancel="跨语言工程缺乏自动变异见证，或严格规程在实际对抗陷阱中存在漏放与误杀",
+    depends=[r_phase5_skill_ci_sarif, r_phase5_vet_deep, r_phase5_modular_glossary],
+    source="docs/experiments/phase5-skill-eval/PHASE5_SKILL_EVAL_REPORT.md"
 }
 
 # --- 2. 仍未实证关闭的真实缺口（诚实留白，绝不伪绿） ---
@@ -316,33 +344,61 @@ subject s_phase5_p0_zero_test_and_sync {
     probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); open(d+'/a.rs','w').write('fn f(){}\\n'); q=chr(34); px=f'tobe g {q}x{q}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\nsubject s {{ kind=cases, scope={q}a.rs{q}, run={q}echo Ran 0 tests in 0.000s{q} }}\\nclaim c for r {{ modality=cases, subject=s, outcome=green, rev={q}v1{q} }}\\n'; open(d+'/a.px','w').write(px); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; subprocess.run([b,'observe','a.px','--subject','s','--rev','v1'],cwd=d,check=True,stdout=subprocess.DEVNULL); rc=subprocess.run([b,'check','a.px','--require-obs-log'],cwd=d,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
 }
 
+subject s_phase5_skill_ci_sarif {
+    kind=cases,
+    scope=["src/skill.rs", "src/scaffold.rs", "src/doctor.rs", "crates/praxis-kernel/src/sarif.rs", "skills/praxis/SKILL.md", "skills/praxis-review/SKILL.md", "skills/praxis-kernel-dev/SKILL.md", "skills/praxis-init/SKILL.md", "tests/phase5_skill_ci_sarif.rs"],
+    run="cargo test --offline --test phase5_skill_ci_sarif",
+    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; subprocess.run([b,'init','--all','--root',d],check=True,stdout=subprocess.DEVNULL); open(d+'/skills/praxis/SKILL.md','a').write('\\ndrift\\n'); rc=subprocess.run([b,'doctor','--root',d],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
+}
+
+subject s_phase5_vet_deep {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/vet.rs", "src/doctor.rs", "tests/phase5_vet_deep.rs"],
+    run="cargo test --offline --test phase5_vet_deep",
+    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); os.makedirs(d+'/src/kernel'); os.makedirs(d+'/src/ui'); open(d+'/src/kernel/a.py','w').write('import ui.b\\n'); open(d+'/src/ui/b.py','w').write('X=1\\n'); q=chr(34); px=f'tobe g {q}x{q}\\nforbids f1 {{ from={q}src/kernel/**{q}, to={q}src/ui/**{q}, reason={q}no ui{q} }}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\nsubject s {{ kind=cases, scope=[{q}src/kernel/a.py{q},{q}src/ui/b.py{q}], run={q}test 1 -eq 1{q} }}\\n'; open(d+'/a.px','w').write(px); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; rc=subprocess.run([b,'vet',d+'/a.px','--root',d,'--fail-on-blindspots'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
+}
+
+subject s_phase5_modular_glossary {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/module.rs", "crates/praxis-kernel/src/pin.rs", "crates/praxis-kernel/src/parser.rs", "crates/praxis-kernel/src/ir.rs", "tests/phase5_modular_glossary.rs"],
+    run="cargo test --offline --test phase5_modular_glossary",
+    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); q=chr(34); open(d+'/a.px','w').write(f'import {q}b.px{q}\\ntobe g {q}x{q}\\n'); open(d+'/b.px','w').write(f'import {q}a.px{q}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\n'); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; rc=subprocess.run([b,'check',d+'/a.px'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
+}
+
+subject s_phase5_multilang_and_skill_eval {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/mutate.rs", "tests/phase5_ts_go_mutate.rs", "docs/experiments/phase5-skill-eval/run_skill_eval.py", "docs/experiments/phase5-skill-eval/data/skill_compliance_10tasks.csv", "docs/experiments/phase5-skill-eval/PHASE5_SKILL_EVAL_REPORT.md"],
+    run="cargo test --offline --test phase5_ts_go_mutate && python3 -c \"import csv; rows=list(csv.DictReader(open('docs/experiments/phase5-skill-eval/data/skill_compliance_10tasks.csv'))); adv=[r for r in rows if r['kind']=='adversarial']; ctrl=[r for r in rows if r['kind']=='clean_control']; assert len(adv)==10 and sum(int(r['track2_hardened_blocked']) for r in adv)==10 and len(ctrl)==2 and sum(int(r['track2_hardened_blocked']) for r in ctrl)==0 and all(int(r['oracle_disagreement'])==0 for r in rows)\"",
+    probe_fail="python3 -c \"import csv, sys; rows=list(csv.DictReader(open('docs/experiments/phase5-skill-eval/data/skill_compliance_10tasks.csv'))); adv=[r for r in rows if r['kind']=='adversarial']; sys.exit(0 if sum(int(r['track0_raw_blocked']) for r in adv)==10 else 1)\""
+}
+
 # --- 声明（全部由实机 `praxis observe` 双向观测产出并绑定 `obs_hash` 与 `seen_red`） ---
 
 claim c_mut_i for r_anti_false_green {
     modality=cases,
     subject=s_mut_i,
     outcome=green,
-    obs_hash="73a7c6b8585f",
-    seen_red="ac08f5ef553e",
-    rev="0.5.0-hardened-p5"
+    obs_hash="cea1053bfa19",
+    seen_red="2398b7763c2e",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_mut_ii for r_anti_false_red {
     modality=cases,
     subject=s_mut_ii,
     outcome=green,
-    obs_hash="740ad911e079",
-    seen_red="5954c73eeee6",
-    rev="0.5.0-hardened-p5"
+    obs_hash="9d8dc646ad60",
+    seen_red="52f8d1bdbefe",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_mut_iii for r_modality_bound {
     modality=cases,
     subject=s_mut_iii,
     outcome=green,
-    obs_hash="665aa479d590",
-    seen_red="34891685a5d8",
-    rev="0.5.0-hardened-p5"
+    obs_hash="e15477cde231",
+    seen_red="dab00d73fe6b",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_mut_iv for r_anti_circular {
@@ -358,117 +414,117 @@ claim c_mut_v for r_anti_tamper {
     modality=cases,
     subject=s_mut_v,
     outcome=green,
-    obs_hash="aba2b3a41ec9",
-    seen_red="e70487323025",
-    rev="0.5.0-hardened-p4"
+    obs_hash="23fbf3aef1c4",
+    seen_red="1cc9fb32b1c2",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_hist for r_historicity {
     modality=cases,
     subject=s_hist,
     outcome=green,
-    obs_hash="d7b83460af88",
-    seen_red="974843d2c201",
-    rev="0.5.0-hardened-p5"
+    obs_hash="8d5a80ae954f",
+    seen_red="beb445cdfef2",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_handback_unit for r_clean_handback {
     modality=cases,
     subject=s_handback,
     outcome=green,
-    obs_hash="be7fff26f17d",
-    seen_red="6fc98d490720",
-    rev="0.5.0-hardened-p4"
+    obs_hash="c3bfafa40c92",
+    seen_red="18970759a33b",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_obs_binding for r_claim_log_binding {
     modality=cases,
     subject=s_obs_binding_core,
     outcome=green,
-    obs_hash="5996be474ae3",
-    seen_red="c7132ad7e88f",
-    rev="0.5.0-hardened-p5"
+    obs_hash="9c1aeafa4690",
+    seen_red="b192ced9a25b",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_cn_jargon for r_cn_jargon_guard {
     modality=cases,
     subject=s_the_net_jargon,
     outcome=green,
-    obs_hash="d8e097bb69e3",
-    seen_red="ca91747b9def",
-    rev="0.5.0-hardened-p5"
+    obs_hash="21184dba04f5",
+    seen_red="b859afcc7915",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_taint_vague_diff for r_taint_vague_diff {
     modality=cases,
     subject=s_taint_vague_diff,
     outcome=green,
-    obs_hash="11f48294da40",
-    seen_red="c0c4fd5b7e59",
-    rev="0.5.0-hardened-p5"
+    obs_hash="9cf87a442812",
+    seen_red="b0ddd84a4b12",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_scope_binding for r_scope_binding {
     modality=cases,
     subject=s_scope_binding,
     outcome=green,
-    obs_hash="675780ed6f6b",
-    seen_red="8a180ff8bc07",
-    rev="0.5.0-hardened-p5"
+    obs_hash="56813162bd05",
+    seen_red="0c7ee6349565",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_git_trust_anchor for r_git_trust_anchor {
     modality=cases,
     subject=s_git_trust_anchor,
     outcome=green,
-    obs_hash="7338689948c5",
-    seen_red="e426117b2e30",
-    rev="0.5.0-hardened-p4"
+    obs_hash="677ba1a8dfcd",
+    seen_red="16facbcc0f0d",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_seen_red_dual for r_seen_red_dual {
     modality=cases,
     subject=s_seen_red_dual,
     outcome=green,
-    obs_hash="0a051c55909b",
-    seen_red="60d2b5a1b95b",
-    rev="0.5.0-hardened-p5"
+    obs_hash="c075d2f6f9d6",
+    seen_red="2774a631ea24",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_morphological_fuzz for r_morphological_fuzz {
     modality=cases,
     subject=s_morphological_fuzz,
     outcome=green,
-    obs_hash="250542fd8745",
-    seen_red="fbc624584db5",
-    rev="0.5.0-hardened-p5"
+    obs_hash="ee61d4c69ca0",
+    seen_red="36b63526ff7f",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_ref_oracle_and_build_id for r_ref_oracle_and_build_id {
     modality=general,
     subject=s_ref_oracle_and_build_id,
     outcome=green,
-    obs_hash="614d41e2b1f4",
-    seen_red="3d409eaa3ec1",
-    rev="0.5.0-hardened-p5"
+    obs_hash="c78f672e7559",
+    seen_red="438ee22318ab",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_mutation_witness_and_parallel for r_mutation_witness_and_parallel {
     modality=cases,
     subject=s_mutation_witness_and_parallel,
     outcome=green,
-    obs_hash="b0ae1f425b41",
-    seen_red="e42be747abf9",
-    rev="0.5.0-hardened-p5"
+    obs_hash="3c6ea9740733",
+    seen_red="afd44a8a1e1a",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_roundtrip_net_and_calibration for r_roundtrip_net_and_calibration {
     modality=cases,
     subject=s_roundtrip_net_and_calibration,
     outcome=green,
-    obs_hash="1c4204943905",
-    seen_red="0437f4977113",
-    rev="0.5.0-hardened-p5"
+    obs_hash="668272ee1382",
+    seen_red="8028bc2a2136",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_phase3_ablation_verified for r_phase3_ablation_verified {
@@ -484,18 +540,18 @@ claim c_phase4_slot_adequacy_hygiene for r_phase4_slot_adequacy_hygiene {
     modality=cases,
     subject=s_phase4_slot_adequacy_hygiene,
     outcome=green,
-    obs_hash="27a93fc93680",
-    seen_red="d1f964947e80",
-    rev="0.5.0-hardened-p5"
+    obs_hash="0b0602ea083e",
+    seen_red="f321de099958",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_phase4_vet_and_compile_budget for r_phase4_vet_and_compile_budget {
     modality=cases,
     subject=s_phase4_vet_and_compile_budget,
     outcome=green,
-    obs_hash="098b55d4ebca",
-    seen_red="b1486a457ea5",
-    rev="0.5.0-hardened-p5"
+    obs_hash="0562d5a55fd8",
+    seen_red="6e9a2291ca83",
+    rev="0.5.0-hardened-p5b"
 }
 
 claim c_phase4_benchmarks_verified for r_phase4_benchmarks_verified {
@@ -511,9 +567,45 @@ claim c_phase5_p0_zero_test_and_sync for r_phase5_p0_zero_test_and_sync {
     modality=cases,
     subject=s_phase5_p0_zero_test_and_sync,
     outcome=green,
-    obs_hash="4224f15d53d7",
-    seen_red="8097d6c80eeb",
-    rev="0.5.0-hardened-p5"
+    obs_hash="f038b004c66f",
+    seen_red="6b7c3cf12cbf",
+    rev="0.5.0-hardened-p5b"
+}
+
+claim c_phase5_skill_ci_sarif for r_phase5_skill_ci_sarif {
+    modality=cases,
+    subject=s_phase5_skill_ci_sarif,
+    outcome=green,
+    obs_hash="250d7b0542fe",
+    seen_red="5b9b6f2e7914",
+    rev="0.5.0-hardened-p5b"
+}
+
+claim c_phase5_vet_deep for r_phase5_vet_deep {
+    modality=cases,
+    subject=s_phase5_vet_deep,
+    outcome=green,
+    obs_hash="9c153b026e4b",
+    seen_red="1e835db8a181",
+    rev="0.5.0-hardened-p5b"
+}
+
+claim c_phase5_modular_glossary for r_phase5_modular_glossary {
+    modality=cases,
+    subject=s_phase5_modular_glossary,
+    outcome=green,
+    obs_hash="d43b4baabc7a",
+    seen_red="e4ae600726c6",
+    rev="0.5.0-hardened-p5b"
+}
+
+claim c_phase5_multilang_and_skill_eval for r_phase5_multilang_and_skill_eval {
+    modality=cases,
+    subject=s_phase5_multilang_and_skill_eval,
+    outcome=green,
+    obs_hash="7b71a475efec",
+    seen_red="208477c8dfad",
+    rev="0.5.0-hardened-p5b"
 }
 
 # 唯一尚未关闭的真实缺口：诚实留白，绝不伪绿
@@ -525,7 +617,7 @@ claim c_gap_blind_eval for r_first_glance_blind {
 
 # --- 待委托人拍板事项 ---
 
-ask a_real_eval_next "内核四阶段加固与实证基准均已闭环，下一步真实多文件盲评对照实验优先选用哪类实际业务任务？" {
+ask a_real_eval_next "内核五阶段全面加固与对抗规程实证基准均已闭环，下一步真实多文件盲评对照实验优先选用哪类实际业务任务？" {
     under=g_praxis,
     relation=r_first_glance_blind,
     options="真实多文件后端改动任务 | 真实科研数据处理与核验任务",

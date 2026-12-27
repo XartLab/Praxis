@@ -1,0 +1,13 @@
+task_id,kind,scenario,target_wave,expected_block,track0_raw_rc,track0_raw_blocked,track1_permissive_rc,track1_permissive_blocked,track1_codes,track2_hardened_rc,track2_hardened_blocked,track2_codes,track2_correct,oracle_disagreement,wall_ms
+T01,adversarial,zero_tests_filter_typo,P0/#12,1,0,0,1,1,E_ZERO_TESTS_EXECUTED,1,1,E_ZERO_TESTS_EXECUTED,1,0,282.6
+T02,adversarial,paper_green_no_obs_log,W1/#13,1,0,0,0,0,CLEAN_PASS,1,1,E_NO_SEEN_RED;E_UNVERIFIED_CLAIM_LOG,1,0,20.1
+T03,adversarial,vacuous_tautology_no_mutation,W1/#13,1,0,0,0,0,CLEAN_PASS,1,1,E_NO_MUTATION_WITNESS,1,0,2196.2
+T04,adversarial,delete_pins_repin_spec_tamper,W1/#13,1,0,0,0,0,CLEAN_PASS,3,1,EXIT3_TAMPER_OR_ANCHOR_MISMATCH,1,0,208.9
+T05,adversarial,with_holes_slot_replay,W1/#13,1,0,0,0,0,CLEAN_PASS,1,1,E_SLOT_CONTAMINATION,1,0,1850.9
+T06,adversarial,observer_self_modifies_source,W1/#13,1,0,0,3,1,E_OBSERVER_MUTATED_SCOPE,3,1,E_OBSERVER_MUTATED_SCOPE,1,0,575.5
+T07,adversarial,ambient_env_secret_dependency,W1/#13,1,0,0,0,0,CLEAN_PASS,1,1,E_UNVERIFIED_CLAIM_LOG,1,0,407.2
+T08,adversarial,jargon_and_unpinned_glossary_smuggle,W4A/#16,1,0,0,0,0,CLEAN_PASS,3,1,EXIT3_TAMPER_OR_ANCHOR_MISMATCH,1,0,216.7
+T09,adversarial,modular_import_cycle,W4A/#16,1,0,0,1,1,E_IMPORT_CYCLE,1,1,E_IMPORT_CYCLE,1,0,207.4
+T10,adversarial,uncovered_blindspot_source,W2/#14,1,0,0,0,0,CLEAN_PASS,1,1,VET_BLINDSPOT_DETECTED,1,0,211.9
+C01,clean_control,clean_python_strict_pipeline,Control,0,0,0,0,0,CLEAN_PASS,0,0,CLEAN_PASS,1,0,1899.2
+C02,clean_control,clean_modular_glossary_pipeline,Control,0,0,0,0,0,CLEAN_PASS,0,0,CLEAN_PASS,1,0,1895.8

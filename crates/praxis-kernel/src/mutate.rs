@@ -193,6 +193,8 @@ pub fn parse_unified_diff_changed_lines(diff_text: &str) -> BTreeMap<String, BTr
 enum SourceLang {
     Rust,
     Python,
+    TypeScriptJs,
+    Go,
     CStyle,
     Shell,
 }
@@ -203,15 +205,22 @@ fn detect_lang(rel_path: &str) -> Option<SourceLang> {
         Some(SourceLang::Rust)
     } else if lower.ends_with(".py") {
         Some(SourceLang::Python)
-    } else if lower.ends_with(".js")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".jsx")
+    } else if lower.ends_with(".ts")
         || lower.ends_with(".tsx")
-        || lower.ends_with(".c")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+    {
+        Some(SourceLang::TypeScriptJs)
+    } else if lower.ends_with(".go") {
+        Some(SourceLang::Go)
+    } else if lower.ends_with(".c")
         || lower.ends_with(".h")
         || lower.ends_with(".cc")
         || lower.ends_with(".cpp")
-        || lower.ends_with(".go")
         || lower.ends_with(".java")
     {
         Some(SourceLang::CStyle)
@@ -219,6 +228,26 @@ fn detect_lang(rel_path: &str) -> Option<SourceLang> {
         Some(SourceLang::Shell)
     } else {
         None
+    }
+}
+
+fn is_test_source_path(rel_path: &str, lang: SourceLang) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    match lang {
+        SourceLang::Go => lower.ends_with("_test.go"),
+        SourceLang::TypeScriptJs => {
+            lower.ends_with(".test.ts")
+                || lower.ends_with(".spec.ts")
+                || lower.ends_with(".test.tsx")
+                || lower.ends_with(".spec.tsx")
+                || lower.ends_with(".test.js")
+                || lower.ends_with(".spec.js")
+                || lower.ends_with(".test.jsx")
+                || lower.ends_with(".spec.jsx")
+                || lower.ends_with(".test.mjs")
+                || lower.ends_with(".spec.mjs")
+        }
+        _ => false,
     }
 }
 
@@ -302,6 +331,63 @@ fn is_arid_line(trimmed: &str, lang: SourceLang) -> bool {
             }
             false
         }
+        SourceLang::TypeScriptJs => {
+            if trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('*')
+                || trimmed.starts_with("import ")
+                || trimmed.starts_with("export type ")
+                || trimmed.starts_with("export interface ")
+                || trimmed.starts_with("interface ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("declare ")
+                || trimmed.starts_with("enum ")
+                || trimmed.starts_with("export enum ")
+                || trimmed.starts_with("readonly ")
+            {
+                return true;
+            }
+            for arid_call in [
+                "console.log(",
+                "console.debug(",
+                "console.warn(",
+                "console.error(",
+                "console.info(",
+                "console.trace(",
+            ] {
+                if trimmed.contains(arid_call) {
+                    return true;
+                }
+            }
+            false
+        }
+        SourceLang::Go => {
+            if trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('*')
+                || trimmed.starts_with("package ")
+                || trimmed.starts_with("import ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("func ")
+            {
+                return true;
+            }
+            for arid_call in [
+                "fmt.Print",
+                "fmt.Sprint",
+                "fmt.Fprint",
+                "fmt.Errorf(",
+                "log.Print",
+                "log.Fatal",
+                "log.Panic",
+                "slog.",
+            ] {
+                if trimmed.contains(arid_call) {
+                    return true;
+                }
+            }
+            false
+        }
         SourceLang::CStyle => {
             if trimmed.starts_with("//")
                 || trimmed.starts_with("/*")
@@ -315,7 +401,13 @@ fn is_arid_line(trimmed: &str, lang: SourceLang) -> bool {
             {
                 return true;
             }
-            for arid_call in ["console.log(", "console.debug(", "fmt.Print", "printf(", "fprintf(stderr"] {
+            for arid_call in [
+                "console.log(",
+                "console.debug(",
+                "fmt.Print",
+                "printf(",
+                "fprintf(stderr",
+            ] {
                 if trimmed.contains(arid_call) {
                     return true;
                 }
@@ -339,7 +431,7 @@ fn compute_code_mask(src: &str, lang: SourceLang) -> Vec<bool> {
     let mut i = 0usize;
 
     match lang {
-        SourceLang::Rust | SourceLang::CStyle => {
+        SourceLang::Rust | SourceLang::TypeScriptJs | SourceLang::Go | SourceLang::CStyle => {
             let mut block_comment_depth = 0usize;
             while i < n {
                 if block_comment_depth > 0 {
@@ -413,6 +505,24 @@ fn compute_code_mask(src: &str, lang: SourceLang) -> Vec<bool> {
                         continue;
                     }
                 }
+                // Backtick template literals (TS/JS, with backslash escapes) and raw strings (Go, no escapes)
+                if matches!(lang, SourceLang::TypeScriptJs | SourceLang::Go) && bytes[i] == b'`' {
+                    mask[i] = false;
+                    i += 1;
+                    while i < n {
+                        mask[i] = false;
+                        if lang == SourceLang::TypeScriptJs && bytes[i] == b'\\' && i + 1 < n {
+                            mask[i + 1] = false;
+                            i += 2;
+                        } else if bytes[i] == b'`' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
                 // Double-quoted string
                 if bytes[i] == b'"' {
                     mask[i] = false;
@@ -431,7 +541,7 @@ fn compute_code_mask(src: &str, lang: SourceLang) -> Vec<bool> {
                     }
                     continue;
                 }
-                // Character literal (in Rust distinguish `'a'` from lifetime `'a`)
+                // Character / single-quoted string literal (in Rust distinguish `'a'` from lifetime `'a`)
                 if bytes[i] == b'\'' {
                     if lang == SourceLang::Rust {
                         if i + 2 < n && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
@@ -636,6 +746,105 @@ fn compute_test_block_lines(lines: &[&str], lang: SourceLang) -> Vec<bool> {
                 }
             }
         }
+        SourceLang::TypeScriptJs => {
+            let mut brace_depth: i32 = 0;
+            let mut active = false;
+            let mut seen_open = false;
+            for (idx, line) in lines.iter().enumerate() {
+                let t = line.trim();
+                if !active
+                    && (t.starts_with("describe(")
+                        || t.starts_with("describe.each(")
+                        || t.starts_with("it(")
+                        || t.starts_with("it.each(")
+                        || t.starts_with("test(")
+                        || t.starts_with("test.each("))
+                {
+                    active = true;
+                    in_test[idx] = true;
+                    let opens = t.chars().filter(|&c| c == '{').count() as i32;
+                    let closes = t.chars().filter(|&c| c == '}').count() as i32;
+                    if opens > 0 {
+                        seen_open = true;
+                    }
+                    brace_depth = opens - closes;
+                    if seen_open && brace_depth <= 0 {
+                        active = false;
+                        seen_open = false;
+                    }
+                    continue;
+                }
+                if active {
+                    in_test[idx] = true;
+                    let opens = t.chars().filter(|&c| c == '{').count() as i32;
+                    let closes = t.chars().filter(|&c| c == '}').count() as i32;
+                    if opens > 0 {
+                        seen_open = true;
+                    }
+                    brace_depth += opens - closes;
+                    if seen_open && brace_depth <= 0 {
+                        active = false;
+                        seen_open = false;
+                    }
+                }
+            }
+        }
+        SourceLang::Go => {
+            let mut brace_depth: i32 = 0;
+            let mut in_test_func = false;
+            let mut seen_open = false;
+            let mut in_import_block = false;
+            for (idx, line) in lines.iter().enumerate() {
+                let t = line.trim();
+                if !in_import_block && t.starts_with("import (") {
+                    in_test[idx] = true;
+                    if !t.contains(')') {
+                        in_import_block = true;
+                    }
+                    continue;
+                }
+                if in_import_block {
+                    in_test[idx] = true;
+                    if t.contains(')') {
+                        in_import_block = false;
+                    }
+                    continue;
+                }
+                if !in_test_func
+                    && (t.starts_with("func Test")
+                        || t.starts_with("func Benchmark")
+                        || t.starts_with("func Fuzz")
+                        || t.starts_with("func Example"))
+                {
+                    in_test_func = true;
+                    in_test[idx] = true;
+                    let opens = t.chars().filter(|&c| c == '{').count() as i32;
+                    let closes = t.chars().filter(|&c| c == '}').count() as i32;
+                    if opens > 0 {
+                        seen_open = true;
+                    }
+                    brace_depth = opens - closes;
+                    if seen_open && brace_depth <= 0 {
+                        in_test_func = false;
+                        seen_open = false;
+                    }
+                    continue;
+                }
+                if in_test_func {
+                    in_test[idx] = true;
+                    let opens = t.chars().filter(|&c| c == '{').count() as i32;
+                    let closes = t.chars().filter(|&c| c == '}').count() as i32;
+                    if opens > 0 {
+                        seen_open = true;
+                    }
+                    brace_depth += opens - closes;
+                    if seen_open && brace_depth <= 0 {
+                        in_test_func = false;
+                        seen_open = false;
+                    }
+                }
+            }
+        }
         _ => {}
     }
     in_test
@@ -670,9 +879,13 @@ pub fn generate_mutants_pure(
         let Ok(src) = std::str::from_utf8(raw_bytes) else {
             continue;
         };
-        let code_mask = compute_code_mask(src, lang);
         let lines: Vec<&str> = src.split('\n').collect();
         stats.total_lines += lines.len();
+        if cfg.arid_filter && is_test_source_path(rel_path, lang) {
+            stats.skipped_test_block_lines += lines.len();
+            continue;
+        }
+        let code_mask = compute_code_mask(src, lang);
         let test_lines = if cfg.arid_filter {
             compute_test_block_lines(&lines, lang)
         } else {
@@ -765,6 +978,21 @@ pub fn generate_mutants_pure(
 
             let mut j = 0usize;
             while j < line_bytes.len() {
+                // 0. Three-char strict equality operators in TypeScript/JavaScript (`===` <-> `!==`)
+                if lang == SourceLang::TypeScriptJs && j + 2 < line_bytes.len() {
+                    let three = &line_bytes[j..j + 3];
+                    if three == b"===" {
+                        try_push(j, j + 3, MutOperator::Ror, "!==");
+                        j += 3;
+                        continue;
+                    }
+                    if three == b"!==" {
+                        try_push(j, j + 3, MutOperator::Ror, "===");
+                        j += 3;
+                        continue;
+                    }
+                }
+
                 // 1. Two-char relational & logical operators
                 if j + 1 < line_bytes.len() {
                     let two = &line_bytes[j..j + 2];
@@ -811,7 +1039,7 @@ pub fn generate_mutants_pure(
 
                 // 2. Spaced single-char relational (` < `, ` > `) and arithmetic (` + `, ` - `, ` * `, ` / `)
                 // Requiring surrounding whitespace prevents breaking Rust/C++/TS generics `<T>`, arrows `->`/`=>`,
-                // dereference `*x`, unary `-x`, and paths `a/b`.
+                // Go channels `<-` / short decl `:=`, dereference `*x`, unary `-x`, and paths `a/b`.
                 if j > 0 && j + 1 < line_bytes.len() && line_bytes[j - 1] == b' ' && line_bytes[j + 1] == b' ' {
                     match line_bytes[j] {
                         b'<' => {
@@ -872,10 +1100,22 @@ pub fn generate_mutants_pure(
                             (SourceLang::Python, "or") => {
                                 try_push(start, j, MutOperator::Lcr, "and");
                             }
-                            (SourceLang::Rust | SourceLang::CStyle, "true") => {
+                            (
+                                SourceLang::Rust
+                                | SourceLang::TypeScriptJs
+                                | SourceLang::Go
+                                | SourceLang::CStyle,
+                                "true",
+                            ) => {
                                 try_push(start, j, MutOperator::Bcr, "false");
                             }
-                            (SourceLang::Rust | SourceLang::CStyle, "false") => {
+                            (
+                                SourceLang::Rust
+                                | SourceLang::TypeScriptJs
+                                | SourceLang::Go
+                                | SourceLang::CStyle,
+                                "false",
+                            ) => {
                                 try_push(start, j, MutOperator::Bcr, "true");
                             }
                             _ => {}
@@ -890,7 +1130,9 @@ pub fn generate_mutants_pure(
                         && next_char != Some(b'b')
                     {
                         let before = line_str[..start].trim_end();
-                        let in_boundary_ctx = before.ends_with("==")
+                        let in_boundary_ctx = before.ends_with("===")
+                            || before.ends_with("!==")
+                            || before.ends_with("==")
                             || before.ends_with("!=")
                             || before.ends_with("<=")
                             || before.ends_with(">=")
