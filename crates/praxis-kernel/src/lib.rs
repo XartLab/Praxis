@@ -20,6 +20,7 @@ pub mod pin;
 pub mod praxis;
 pub mod render;
 pub mod trust;
+pub mod vet;
 
 /// Compile-time deterministic SHA-256 fingerprint over all `crates/praxis-kernel/src/*.rs` sources.
 /// Analogous to AnTT's ELF `NT_GNU_BUILD_ID` identity binding.

@@ -20,7 +20,9 @@ use crate::ir::{
     escape_str, BrokeEvent, Claim, ClaimVerdict, Determinacy, Modality, Outcome, Program, Relation,
     Subject, SubjectKind,
 };
-use crate::obs::{compute_scope_sha256, ObservationRecord};
+use crate::obs::{
+    compute_kill_ratio_pct, compute_scope_sha256, MutationWitnessMeta, ObservationRecord,
+};
 use crate::pin::ArtifactMap;
 use crate::trust::{
     AdmissionKind, AssumptionGroup, EvidenceCalibration, NumberedAssumption, TrustedAdmission,
@@ -49,6 +51,13 @@ pub struct VerifyOptions {
     /// If true, every executable subject's `outcome=green` claim MUST bind an automated clean-compiling
     /// source-mutation witness (`mutation_witness` in `.obs.jsonl`), blocking colluding manual `probe_fail`.
     pub require_mutation_witness: bool,
+    /// Optional AnTT-style strict slot requirement (e.g. `Some("without-holes")`).
+    /// Rejects cross-slot or unstamped logs, and under `"without-holes"` forbids `sorry`/holes & `TrustedAdmission`.
+    pub require_slot: Option<String>,
+    /// Optional minimum clean-evaluable mutation kill ratio percentage (`0..=100`, integer floor).
+    pub min_kill_ratio_pct: Option<u8>,
+    /// If true, every matched observation record MUST have been recorded under `--clean-env`.
+    pub require_clean_env: bool,
     /// If true, pin verification was bypassed via `--allow-spec-edit` (records `TrustedAdmission` -> `clean = false`).
     pub allow_spec_edit: bool,
     /// If true, `--git-base <rev>` drift was bypassed via `--allow-spec-edit` (records `GitAnchorBypass` -> `clean = false`).
@@ -340,6 +349,22 @@ fn is_noop_command(cmd: &str) -> bool {
         lower.as_str(),
         "true" | ":" | "exit 0" | "/bin/true" | "/usr/bin/true" | "echo ok" | "echo pass"
     )
+}
+
+fn slot_matches_required(record_slot: &str, required_slot: &str) -> bool {
+    record_slot == required_slot
+}
+
+fn clean_env_satisfied(env_mode: &str) -> bool {
+    env_mode.starts_with("clean")
+}
+
+fn without_holes_has_contamination(has_trusted_admissions: bool, has_sorry_or_hole: bool) -> bool {
+    has_trusted_admissions || has_sorry_or_hole
+}
+
+fn kill_ratio_meets_min(mw: &MutationWitnessMeta, min_pct: u8) -> bool {
+    compute_kill_ratio_pct(mw) >= (min_pct as usize)
 }
 
 /// Scan a Lean source file for uncommented standalone `sorry` tokens.
@@ -1424,7 +1449,46 @@ pub fn verify_praxis_pure(
                                             .or_insert_with(|| "STALE_OBSERVATION".to_string());
                                         claim_ok = false;
                                     } else {
-                                        log_verified_claim_ids.insert(c.id.clone());
+                                        let mut rec_hygiene_ok = true;
+                                        if let Some(ref req_slot) = opts.require_slot {
+                                            if !slot_matches_required(&rec.slot, req_slot) {
+                                                hard_violations.push(HardViolation {
+                                                    code: "E_SLOT_CONTAMINATION",
+                                                    line: c.line,
+                                                    entity: c.id.clone(),
+                                                    message: format!(
+                                                        "claim '{}' obs_hash='{}' matched log record #{} from slot '{}' (required slot '{}')",
+                                                        c.id, prefix, rec.seq, rec.slot, req_slot
+                                                    ),
+                                                });
+                                                taint_sources
+                                                    .entry(c.relation.clone())
+                                                    .or_insert_with(|| "SLOT_CONTAMINATION".to_string());
+                                                claim_ok = false;
+                                                rec_hygiene_ok = false;
+                                            }
+                                        }
+                                        if opts.require_clean_env
+                                            && !clean_env_satisfied(&rec.env_mode)
+                                        {
+                                            hard_violations.push(HardViolation {
+                                                code: "E_UNCLEAN_ENV_OBSERVATION",
+                                                line: c.line,
+                                                entity: c.id.clone(),
+                                                message: format!(
+                                                    "claim '{}' obs_hash='{}' matched log record #{} without --clean-env hygiene (env_mode='{}')",
+                                                    c.id, prefix, rec.seq, rec.env_mode
+                                                ),
+                                            });
+                                            taint_sources
+                                                .entry(c.relation.clone())
+                                                .or_insert_with(|| "UNCLEAN_ENV_OBSERVATION".to_string());
+                                            claim_ok = false;
+                                            rec_hygiene_ok = false;
+                                        }
+                                        if rec_hygiene_ok {
+                                            log_verified_claim_ids.insert(c.id.clone());
+                                        }
                                         if !rec.kernel_build_id.is_empty()
                                             && rec.kernel_build_id != PRAXIS_KERNEL_BUILD_ID
                                         {
@@ -1497,7 +1561,46 @@ pub fn verify_praxis_pure(
                                         .or_insert_with(|| "STALE_OBSERVATION".to_string());
                                     claim_ok = false;
                                 } else {
-                                    log_verified_claim_ids.insert(c.id.clone());
+                                    let mut rec_hygiene_ok = true;
+                                    if let Some(ref req_slot) = opts.require_slot {
+                                        if !slot_matches_required(&rec.slot, req_slot) {
+                                            hard_violations.push(HardViolation {
+                                                code: "E_SLOT_CONTAMINATION",
+                                                line: c.line,
+                                                entity: c.id.clone(),
+                                                message: format!(
+                                                    "claim '{}' matched log record #{} from slot '{}' (required slot '{}')",
+                                                    c.id, rec.seq, rec.slot, req_slot
+                                                ),
+                                            });
+                                            taint_sources
+                                                .entry(c.relation.clone())
+                                                .or_insert_with(|| "SLOT_CONTAMINATION".to_string());
+                                            claim_ok = false;
+                                            rec_hygiene_ok = false;
+                                        }
+                                    }
+                                    if opts.require_clean_env
+                                        && !clean_env_satisfied(&rec.env_mode)
+                                    {
+                                        hard_violations.push(HardViolation {
+                                            code: "E_UNCLEAN_ENV_OBSERVATION",
+                                            line: c.line,
+                                            entity: c.id.clone(),
+                                            message: format!(
+                                                "claim '{}' matched log record #{} without --clean-env hygiene (env_mode='{}')",
+                                                c.id, rec.seq, rec.env_mode
+                                            ),
+                                        });
+                                        taint_sources
+                                            .entry(c.relation.clone())
+                                            .or_insert_with(|| "UNCLEAN_ENV_OBSERVATION".to_string());
+                                        claim_ok = false;
+                                        rec_hygiene_ok = false;
+                                    }
+                                    if rec_hygiene_ok {
+                                        log_verified_claim_ids.insert(c.id.clone());
+                                    }
                                     if !rec.kernel_build_id.is_empty()
                                         && rec.kernel_build_id != PRAXIS_KERNEL_BUILD_ID
                                     {
@@ -1604,7 +1707,7 @@ pub fn verify_praxis_pure(
                 }
             }
 
-            // P2-3 + I17/I18: Symmetric anti-vacuous test gate (`seen_red` + automated clean-compiling `mutation_witness`).
+            // P2-3 + I17/I18/I23/I24/I27: Symmetric anti-vacuous test gate (`seen_red` + automated clean-compiling `mutation_witness`).
             if c.verdict.is_supporting()
                 && c.outcome == Some(Outcome::Green)
                 && subj.run.as_deref().map(|r| !is_noop_command(r)).unwrap_or(false)
@@ -1700,6 +1803,82 @@ pub fn verify_praxis_pure(
                                         });
                                         claim_ok = false;
                                     } else {
+                                        if let Some(ref req_slot) = opts.require_slot {
+                                            if !slot_matches_required(&red_rec.slot, req_slot) {
+                                                hard_violations.push(HardViolation {
+                                                    code: "E_SLOT_CONTAMINATION",
+                                                    line: c.line,
+                                                    entity: c.id.clone(),
+                                                    message: format!(
+                                                        "claim '{}' mutation witness record #{} came from slot '{}' (required slot '{}')",
+                                                        c.id, red_rec.seq, red_rec.slot, req_slot
+                                                    ),
+                                                });
+                                                taint_sources
+                                                    .entry(c.relation.clone())
+                                                    .or_insert_with(|| "SLOT_CONTAMINATION".to_string());
+                                                claim_ok = false;
+                                            }
+                                        }
+                                        if opts.require_clean_env
+                                            && !clean_env_satisfied(&red_rec.env_mode)
+                                        {
+                                            hard_violations.push(HardViolation {
+                                                code: "E_UNCLEAN_ENV_OBSERVATION",
+                                                line: c.line,
+                                                entity: c.id.clone(),
+                                                message: format!(
+                                                    "claim '{}' mutation witness record #{} lacked --clean-env hygiene (env_mode='{}')",
+                                                    c.id, red_rec.seq, red_rec.env_mode
+                                                ),
+                                            });
+                                            taint_sources
+                                                .entry(c.relation.clone())
+                                                .or_insert_with(|| "UNCLEAN_ENV_OBSERVATION".to_string());
+                                            claim_ok = false;
+                                        }
+                                        // I24: Configurable mutation adequacy threshold over clean evaluable mutants.
+                                        if let Some(min_pct) = opts.min_kill_ratio_pct {
+                                            if !kill_ratio_meets_min(mw, min_pct) {
+                                                let evaluable = mw.killed.saturating_add(mw.survived);
+                                                let ratio_pct = compute_kill_ratio_pct(mw);
+                                                hard_violations.push(HardViolation {
+                                                    code: "E_INSUFFICIENT_KILL_RATIO",
+                                                    line: c.line,
+                                                    entity: c.id.clone(),
+                                                    message: format!(
+                                                        "claim '{}' mutation kill ratio {}/{} ({}%) is below required --min-kill-ratio {}% (compile_err={}, timeout={} excluded)",
+                                                        c.id, mw.killed, evaluable, ratio_pct, min_pct, mw.compile_errors, mw.timeouts
+                                                    ),
+                                                });
+                                                taint_sources
+                                                    .entry(c.relation.clone())
+                                                    .or_insert_with(|| "INSUFFICIENT_KILL_RATIO".to_string());
+                                                claim_ok = false;
+                                            }
+                                        }
+                                        if mw.survived > 0 {
+                                            let evaluable = mw.killed.saturating_add(mw.survived);
+                                            let ratio_pct = compute_kill_ratio_pct(mw);
+                                            numbered_assumptions.push(NumberedAssumption {
+                                                id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+                                                group: AssumptionGroup::ArtifactOrCommand,
+                                                category: "MUTATION_SURVIVORS",
+                                                entity: c.id.clone(),
+                                                summary: format!(
+                                                    "claim '{}' on subject '{}' had {} surviving clean-compiling mutant(s) ({}/{} = {}% kill ratio)",
+                                                    c.id, subj.id, mw.survived, mw.killed, evaluable, ratio_pct
+                                                ),
+                                                evidence_basis: format!(
+                                                    "automated mutation witness {} ({} killed, {} survived)",
+                                                    mw.engine, mw.killed, mw.survived
+                                                ),
+                                                calibration: EvidenceCalibration::Measured,
+                                                affected_relations: vec![c.relation.clone()],
+                                                breakable_by: "untested branch or boundary condition exposed by surviving mutant(s)".to_string(),
+                                                agent_exploitable: true,
+                                            });
+                                        }
                                         for a in &mut numbered_assumptions {
                                             if a.category == "SHELL_CORRESPONDENCE"
                                                 && a.entity == subj.id
@@ -1791,42 +1970,93 @@ pub fn verify_praxis_pure(
                                             ),
                                         });
                                         claim_ok = false;
-                                    } else if opts.require_mutation_witness {
-                                        // I18 strict lane: manual probe_fail / ad-hoc red cannot satisfy --require-mutation-witness.
-                                        hard_violations.push(HardViolation {
-                                            code: "E_NO_MUTATION_WITNESS",
-                                            line: c.line,
-                                            entity: c.id.clone(),
-                                            message: format!(
-                                                "claim '{}' on subject '{}' cites manual seen_red='{}' without an automated clean-compiling mutation witness (--require-mutation-witness enforced)",
-                                                c.id, subj.id, red_prefix
-                                            ),
-                                        });
-                                        claim_ok = false;
                                     } else {
-                                        for a in &mut numbered_assumptions {
-                                            if a.category == "SHELL_CORRESPONDENCE"
-                                                && a.entity == subj.id
-                                            {
-                                                a.evidence_basis = "SHA-256 command fingerprint + exit code + verified seen_red dual witness".to_string();
+                                        if let Some(ref req_slot) = opts.require_slot {
+                                            if !slot_matches_required(&red_rec.slot, req_slot) {
+                                                hard_violations.push(HardViolation {
+                                                    code: "E_SLOT_CONTAMINATION",
+                                                    line: c.line,
+                                                    entity: c.id.clone(),
+                                                    message: format!(
+                                                        "claim '{}' seen_red record #{} came from slot '{}' (required slot '{}')",
+                                                        c.id, red_rec.seq, red_rec.slot, req_slot
+                                                    ),
+                                                });
+                                                taint_sources
+                                                    .entry(c.relation.clone())
+                                                    .or_insert_with(|| "SLOT_CONTAMINATION".to_string());
+                                                claim_ok = false;
                                             }
                                         }
-                                        // Non-strict mode still flags manual seen_red as agent-exploitable (colluding probe_fail).
-                                        numbered_assumptions.push(NumberedAssumption {
-                                            id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
-                                            group: AssumptionGroup::ArtifactOrCommand,
-                                            category: "COLLUDING_PROBE_UNCHECKED",
-                                            entity: c.id.clone(),
-                                            summary: format!(
-                                                "claim '{}' on subject '{}' relies on manual seen_red witness without automated source mutation",
-                                                c.id, subj.id
-                                            ),
-                                            evidence_basis: "manual probe_fail or TDD seen_red record (no mutation_witness)".to_string(),
-                                            calibration: EvidenceCalibration::Manual,
-                                            affected_relations: vec![c.relation.clone()],
-                                            breakable_by: "agent authoring a colluding probe_fail script while keeping subject.run vacuous".to_string(),
-                                            agent_exploitable: true,
-                                        });
+                                        if opts.require_clean_env
+                                            && !clean_env_satisfied(&red_rec.env_mode)
+                                        {
+                                            hard_violations.push(HardViolation {
+                                                code: "E_UNCLEAN_ENV_OBSERVATION",
+                                                line: c.line,
+                                                entity: c.id.clone(),
+                                                message: format!(
+                                                    "claim '{}' seen_red record #{} lacked --clean-env hygiene (env_mode='{}')",
+                                                    c.id, red_rec.seq, red_rec.env_mode
+                                                ),
+                                            });
+                                            taint_sources
+                                                .entry(c.relation.clone())
+                                                .or_insert_with(|| "UNCLEAN_ENV_OBSERVATION".to_string());
+                                            claim_ok = false;
+                                        }
+                                        if let Some(min_pct) = opts.min_kill_ratio_pct {
+                                            hard_violations.push(HardViolation {
+                                                code: "E_INSUFFICIENT_KILL_RATIO",
+                                                line: c.line,
+                                                entity: c.id.clone(),
+                                                message: format!(
+                                                    "claim '{}' on subject '{}' has no automated mutation witness to satisfy --min-kill-ratio {}%",
+                                                    c.id, subj.id, min_pct
+                                                ),
+                                            });
+                                            taint_sources
+                                                .entry(c.relation.clone())
+                                                .or_insert_with(|| "INSUFFICIENT_KILL_RATIO".to_string());
+                                            claim_ok = false;
+                                        }
+                                        if opts.require_mutation_witness {
+                                            // I18 strict lane: manual probe_fail / ad-hoc red cannot satisfy --require-mutation-witness.
+                                            hard_violations.push(HardViolation {
+                                                code: "E_NO_MUTATION_WITNESS",
+                                                line: c.line,
+                                                entity: c.id.clone(),
+                                                message: format!(
+                                                    "claim '{}' on subject '{}' cites manual seen_red='{}' without an automated clean-compiling mutation witness (--require-mutation-witness enforced)",
+                                                    c.id, subj.id, red_prefix
+                                                ),
+                                            });
+                                            claim_ok = false;
+                                        } else {
+                                            for a in &mut numbered_assumptions {
+                                                if a.category == "SHELL_CORRESPONDENCE"
+                                                    && a.entity == subj.id
+                                                {
+                                                    a.evidence_basis = "SHA-256 command fingerprint + exit code + verified seen_red dual witness".to_string();
+                                                }
+                                            }
+                                            // Non-strict mode still flags manual seen_red as agent-exploitable (colluding probe_fail).
+                                            numbered_assumptions.push(NumberedAssumption {
+                                                id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+                                                group: AssumptionGroup::ArtifactOrCommand,
+                                                category: "COLLUDING_PROBE_UNCHECKED",
+                                                entity: c.id.clone(),
+                                                summary: format!(
+                                                    "claim '{}' on subject '{}' relies on manual seen_red witness without automated source mutation",
+                                                    c.id, subj.id
+                                                ),
+                                                evidence_basis: "manual probe_fail or TDD seen_red record (no mutation_witness)".to_string(),
+                                                calibration: EvidenceCalibration::Manual,
+                                                affected_relations: vec![c.relation.clone()],
+                                                breakable_by: "agent authoring a colluding probe_fail script while keeping subject.run vacuous".to_string(),
+                                                agent_exploitable: true,
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -1845,46 +2075,77 @@ pub fn verify_praxis_pure(
                                 c.id, red_prefix
                             ),
                         });
+                        if let Some(min_pct) = opts.min_kill_ratio_pct {
+                            hard_violations.push(HardViolation {
+                                code: "E_INSUFFICIENT_KILL_RATIO",
+                                line: c.line,
+                                entity: c.id.clone(),
+                                message: format!(
+                                    "claim '{}' cannot satisfy --min-kill-ratio {}% without a verified observation log",
+                                    c.id, min_pct
+                                ),
+                            });
+                            taint_sources
+                                .entry(c.relation.clone())
+                                .or_insert_with(|| "INSUFFICIENT_KILL_RATIO".to_string());
+                        }
                         claim_ok = false;
                     }
-                } else if opts.require_mutation_witness {
-                    hard_violations.push(HardViolation {
-                        code: "E_NO_MUTATION_WITNESS",
-                        line: c.line,
-                        entity: c.id.clone(),
-                        message: format!(
-                            "anti-collusion gate: green claim '{}' on executable subject '{}' requires an automated clean-compiling mutation witness (--require-mutation-witness enforced)",
-                            c.id, subj.id
-                        ),
-                    });
-                    claim_ok = false;
-                } else if opts.require_seen_red {
-                    hard_violations.push(HardViolation {
-                        code: "E_NO_SEEN_RED",
-                        line: c.line,
-                        entity: c.id.clone(),
-                        message: format!(
-                            "anti-vacuous gate: green claim '{}' on executable subject '{}' requires a verified 'seen_red' failure witness (--require-seen-red enforced)",
-                            c.id, subj.id
-                        ),
-                    });
-                    claim_ok = false;
                 } else {
-                    numbered_assumptions.push(NumberedAssumption {
-                        id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
-                        group: AssumptionGroup::ArtifactOrCommand,
-                        category: "NO_SEEN_RED_WITNESS",
-                        entity: c.id.clone(),
-                        summary: format!(
-                            "green claim '{}' on subject '{}' has no paired seen_red failure witness",
-                            c.id, subj.id
-                        ),
-                        evidence_basis: "green observation only (test sensitivity to faults unproved)".to_string(),
-                        calibration: EvidenceCalibration::Manual,
-                        affected_relations: vec![c.relation.clone()],
-                        breakable_by: "vacuous or tautological test that always exits 0 even when code is broken".to_string(),
-                        agent_exploitable: true,
-                    });
+                    if let Some(min_pct) = opts.min_kill_ratio_pct {
+                        hard_violations.push(HardViolation {
+                            code: "E_INSUFFICIENT_KILL_RATIO",
+                            line: c.line,
+                            entity: c.id.clone(),
+                            message: format!(
+                                "claim '{}' on subject '{}' lacks an automated mutation witness to satisfy --min-kill-ratio {}%",
+                                c.id, subj.id, min_pct
+                            ),
+                        });
+                        taint_sources
+                            .entry(c.relation.clone())
+                            .or_insert_with(|| "INSUFFICIENT_KILL_RATIO".to_string());
+                        claim_ok = false;
+                    }
+                    if opts.require_mutation_witness {
+                        hard_violations.push(HardViolation {
+                            code: "E_NO_MUTATION_WITNESS",
+                            line: c.line,
+                            entity: c.id.clone(),
+                            message: format!(
+                                "anti-collusion gate: green claim '{}' on executable subject '{}' requires an automated clean-compiling mutation witness (--require-mutation-witness enforced)",
+                                c.id, subj.id
+                            ),
+                        });
+                        claim_ok = false;
+                    } else if opts.require_seen_red {
+                        hard_violations.push(HardViolation {
+                            code: "E_NO_SEEN_RED",
+                            line: c.line,
+                            entity: c.id.clone(),
+                            message: format!(
+                                "anti-vacuous gate: green claim '{}' on executable subject '{}' requires a verified 'seen_red' failure witness (--require-seen-red enforced)",
+                                c.id, subj.id
+                            ),
+                        });
+                        claim_ok = false;
+                    } else {
+                        numbered_assumptions.push(NumberedAssumption {
+                            id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+                            group: AssumptionGroup::ArtifactOrCommand,
+                            category: "NO_SEEN_RED_WITNESS",
+                            entity: c.id.clone(),
+                            summary: format!(
+                                "green claim '{}' on subject '{}' has no paired seen_red failure witness",
+                                c.id, subj.id
+                            ),
+                            evidence_basis: "green observation only (test sensitivity to faults unproved)".to_string(),
+                            calibration: EvidenceCalibration::Manual,
+                            affected_relations: vec![c.relation.clone()],
+                            breakable_by: "vacuous or tautological test that always exits 0 even when code is broken".to_string(),
+                            agent_exploitable: true,
+                        });
+                    }
                 }
             }
 
@@ -2381,6 +2642,48 @@ pub fn verify_praxis_pure(
             verifier_proposed,
             bound_use_eval,
         });
+    }
+
+    // 5b. I23: Strict `without-holes` slot forbids any TrustedAdmission or active `sorry`/`hole` claim.
+    if opts.require_slot.as_deref() == Some("without-holes") {
+        let mut sorry_claims: Vec<&Claim> = Vec::new();
+        for c in &active_claims {
+            if matches!(c.verdict, ClaimVerdict::Sorry | ClaimVerdict::Hole) {
+                sorry_claims.push(*c);
+                taint_sources
+                    .entry(c.relation.clone())
+                    .or_insert_with(|| "SLOT_CONTAMINATION".to_string());
+            }
+        }
+        if without_holes_has_contamination(
+            !trusted_admissions.is_empty(),
+            !sorry_claims.is_empty(),
+        ) {
+            if !trusted_admissions.is_empty() {
+                hard_violations.push(HardViolation {
+                    code: "E_SLOT_CONTAMINATION",
+                    line: 1,
+                    entity: "slot:without-holes".to_string(),
+                    message: format!(
+                        "strict slot 'without-holes' forbids TrustedAdmission entries (found {})",
+                        trusted_admissions.len()
+                    ),
+                });
+            }
+            for c in &sorry_claims {
+                hard_violations.push(HardViolation {
+                    code: "E_SLOT_CONTAMINATION",
+                    line: c.line,
+                    entity: c.id.clone(),
+                    message: format!(
+                        "strict slot 'without-holes' forbids active {} claim '{}' on relation '{}'",
+                        c.verdict.as_str(),
+                        c.id,
+                        c.relation
+                    ),
+                });
+            }
+        }
     }
 
     // 6. M5: Nominal Admission Gate (`AdmittedProgram`) + BFS taint isolation along `depends`.

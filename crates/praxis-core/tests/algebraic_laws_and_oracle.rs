@@ -4,15 +4,18 @@
 use praxis_core::ref_oracle::cross_check;
 use praxis_kernel::history::{resolve_history, sha256_hex};
 use praxis_kernel::ir::Outcome;
-use praxis_kernel::mutate::{generate_mutants_pure, MutOperator, MutateConfig};
+use praxis_kernel::mutate::{
+    generate_mutants_pure, parse_unified_diff_changed_lines, MutOperator, MutateConfig,
+};
 use praxis_kernel::obs::{
-    compute_record_hash, compute_scope_sha256, parse_and_verify_obs_jsonl, parse_record_json,
-    record_to_json, MutationWitnessMeta, ObservationRecord, GENESIS_HASH,
+    compute_kill_ratio_pct, compute_record_hash, compute_scope_sha256, parse_and_verify_obs_jsonl,
+    parse_record_json, record_to_json, MutationWitnessMeta, ObservationRecord, GENESIS_HASH,
 };
 use praxis_kernel::praxis::{
     verify_praxis_pure, HonestTier, RelationStatus, VerifyOptions,
 };
 use praxis_kernel::render::render_handback_verified;
+use praxis_kernel::vet::vet_program_pure;
 use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,6 +109,17 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
     opts.require_mutation_witness = use_obs && rng.bool(1, 2);
     opts.allow_spec_edit = rng.bool(1, 10);
     opts.git_anchor_bypass = rng.bool(1, 12);
+    opts.require_slot = match rng.usize(5) {
+        0 => Some("without-holes".to_string()),
+        1 => Some("with-holes".to_string()),
+        _ => None,
+    };
+    opts.min_kill_ratio_pct = if use_obs && rng.bool(1, 3) {
+        Some([50u8, 75u8, 80u8, 100u8][rng.usize(4)])
+    } else {
+        None
+    };
+    opts.require_clean_env = use_obs && rng.bool(1, 4);
 
     let mut obs_records: Vec<ObservationRecord> = Vec::new();
     let mut prev_hash = GENESIS_HASH.to_string();
@@ -228,6 +242,16 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
                     } else {
                         PRAXIS_KERNEL_BUILD_ID.to_string()
                     },
+                    slot: match rng.usize(4) {
+                        0 => "without-holes".to_string(),
+                        1 => "with-holes".to_string(),
+                        _ => opts.require_slot.clone().unwrap_or_default(),
+                    },
+                    env_mode: match rng.usize(3) {
+                        0 => "clean".to_string(),
+                        1 => "clean:RUST_LOG".to_string(),
+                        _ => String::new(),
+                    },
                     mutation_witness: None,
                     exit_code: if rec_outcome == Outcome::Green { 0 } else { 1 },
                     outcome: rec_outcome,
@@ -256,7 +280,9 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
                                 _ => (4, 2, 2, rec_scope.clone()), // mutated_scope == live_scope
                             }
                         } else {
-                            (4, 2, 2, sha256_hex(format!("mut_{trial}_{i}").as_bytes()))
+                            let k = 1 + rng.usize(4); // 1..=4
+                            let s = 4 - k;
+                            (4 + rng.usize(2), k, s, sha256_hex(format!("mut_{trial}_{i}").as_bytes()))
                         };
                         Some(MutationWitnessMeta {
                             engine: "praxis-mutate-5op-v1".to_string(),
@@ -267,8 +293,9 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
                             tested,
                             killed,
                             survived,
-                            compile_errors: 0,
-                            timeouts: 0,
+                            compile_errors: rng.usize(2),
+                            timeouts: rng.usize(2),
+                            diff_base: if rng.bool(1, 3) { "HEAD~1".to_string() } else { String::new() },
                         })
                     } else {
                         None
@@ -289,6 +316,16 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
                         artifact_sha256: rec_art,
                         scope_sha256: rec_scope,
                         kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
+                        slot: match rng.usize(4) {
+                            0 => "without-holes".to_string(),
+                            1 => "with-holes".to_string(),
+                            _ => opts.require_slot.clone().unwrap_or_default(),
+                        },
+                        env_mode: match rng.usize(3) {
+                            0 => "clean".to_string(),
+                            1 => "clean:RUST_LOG".to_string(),
+                            _ => String::new(),
+                        },
                         mutation_witness: mw,
                         exit_code: 1,
                         outcome: Outcome::Red,
@@ -335,8 +372,11 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
 
 #[test]
 fn ten_thousand_trial_algebraic_laws_and_ref_oracle_differential() {
-    let mut rng = Rng::new(0x5052_4158_4953_0503); // "PRAXIS\x05\x03"
-    const TRIALS: usize = 10_000;
+    let mut rng = Rng::new(0x5052_4158_4953_0504); // "PRAXIS\x05\x04"
+    let trials: usize = std::env::var("PRAXIS_ORACLE_TRIALS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(10_000);
 
     let mut clean_count = 0usize;
     let mut valid_count = 0usize;
@@ -344,8 +384,11 @@ fn ten_thousand_trial_algebraic_laws_and_ref_oracle_differential() {
     let mut blocked_count = 0usize;
     let mut strict_mw_trials = 0usize;
     let mut net_verified_count = 0usize;
+    let mut slot_contam_count = 0usize;
+    let mut low_kill_ratio_count = 0usize;
+    let mut unclean_env_count = 0usize;
 
-    for trial in 0..TRIALS {
+    for trial in 0..trials {
         let (src, opts) = gen_random_case(&mut rng, trial);
         let prog = praxis_kernel::parser::parse_program(&src)
             .unwrap_or_else(|e| panic!("trial {trial} generated unparseable .px: {e}\n{src}"));
@@ -478,7 +521,32 @@ fn ten_thousand_trial_algebraic_laws_and_ref_oracle_differential() {
             }
         }
 
-        // Law 7: Round-trip `The Net` lossless bijection law on valid reports (sample every 5th valid trial to keep runtime <5s).
+        // Law 8: Phase 4 slot, kill-ratio, and clean-env diagnostic coverage & soundness.
+        if report.hard_violations.iter().any(|v| v.code == "E_SLOT_CONTAMINATION") {
+            slot_contam_count += 1;
+            assert!(!report.is_valid());
+            assert!(!report.clean);
+        }
+        if report.hard_violations.iter().any(|v| v.code == "E_INSUFFICIENT_KILL_RATIO") {
+            low_kill_ratio_count += 1;
+            assert!(!report.is_valid());
+        }
+        if report.hard_violations.iter().any(|v| v.code == "E_UNCLEAN_ENV_OBSERVATION") {
+            unclean_env_count += 1;
+            assert!(!report.is_valid());
+        }
+        if opts.require_slot.as_deref() == Some("without-holes") && report.clean {
+            assert!(
+                report.trusted_admissions.is_empty(),
+                "trial {trial}: without-holes clean verdict forbids TrustedAdmission"
+            );
+            assert!(
+                !report.relations.iter().any(|re| matches!(re.status, RelationStatus::SorryOrHole { .. })),
+                "trial {trial}: without-holes clean verdict forbids active holes/sorry"
+            );
+        }
+
+        // Law 7: Round-trip `The Net` lossless bijection law on valid reports (sample every 5th valid trial).
         if report.is_valid() {
             valid_count += 1;
             if valid_count % 5 == 0 {
@@ -493,15 +561,18 @@ fn ten_thousand_trial_algebraic_laws_and_ref_oracle_differential() {
         }
     }
 
-    assert!(clean_count > 0, "expected some clean trials across 10,000 runs");
-    assert!(valid_count > 100, "expected >100 valid trials across 10,000 runs");
-    assert!(cycle_count > 100, "expected >100 cyclic trials across 10,000 runs");
-    assert!(blocked_count > 100, "expected >100 taint-blocked trials across 10,000 runs");
+    assert!(clean_count > 0, "expected some clean trials across {trials} runs");
+    assert!(valid_count > 50, "expected >50 valid trials across {trials} runs");
+    assert!(cycle_count > 100, "expected >100 cyclic trials across {trials} runs");
+    assert!(blocked_count > 100, "expected >100 taint-blocked trials across {trials} runs");
     assert!(strict_mw_trials > 1000, "expected >1000 strict mutation-witness trials");
-    assert!(net_verified_count > 20, "expected >20 round-trip Net checks");
+    assert!(slot_contam_count > 100, "expected >100 slot contamination trials");
+    assert!(low_kill_ratio_count > 20, "expected >20 low kill-ratio trials");
+    assert!(unclean_env_count > 50, "expected >50 unclean env trials");
+    assert!(net_verified_count > 10, "expected >10 round-trip Net checks");
 
     eprintln!(
-        "[A7 10k-oracle] trials={TRIALS} disagreements=0 clean={clean_count} valid={valid_count} cycles={cycle_count} blocked={blocked_count} strict_mw={strict_mw_trials} net_checked={net_verified_count}"
+        "[A7 oracle] trials={trials} disagreements=0 clean={clean_count} valid={valid_count} cycles={cycle_count} blocked={blocked_count} strict_mw={strict_mw_trials} slot_contam={slot_contam_count} low_kr={low_kill_ratio_count} unclean_env={unclean_env_count} net_checked={net_verified_count}"
     );
 }
 
@@ -527,6 +598,12 @@ fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
             artifact_sha256: String::new(),
             scope_sha256: sha256_hex(format!("scope_{i}").as_bytes()),
             kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
+            slot: match i % 3 {
+                0 => "without-holes".to_string(),
+                1 => "with-holes".to_string(),
+                _ => String::new(),
+            },
+            env_mode: if i % 2 == 0 { "clean".to_string() } else { String::new() },
             mutation_witness: if i % 2 == 0 {
                 Some(MutationWitnessMeta {
                     engine: "praxis-mutate-5op-v1".to_string(),
@@ -539,6 +616,7 @@ fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
                     survived: 5 - (i % 5),
                     compile_errors: i % 2,
                     timeouts: 0,
+                    diff_base: if i % 4 == 0 { "HEAD~1".to_string() } else { String::new() },
                 })
             } else {
                 None
@@ -564,6 +642,18 @@ fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
         assert!(
             parse_and_verify_obs_jsonl(&record_to_json(&tampered)).is_err(),
             "tampered scope_sha256 must break obs chain"
+        );
+
+        // Flip `slot` -> chain MUST reject.
+        let mut tampered_slot = rec.clone();
+        tampered_slot.slot = if rec.slot == "without-holes" {
+            "with-holes".to_string()
+        } else {
+            "without-holes".to_string()
+        };
+        assert!(
+            parse_and_verify_obs_jsonl(&record_to_json(&tampered_slot)).is_err(),
+            "tampered slot must break obs chain"
         );
 
         // If mutation_witness present, inflate `killed` by 1 -> chain MUST reject.
@@ -624,6 +714,7 @@ fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
             max_mutants: 8,
             max_per_line: 2,
             seed: i as u64,
+            changed_lines: None,
         };
         let (m1, s1) = generate_mutants_pure(&files, &cfg);
         let (m2, s2) = generate_mutants_pure(&files, &cfg);
@@ -651,3 +742,106 @@ fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
         }
     }
 }
+
+#[test]
+fn algebraic_law_phase4_diff_parser_kill_ratio_and_vet_500_cases() {
+    let mut rng = Rng::new(0x5048_3400_CAFE_BABE);
+
+    // 1. Kill-ratio algebraic laws (200 cases): bounded 0..=100, timeout/compile_error invariant, monotone in killed.
+    for _ in 0..200 {
+        let k = rng.usize(50);
+        let s = rng.usize(50);
+        let ce = rng.usize(20);
+        let to = rng.usize(20);
+        let base = MutationWitnessMeta {
+            engine: "praxis-mutate-5op-v1".to_string(),
+            operator: "ROR".to_string(),
+            target_file: "a.rs".to_string(),
+            line: 1,
+            mutated_scope_sha256: "deadbeef".to_string(),
+            tested: k + s + ce + to,
+            killed: k,
+            survived: s,
+            compile_errors: ce,
+            timeouts: to,
+            diff_base: String::new(),
+        };
+        let r_base = compute_kill_ratio_pct(&base);
+        assert!(r_base <= 100);
+        // Invariance under compile_errors and timeouts perturbation:
+        let mut perturbed = base.clone();
+        perturbed.compile_errors = ce + 17;
+        perturbed.timeouts = to + 29;
+        assert_eq!(compute_kill_ratio_pct(&perturbed), r_base);
+        // Monotonicity: converting a survivor into a kill cannot decrease kill ratio.
+        if s > 0 {
+            let mut better = base.clone();
+            better.killed += 1;
+            better.survived -= 1;
+            assert!(compute_kill_ratio_pct(&better) >= r_base);
+        }
+    }
+
+    // 2. Unified diff parser & changed-lines filter laws (150 cases).
+    for i in 0..150 {
+        let start1 = 1 + rng.usize(20);
+        let len1 = 1 + rng.usize(5);
+        let del_start = 30 + rng.usize(10);
+        let diff = format!(
+            "--- a/src/f_{i}.py\n+++ b/src/f_{i}.py\n@@ -1,2 +{start1},{len1} @@\n@@ -{del_start},4 +{del_start},0 @@\n--- a/src/gone.py\n+++ /dev/null\n@@ -1,3 +0,0 @@\n"
+        );
+        let parsed1 = parse_unified_diff_changed_lines(&diff);
+        let parsed2 = parse_unified_diff_changed_lines(&diff);
+        assert_eq!(parsed1, parsed2, "diff parser must be deterministic");
+        assert!(!parsed1.contains_key("/dev/null"));
+        assert!(!parsed1.contains_key("src/gone.py"));
+        let lines = parsed1.get(&format!("src/f_{i}.py")).unwrap();
+        assert_eq!(lines.len(), len1);
+        for ln in start1..start1 + len1 {
+            assert!(lines.contains(&ln));
+        }
+        assert!(!lines.contains(&del_start) || (del_start >= start1 && del_start < start1 + len1));
+    }
+
+    // 3. `vet_program_pure` partition & churn-ordering laws (150 cases).
+    let px = r#"
+tobe g_v "仓内核心逻辑均受契约保护" by=owner
+relation r_v "已绑定模块行为准确" { under=g_v, cancel="逻辑失真", source="owner-req" }
+subject s_v { kind=cases, run="pytest tests/v.py", scope="src/f0.py" }
+claim c_v for r_v { modality=cases, subject=s_v, outcome=green, rev="v1" }
+"#;
+    let prog = praxis_kernel::parser::parse_program(px).unwrap();
+    let hist = resolve_history(&prog).unwrap();
+    for _ in 0..150 {
+        let n_files = 1 + rng.usize(12);
+        let mut repo_files = BTreeSet::new();
+        let mut churn = BTreeMap::new();
+        let mut covered = BTreeSet::new();
+        for f in 0..n_files {
+            let p = format!("src/f{f}.py");
+            repo_files.insert(p.clone());
+            churn.insert(p.clone(), rng.usize(30));
+            if rng.bool(1, 2) {
+                covered.insert(p);
+            }
+        }
+        let mut scopes = BTreeMap::new();
+        scopes.insert("s_v".to_string(), covered);
+        let v1 = vet_program_pure(&prog, &hist, &repo_files, &scopes, &churn, None);
+        let v2 = vet_program_pure(&prog, &hist, &repo_files, &scopes, &churn, None);
+        assert_eq!(v1, v2, "vet_program_pure must be deterministic");
+        // Exact partition invariant: covered + uncovered == total.
+        assert_eq!(v1.covered_source_files + v1.uncovered_files.len(), v1.total_source_files);
+        assert!(v1.scope_coverage_pct <= 100);
+        // Uncovered files sorted strictly descending by churn, ascending by path.
+        for w in v1.uncovered_files.windows(2) {
+            assert!(
+                w[0].churn > w[1].churn || (w[0].churn == w[1].churn && w[0].path < w[1].path),
+                "uncovered_files sort invariant violated: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+}
+

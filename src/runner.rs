@@ -8,18 +8,20 @@
 //! - Non-avalanche `--all --in-part` batch observation
 
 pub use praxis_kernel::obs::{
-    compute_record_hash, compute_scope_sha256, parse_and_verify_obs_jsonl, parse_record_json,
-    record_to_json, MutationWitnessMeta, ObsChainError, ObservationRecord, GENESIS_HASH,
+    compute_kill_ratio_pct, compute_record_hash, compute_scope_sha256, parse_and_verify_obs_jsonl,
+    parse_record_json, record_to_json, MutationWitnessMeta, ObsChainError, ObservationRecord,
+    GENESIS_HASH,
 };
 
 use crate::history::sha256_hex;
-use crate::ir::{Outcome, Program, SubjectKind};
+use crate::ir::{escape_str, Outcome, Program, Subject, SubjectKind};
 use crate::mutate::{
-    generate_mutants_pure, AridStats, MutOperator, MutantCandidate, MutantOutcome, MutateConfig,
+    generate_mutants_pure, parse_unified_diff_changed_lines, AridStats, MutOperator,
+    MutantCandidate, MutantOutcome, MutateConfig,
 };
 use crate::praxis::{expand_scope_files, lean_source_contains_sorry};
 use crate::PRAXIS_KERNEL_BUILD_ID;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -56,6 +58,41 @@ pub struct ReplayReport {
     pub items: Vec<ReplayItem>,
 }
 
+/// Execution hygiene & dual-slot options for `praxis observe`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObserveRunOptions {
+    /// Optional AnTT-style slot stamp (`"without-holes"` or `"with-holes"`).
+    pub slot: Option<String>,
+    /// Strip ambient host environment variables (`Command::env_clear()` + minimal deterministic baseline).
+    pub clean_env: bool,
+    /// Additional host environment variables explicitly forwarded under `--clean-env`.
+    pub allow_env: Vec<String>,
+}
+
+impl ObserveRunOptions {
+    pub fn env_mode_string(&self) -> String {
+        format_env_mode(self.clean_env, &self.allow_env)
+    }
+}
+
+pub fn format_env_mode(clean_env: bool, allow_env: &[String]) -> String {
+    if !clean_env {
+        return String::new();
+    }
+    let mut allowed: Vec<String> = allow_env
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    allowed.sort();
+    allowed.dedup();
+    if allowed.is_empty() {
+        "clean".to_string()
+    } else {
+        format!("clean:{}", allowed.join(","))
+    }
+}
+
 /// Configuration for automated clean-compiling source-mutation witnessing (`--witness-mutate`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutateWitnessOptions {
@@ -69,6 +106,16 @@ pub struct MutateWitnessOptions {
     pub operators: Vec<MutOperator>,
     /// Internal ablation knob (`M3`): disables compile/timeout gating when true.
     pub no_compile_gate: bool,
+    /// Optional AnTT-style slot stamp (`"without-holes"` or `"with-holes"`).
+    pub slot: Option<String>,
+    /// Strip ambient environment variables when running build/test commands.
+    pub clean_env: bool,
+    /// Explicit `--allow-env` passthrough variables under `--clean-env`.
+    pub allow_env: Vec<String>,
+    /// Optional Git revision for incremental diff-focused mutation (`--diff-base <rev>`).
+    pub diff_base: Option<String>,
+    /// Optional JSON output path for survived-mutant diagnostics (`--survivor-report <path>`).
+    pub survivor_report: Option<PathBuf>,
 }
 
 impl Default for MutateWitnessOptions {
@@ -83,8 +130,26 @@ impl Default for MutateWitnessOptions {
             arid_filter: true,
             operators: MutOperator::all(),
             no_compile_gate: false,
+            slot: None,
+            clean_env: false,
+            allow_env: Vec::new(),
+            diff_base: None,
+            survivor_report: None,
         }
     }
+}
+
+/// Diagnostic localization record for one surviving clean-compiling mutant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurvivedMutantInfo {
+    pub id: String,
+    pub operator: MutOperator,
+    pub rel_path: String,
+    pub line: usize,
+    pub col: usize,
+    pub original: String,
+    pub replacement: String,
+    pub source_line: String,
 }
 
 /// Per-mutant execution outcome (collected in worker threads and reduced deterministically via `BTreeMap`).
@@ -112,6 +177,54 @@ pub struct MutationWitnessReport {
     pub record: ObservationRecord,
     pub arid_stats: AridStats,
     pub evaluations: Vec<MutantEvalEntry>,
+    pub survivors: Vec<SurvivedMutantInfo>,
+}
+
+/// Serialize survived-mutant diagnostics to deterministic JSON.
+pub fn survivors_to_json(
+    subject_id: &str,
+    tested: usize,
+    killed: usize,
+    survived: usize,
+    compile_errors: usize,
+    timeouts: usize,
+    diff_base: &str,
+    survivors: &[SurvivedMutantInfo],
+) -> String {
+    let evaluable = killed.saturating_add(survived);
+    let kill_ratio_pct = if evaluable == 0 {
+        0
+    } else {
+        killed.saturating_mul(100) / evaluable
+    };
+    let items: Vec<String> = survivors
+        .iter()
+        .map(|s| {
+            format!(
+                "{{\"id\":\"{}\",\"operator\":\"{}\",\"file\":\"{}\",\"line\":{},\"col\":{},\"original\":\"{}\",\"replacement\":\"{}\",\"snippet\":\"{}\"}}",
+                escape_str(&s.id),
+                s.operator.as_str(),
+                escape_str(&s.rel_path),
+                s.line,
+                s.col,
+                escape_str(&s.original),
+                escape_str(&s.replacement),
+                escape_str(&s.source_line)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"subject_id\":\"{}\",\"tested\":{},\"killed\":{},\"survived\":{},\"compile_errors\":{},\"timeouts\":{},\"kill_ratio_pct\":{},\"diff_base\":\"{}\",\"survivors\":[{}]}}",
+        escape_str(subject_id),
+        tested,
+        killed,
+        survived,
+        compile_errors,
+        timeouts,
+        kill_ratio_pct,
+        escape_str(diff_base),
+        items.join(",")
+    )
 }
 
 /// One subject's result inside a non-avalanche `--all --in-part` batch run.
@@ -175,18 +288,61 @@ fn detect_git_rev(cwd: &Path) -> String {
         .unwrap_or_else(|| "working-tree".to_string())
 }
 
-fn execute_shell_cmd(cmd: &str, cwd: &Path) -> (i32, Outcome, String, String, String) {
+fn apply_env_hygiene(cmd: &mut Command, clean_env: bool, allow_env: &[String]) {
+    if !clean_env {
+        return;
+    }
+    cmd.env_clear();
+    let baseline = [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+    ];
+    for key in baseline {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        } else if key == "PATH" {
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        }
+    }
+    cmd.env("LANG", "C");
+    cmd.env("LC_ALL", "C");
+    cmd.env("TZ", "UTC");
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    for key in allow_env {
+        let k = key.trim();
+        if !k.is_empty() {
+            if let Ok(val) = std::env::var(k) {
+                cmd.env(k, val);
+            }
+        }
+    }
+}
+
+fn execute_shell_cmd(
+    cmd: &str,
+    cwd: &Path,
+    clean_env: bool,
+    allow_env: &[String],
+) -> (i32, Outcome, String, String, String) {
     #[cfg(windows)]
-    let output = Command::new("cmd")
-        .args(["/C", cmd])
-        .current_dir(cwd)
-        .output();
+    let mut command = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    };
     #[cfg(not(windows))]
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(cwd)
-        .output();
+    let mut command = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
+    command.current_dir(cwd);
+    apply_env_hygiene(&mut command, clean_env, allow_env);
+    let output = command.output();
     match output {
         Ok(out) => {
             let code = out.status.code().unwrap_or(-1);
@@ -228,12 +384,15 @@ struct TimedExecResult {
 }
 
 /// Execute a shell command with a strict wall-clock timeout and deadlock-free file-backed stdio.
+#[allow(clippy::too_many_arguments)]
 fn execute_shell_cmd_timed(
     cmd: &str,
     cwd: &Path,
     timeout_s: u64,
     stdio_dir: &Path,
     tag: &str,
+    clean_env: bool,
+    allow_env: &[String],
 ) -> TimedExecResult {
     let _ = fs::create_dir_all(stdio_dir);
     let out_path = stdio_dir.join(format!("{tag}.stdout"));
@@ -272,8 +431,9 @@ fn execute_shell_cmd_timed(
         {
             let mut c = Command::new("cmd");
             c.args(["/C", cmd]);
+            c.current_dir(cwd);
+            apply_env_hygiene(&mut c, clean_env, allow_env);
             match c
-                .current_dir(cwd)
                 .env("PYTHONDONTWRITEBYTECODE", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(out_file))
@@ -303,8 +463,9 @@ fn execute_shell_cmd_timed(
                 .arg("sh")
                 .arg("-c")
                 .arg(cmd);
+            pg.current_dir(cwd);
+            apply_env_hygiene(&mut pg, clean_env, allow_env);
             match pg
-                .current_dir(cwd)
                 .env("PYTHONDONTWRITEBYTECODE", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(out_file.try_clone().unwrap_or_else(|_| fs::File::create(&out_path).unwrap())))
@@ -318,8 +479,9 @@ fn execute_shell_cmd_timed(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     let mut c = Command::new("sh");
                     c.arg("-c").arg(cmd);
+                    c.current_dir(cwd);
+                    apply_env_hygiene(&mut c, clean_env, allow_env);
                     match c
-                        .current_dir(cwd)
                         .env("PYTHONDONTWRITEBYTECODE", "1")
                         .stdin(Stdio::null())
                         .stdout(Stdio::from(out_file))
@@ -458,6 +620,16 @@ fn write_obs_log_atomic(
     log_path: &Path,
     records: &[ObservationRecord],
 ) -> Result<(), RunnerError> {
+    if let Some(parent) = log_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                RunnerError::Error(format!(
+                    "cannot create log directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
     let mut buf = String::new();
     for r in records {
         buf.push_str(&record_to_json(r));
@@ -492,6 +664,127 @@ fn write_obs_log_atomic(
     Ok(())
 }
 
+/// Write a UTF-8 diagnostic report via `write_temp -> read_back -> atomic rename`.
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), RunnerError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                RunnerError::Error(format!(
+                    "cannot create output directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    fs::write(&tmp, content).map_err(|e| {
+        RunnerError::Error(format!("cannot write temp file '{}': {e}", tmp.display()))
+    })?;
+    let back = fs::read_to_string(&tmp).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        RunnerError::Error(format!("read_back failed for '{}': {e}", tmp.display()))
+    })?;
+    if back != content {
+        let _ = fs::remove_file(&tmp);
+        return Err(RunnerError::Error(format!(
+            "read_back integrity mismatch for '{}'",
+            path.display()
+        )));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        RunnerError::Error(format!(
+            "atomic rename to '{}' failed: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Pre/post `scope_sha256` self-modification guard (`I27`, `E_OBSERVER_MUTATED_SCOPE`).
+/// Refuses to emit an observation record if `subject.run` mutated its own scoped source files during execution.
+fn verify_scope_unmodified(
+    base_dir: &Path,
+    subj: &Subject,
+    pre_scope_sha256: &str,
+) -> Result<(), RunnerError> {
+    if subj.scope.is_empty() || pre_scope_sha256.is_empty() {
+        return Ok(());
+    }
+    let post_files = expand_scope_files(base_dir, &subj.scope).map_err(|e| {
+        RunnerError::Tamper(format!(
+            "E_OBSERVER_MUTATED_SCOPE: subject '{}' broke or removed its own scoped source files during execution: {e}",
+            subj.id
+        ))
+    })?;
+    let post_scope_sha256 = compute_scope_sha256(&post_files);
+    if post_scope_sha256 != pre_scope_sha256 {
+        return Err(RunnerError::Tamper(format!(
+            "E_OBSERVER_MUTATED_SCOPE: subject '{}' mutated its own scoped source files during execution (pre={}.. != post={}..)",
+            subj.id,
+            &pre_scope_sha256[..pre_scope_sha256.len().min(12)],
+            &post_scope_sha256[..post_scope_sha256.len().min(12)]
+        )));
+    }
+    Ok(())
+}
+
+/// Collect added/modified 1-based line numbers relative to `base_dir` from `git diff --unified=0 <diff_base>`.
+fn collect_git_diff_changed_lines(
+    base_dir: &Path,
+    cwd: &Path,
+    diff_base: &str,
+) -> Result<BTreeMap<String, BTreeSet<usize>>, RunnerError> {
+    let top_out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| RunnerError::Error(format!("cannot run git rev-parse for --diff-base: {e}")))?;
+    if !top_out.status.success() {
+        return Err(RunnerError::Error(format!(
+            "--diff-base '{}' requires a git repository: {}",
+            diff_base,
+            String::from_utf8_lossy(&top_out.stderr).trim()
+        )));
+    }
+    let repo_root_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let repo_root = fs::canonicalize(&repo_root_raw).unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
+    let canon_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let base_prefix = canon_base
+        .strip_prefix(&repo_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+
+    let diff_out = Command::new("git")
+        .args(["diff", "--unified=0", "--no-color", diff_base, "--"])
+        .current_dir(&repo_root)
+        .output()
+        .map_err(|e| RunnerError::Error(format!("cannot run git diff '{diff_base}': {e}")))?;
+    if !diff_out.status.success() {
+        return Err(RunnerError::Error(format!(
+            "git diff '{diff_base}' failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        )));
+    }
+    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    let raw_map = parse_unified_diff_changed_lines(&diff_text);
+
+    if base_prefix.is_empty() {
+        return Ok(raw_map);
+    }
+    let pref_slash = format!("{}/", base_prefix.trim_end_matches('/'));
+    let mut adjusted = BTreeMap::new();
+    for (k, v) in raw_map {
+        if let Some(stripped) = k.strip_prefix(&pref_slash) {
+            adjusted.insert(stripped.to_string(), v);
+        } else {
+            adjusted.insert(k, v);
+        }
+    }
+    Ok(adjusted)
+}
+
 /// Execute one declared `subject` observation and atomically write a `read_back`-verified SHA-256 JSONL record.
 pub fn observe_subject(
     prog: &Program,
@@ -501,6 +794,30 @@ pub fn observe_subject(
     base_dir: &Path,
     cwd: &Path,
     log_path: &Path,
+) -> Result<ObservationRecord, RunnerError> {
+    observe_subject_with_options(
+        prog,
+        subject_id,
+        situation_id,
+        rev_override,
+        base_dir,
+        cwd,
+        log_path,
+        &ObserveRunOptions::default(),
+    )
+}
+
+/// Execute one declared `subject` observation with Phase 4 dual-slot, `--clean-env`, and pre/post scope self-modification guard.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_subject_with_options(
+    prog: &Program,
+    subject_id: &str,
+    situation_id: Option<&str>,
+    rev_override: Option<&str>,
+    base_dir: &Path,
+    cwd: &Path,
+    log_path: &Path,
+    run_opts: &ObserveRunOptions,
 ) -> Result<ObservationRecord, RunnerError> {
     if prog.relations.is_empty() {
         return Err(RunnerError::Error(
@@ -591,7 +908,9 @@ pub fn observe_subject(
                 "subject has no executable 'run' command".to_string(),
             )
         } else {
-            execute_shell_cmd(cmd, cwd)
+            let res = execute_shell_cmd(cmd, cwd, run_opts.clean_env, &run_opts.allow_env);
+            verify_scope_unmodified(base_dir, subj, &scope_sha256)?;
+            res
         };
 
     let timestamp_s = SystemTime::now()
@@ -614,6 +933,8 @@ pub fn observe_subject(
         artifact_sha256,
         scope_sha256,
         kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
+        slot: run_opts.slot.clone().unwrap_or_default(),
+        env_mode: run_opts.env_mode_string(),
         mutation_witness: None,
         exit_code,
         outcome,
@@ -640,6 +961,25 @@ pub fn observe_all_in_part(
     cwd: &Path,
     log_path: &Path,
 ) -> Result<InPartSummary, RunnerError> {
+    observe_all_in_part_with_options(
+        prog,
+        rev_override,
+        base_dir,
+        cwd,
+        log_path,
+        &ObserveRunOptions::default(),
+    )
+}
+
+/// Non-avalanche batch observation with Phase 4 dual-slot and `--clean-env` options.
+pub fn observe_all_in_part_with_options(
+    prog: &Program,
+    rev_override: Option<&str>,
+    base_dir: &Path,
+    cwd: &Path,
+    log_path: &Path,
+    run_opts: &ObserveRunOptions,
+) -> Result<InPartSummary, RunnerError> {
     if prog.relations.is_empty() {
         return Err(RunnerError::Error(
             "proposition must precede tool: refuse to run 'observe --all --in-part' with 0 declared relations".to_string(),
@@ -664,7 +1004,16 @@ pub fn observe_all_in_part(
             continue;
         }
         summary.total += 1;
-        match observe_subject(prog, &subj.id, None, rev_override, base_dir, cwd, log_path) {
+        match observe_subject_with_options(
+            prog,
+            &subj.id,
+            None,
+            rev_override,
+            base_dir,
+            cwd,
+            log_path,
+            run_opts,
+        ) {
             Ok(rec) => {
                 match rec.outcome {
                     Outcome::Green => summary.green += 1,
@@ -710,6 +1059,32 @@ pub fn observe_subject_witness_fail(
     base_dir: &Path,
     cwd: &Path,
     log_path: &Path,
+) -> Result<ObservationRecord, RunnerError> {
+    observe_subject_witness_fail_with_options(
+        prog,
+        subject_id,
+        fail_cmd_override,
+        situation_id,
+        rev_override,
+        base_dir,
+        cwd,
+        log_path,
+        &ObserveRunOptions::default(),
+    )
+}
+
+/// Execute a symmetric anti-vacuous failure witness with Phase 4 dual-slot, `--clean-env`, and pre/post scope guard.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_subject_witness_fail_with_options(
+    prog: &Program,
+    subject_id: &str,
+    fail_cmd_override: Option<&str>,
+    situation_id: Option<&str>,
+    rev_override: Option<&str>,
+    base_dir: &Path,
+    cwd: &Path,
+    log_path: &Path,
+    run_opts: &ObserveRunOptions,
 ) -> Result<ObservationRecord, RunnerError> {
     if prog.relations.is_empty() {
         return Err(RunnerError::Error(
@@ -776,7 +1151,8 @@ pub fn observe_subject_witness_fail(
         .unwrap_or_else(|| detect_git_rev(cwd));
 
     let (exit_code, outcome, stdout_sha256, stderr_sha256, snippet) =
-        execute_shell_cmd(fail_cmd, cwd);
+        execute_shell_cmd(fail_cmd, cwd, run_opts.clean_env, &run_opts.allow_env);
+    verify_scope_unmodified(base_dir, subj, &scope_sha256)?;
 
     match outcome {
         Outcome::Red => {}
@@ -820,6 +1196,8 @@ pub fn observe_subject_witness_fail(
         artifact_sha256,
         scope_sha256,
         kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
+        slot: run_opts.slot.clone().unwrap_or_default(),
+        env_mode: run_opts.env_mode_string(),
         mutation_witness: None,
         exit_code,
         outcome,
@@ -885,6 +1263,8 @@ fn evaluate_single_mutant_in_dir(
                 opts.timeout_s,
                 stdio_dir,
                 &format!("m{idx}_build"),
+                opts.clean_env,
+                &opts.allow_env,
             );
             if bres.timed_out {
                 return MutantEvalEntry {
@@ -952,6 +1332,8 @@ fn evaluate_single_mutant_in_dir(
                 opts.timeout_s,
                 stdio_dir,
                 &format!("m{idx}_pycompile"),
+                opts.clean_env,
+                &opts.allow_env,
             );
             if !pres.spawn_failed && !matches!(pres.exit_code, 126 | 127) && pres.exit_code != 0 {
                 let stderr_s = String::from_utf8_lossy(&pres.stderr);
@@ -982,6 +1364,8 @@ fn evaluate_single_mutant_in_dir(
         opts.timeout_s,
         stdio_dir,
         &format!("m{idx}_run"),
+        opts.clean_env,
+        &opts.allow_env,
     );
     let stdout_sha256 = sha256_hex(&rres.stdout);
     let stderr_sha256 = sha256_hex(&rres.stderr);
@@ -1102,13 +1486,28 @@ pub fn observe_subject_witness_mutate(
 
     // Baseline check: unmodified tree MUST pass `subject.run` (Green) before mutating!
     let base_stdio_guard = TempDirGuard(next_temp_dir("praxis_mut_base"));
-    let base_res = execute_shell_cmd_timed(run_cmd, cwd, opts.timeout_s, &base_stdio_guard.0, "baseline");
+    let base_res = execute_shell_cmd_timed(
+        run_cmd,
+        cwd,
+        opts.timeout_s,
+        &base_stdio_guard.0,
+        "baseline",
+        opts.clean_env,
+        &opts.allow_env,
+    );
+    verify_scope_unmodified(base_dir, subj, &baseline_scope_sha256)?;
     if base_res.spawn_failed || base_res.timed_out || base_res.exit_code != 0 {
         return Err(RunnerError::Error(format!(
             "witness-mutate rejected for subject '{}': baseline unmodified run did not exit 0 (exit_code={}, timed_out={})",
             subj.id, base_res.exit_code, base_res.timed_out
         )));
     }
+
+    // Optional I25 incremental diff-focused mutation (`--diff-base <git-rev>`).
+    let changed_lines = match opts.diff_base.as_deref() {
+        Some(rev) => Some(collect_git_diff_changed_lines(base_dir, cwd, rev)?),
+        None => None,
+    };
 
     // Pure zero-I/O deterministic mutant generation.
     let mcfg = MutateConfig {
@@ -1121,13 +1520,18 @@ pub fn observe_subject_witness_mutate(
         max_mutants: opts.max_mutants.max(1),
         max_per_line: 2,
         seed: opts.seed,
+        changed_lines,
     };
     let (candidates, arid_stats) = generate_mutants_pure(&scope_files, &mcfg);
     if candidates.is_empty() {
         return Err(RunnerError::Error(format!(
-            "witness-mutate rejected for subject '{}': 0 candidate mutants generated across {} scoped file(s)",
+            "witness-mutate rejected for subject '{}': 0 candidate mutants generated across {} scoped file(s){}",
             subj.id,
-            scope_files.len()
+            scope_files.len(),
+            opts.diff_base
+                .as_deref()
+                .map(|r| format!(" (diff-base='{r}')"))
+                .unwrap_or_default()
         )));
     }
 
@@ -1256,6 +1660,44 @@ pub fn observe_subject_witness_mutate(
         .filter(|e| e.outcome == MutantOutcome::Timeout)
         .count();
 
+    // Collect localized surviving clean-compiling mutant diagnostics (`I24`).
+    let survivors: Vec<SurvivedMutantInfo> = evaluations
+        .iter()
+        .filter(|e| e.outcome == MutantOutcome::Survived)
+        .map(|e| {
+            let source_line = scope_files
+                .get(&e.rel_path)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|txt| txt.lines().nth(e.line.saturating_sub(1)))
+                .map(|l| l.trim().chars().take(120).collect())
+                .unwrap_or_default();
+            SurvivedMutantInfo {
+                id: e.id.clone(),
+                operator: e.operator,
+                rel_path: e.rel_path.clone(),
+                line: e.line,
+                col: e.col,
+                original: e.original.clone(),
+                replacement: e.replacement.clone(),
+                source_line,
+            }
+        })
+        .collect();
+
+    if let Some(report_path) = opts.survivor_report.as_deref() {
+        let json = survivors_to_json(
+            &subj.id,
+            tested,
+            killed,
+            survived,
+            compile_errors,
+            timeouts,
+            opts.diff_base.as_deref().unwrap_or(""),
+            &survivors,
+        );
+        write_text_atomic(report_path, &json)?;
+    }
+
     let Some(first_kill) = evaluations
         .iter()
         .find(|e| e.outcome == MutantOutcome::Killed)
@@ -1302,6 +1744,7 @@ pub fn observe_subject_witness_mutate(
         survived,
         compile_errors,
         timeouts,
+        diff_base: opts.diff_base.clone().unwrap_or_default(),
     };
 
     let note = format!(
@@ -1334,6 +1777,8 @@ pub fn observe_subject_witness_mutate(
         artifact_sha256,
         scope_sha256: baseline_scope_sha256,
         kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
+        slot: opts.slot.clone().unwrap_or_default(),
+        env_mode: format_env_mode(opts.clean_env, &opts.allow_env),
         mutation_witness: Some(mw),
         exit_code: first_kill.exit_code,
         outcome: Outcome::Red,
@@ -1352,6 +1797,7 @@ pub fn observe_subject_witness_mutate(
         record: rec,
         arid_stats,
         evaluations,
+        survivors,
     })
 }
 
@@ -1423,6 +1869,7 @@ pub fn replay_log(
                         max_mutants: 0,
                         max_per_line: 16,
                         seed: 0,
+                        changed_lines: None,
                     };
                     let (cands, _) = generate_mutants_pure(&cur_scope_files, &mcfg);
                     if let Some(cand) = cands.into_iter().find(|c| {
@@ -1498,7 +1945,7 @@ pub fn replay_log(
                         String::new(),
                     )
                 } else {
-                    execute_shell_cmd(cmd, cwd)
+                    execute_shell_cmd(cmd, cwd, false, &[])
                 };
                 (Some(out), Some(out == r.outcome))
             }

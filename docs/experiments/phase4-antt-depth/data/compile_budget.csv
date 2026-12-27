@@ -1,0 +1,14 @@
+build_kind,run_idx,wall_s,budget_s,within_budget,external_crates,kernel_loc,core_loc,cli_loc,praxis_bin_kb,core_bin_kb
+cold_clean_debug_offline,1,9.792,15.0,1,0,11008,1755,4509,31993,27279
+warm_incremental_debug_offline,1,0.616,3.0,1,0,11008,1755,4509,31993,27279
+cold_clean_debug_offline,2,9.785,15.0,1,0,11008,1755,4509,31993,27279
+warm_incremental_debug_offline,2,0.58,3.0,1,0,11008,1755,4509,31993,27279
+cold_clean_debug_offline,3,9.777,15.0,1,0,11008,1755,4509,31993,27279
+warm_incremental_debug_offline,3,0.703,3.0,1,0,11008,1755,4509,31993,27279
+cold_clean_debug_offline,4,9.431,15.0,1,0,11008,1755,4509,31993,27279
+warm_incremental_debug_offline,4,0.582,3.0,1,0,11008,1755,4509,31993,27279
+cold_clean_debug_offline,5,9.443,15.0,1,0,11008,1755,4509,31993,27279
+warm_incremental_debug_offline,5,0.638,3.0,1,0,11008,1755,4509,31993,27279
+cold_clean_release_offline,1,20.224,45.0,1,0,11008,1755,4509,2495,1643
+cold_clean_release_offline,2,19.549,45.0,1,0,11008,1755,4509,2495,1643
+cold_clean_release_offline,3,21.173,45.0,1,0,11008,1755,4509,2495,1643

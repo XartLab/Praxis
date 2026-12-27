@@ -76,6 +76,8 @@ fn i17_i18_i19_mutation_witness_integrity_strict_lane_and_build_drift() {
             artifact_sha256: String::new(),
             scope_sha256: live_scope_sha.clone(),
             kernel_build_id: build_id.to_string(),
+            slot: String::new(),
+            env_mode: String::new(),
             mutation_witness: None,
             exit_code: 0,
             outcome: Outcome::Green,
@@ -100,6 +102,8 @@ fn i17_i18_i19_mutation_witness_integrity_strict_lane_and_build_drift() {
             artifact_sha256: String::new(),
             scope_sha256: live_scope_sha.clone(),
             kernel_build_id: build_id.to_string(),
+            slot: String::new(),
+            env_mode: String::new(),
             mutation_witness: mw,
             exit_code: 1,
             outcome: Outcome::Red,
@@ -137,6 +141,7 @@ claim c_fee for r_fee {{ modality=cases, subject=s_fee, outcome=green, rev="r1",
         survived: 1,
         compile_errors: 0,
         timeouts: 0,
+        diff_base: String::new(),
     };
     let (obs_ok, hg, hr) = make_obs_pair(Some(valid_mw.clone()), "mutation_witness", PRAXIS_KERNEL_BUILD_ID);
     let mut opts = VerifyOptions::default();
@@ -788,6 +793,8 @@ claim c_clamp for r_clamp { modality=cases, subject=s_clamp, outcome=green, rev=
         artifact_sha256: String::new(),
         scope_sha256: String::new(),
         kernel_build_id: String::new(),
+        slot: String::new(),
+        env_mode: String::new(),
         mutation_witness: None,
         exit_code: 0,
         outcome: Outcome::Green,
@@ -800,6 +807,8 @@ claim c_clamp for r_clamp { modality=cases, subject=s_clamp, outcome=green, rev=
     let legacy_json = record_to_json(&legacy);
     assert!(!legacy_json.contains("kernel_build_id"));
     assert!(!legacy_json.contains("mut_engine"));
+    assert!(!legacy_json.contains("\"slot\""));
+    assert!(!legacy_json.contains("\"env_mode\""));
 
     let _ = fs::remove_dir_all(&dir);
 }

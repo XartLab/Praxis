@@ -17,6 +17,7 @@ pub use praxis_kernel::obs;
 pub use praxis_kernel::parser;
 pub use praxis_kernel::render;
 pub use praxis_kernel::trust;
+pub use praxis_kernel::vet;
 pub use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 
 pub mod pin;

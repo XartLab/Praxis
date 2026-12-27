@@ -26,6 +26,19 @@ pub struct MutationWitnessMeta {
     pub survived: usize,
     pub compile_errors: usize,
     pub timeouts: usize,
+    /// Optional Git base revision when generated via incremental `--diff-base <rev>`.
+    pub diff_base: String,
+}
+
+/// Pure integer mutation kill ratio percentage (`0..=100`) over clean-compiling evaluable mutants.
+/// Excludes compile errors and timeouts from both numerator and denominator (zero float drift).
+pub fn compute_kill_ratio_pct(mw: &MutationWitnessMeta) -> usize {
+    let evaluable = mw.killed.saturating_add(mw.survived);
+    if evaluable == 0 {
+        0
+    } else {
+        mw.killed.saturating_mul(100) / evaluable
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +57,10 @@ pub struct ObservationRecord {
     pub kernel_build_id: String,
     /// Optional automated clean-compiling source-mutation witness metadata (`--witness-mutate`).
     pub mutation_witness: Option<MutationWitnessMeta>,
+    /// Optional AnTT-style isolation slot (`""` legacy, `"without-holes"`, or `"with-holes"`).
+    pub slot: String,
+    /// Optional observer environment hygiene marker (`""` legacy, `"clean"`, or `"clean:<vars>"`).
+    pub env_mode: String,
     pub exit_code: i32,
     pub outcome: Outcome,
     pub stdout_sha256: String,
@@ -82,7 +99,7 @@ pub fn compute_scope_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
 }
 
 /// Canonical SHA-256 hash of an observation record over all tamper-sensitive fields.
-/// 100% byte-compatible with Phase 1/2 `.obs.jsonl` records when optional fields are absent.
+/// 100% byte-compatible with Phase 1/2/3 `.obs.jsonl` records when optional fields are absent.
 pub fn compute_record_hash(r: &ObservationRecord) -> String {
     let mut canon = format!(
         "obs|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -123,12 +140,24 @@ pub fn compute_record_hash(r: &ObservationRecord) -> String {
             mw.compile_errors,
             mw.timeouts
         ));
+        if !mw.diff_base.is_empty() {
+            canon.push_str("|mwdb=");
+            canon.push_str(&mw.diff_base);
+        }
+    }
+    if !r.slot.is_empty() {
+        canon.push_str("|slot=");
+        canon.push_str(&r.slot);
+    }
+    if !r.env_mode.is_empty() {
+        canon.push_str("|env=");
+        canon.push_str(&r.env_mode);
     }
     sha256_hex(canon.as_bytes())
 }
 
 /// Deterministic flat-JSON serialization of one observation record.
-/// Omits optional Phase 2/3 fields when absent to preserve byte-identical legacy `.obs.jsonl` output.
+/// Omits optional Phase 2/3/4 fields when absent to preserve byte-identical legacy `.obs.jsonl` output.
 pub fn record_to_json(r: &ObservationRecord) -> String {
     let scope_part = if r.scope_sha256.is_empty() {
         String::new()
@@ -142,22 +171,40 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
     };
     let mw_part = match &r.mutation_witness {
         None => String::new(),
-        Some(mw) => format!(
-            ",\"mut_engine\":\"{}\",\"mut_op\":\"{}\",\"mut_file\":\"{}\",\"mut_line\":{},\"mut_scope_sha256\":\"{}\",\"mut_tested\":{},\"mut_killed\":{},\"mut_survived\":{},\"mut_compile_err\":{},\"mut_timeout\":{}",
-            escape_str(&mw.engine),
-            escape_str(&mw.operator),
-            escape_str(&mw.target_file),
-            mw.line,
-            escape_str(&mw.mutated_scope_sha256),
-            mw.tested,
-            mw.killed,
-            mw.survived,
-            mw.compile_errors,
-            mw.timeouts
-        ),
+        Some(mw) => {
+            let db = if mw.diff_base.is_empty() {
+                String::new()
+            } else {
+                format!(",\"mut_diff_base\":\"{}\"", escape_str(&mw.diff_base))
+            };
+            format!(
+                ",\"mut_engine\":\"{}\",\"mut_op\":\"{}\",\"mut_file\":\"{}\",\"mut_line\":{},\"mut_scope_sha256\":\"{}\",\"mut_tested\":{},\"mut_killed\":{},\"mut_survived\":{},\"mut_compile_err\":{},\"mut_timeout\":{}{}",
+                escape_str(&mw.engine),
+                escape_str(&mw.operator),
+                escape_str(&mw.target_file),
+                mw.line,
+                escape_str(&mw.mutated_scope_sha256),
+                mw.tested,
+                mw.killed,
+                mw.survived,
+                mw.compile_errors,
+                mw.timeouts,
+                db
+            )
+        }
+    };
+    let slot_part = if r.slot.is_empty() {
+        String::new()
+    } else {
+        format!(",\"slot\":\"{}\"", escape_str(&r.slot))
+    };
+    let env_part = if r.env_mode.is_empty() {
+        String::new()
+    } else {
+        format!(",\"env_mode\":\"{}\"", escape_str(&r.env_mode))
     };
     format!(
-        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{}{}{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
+        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{}{}{}{}{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
         r.seq,
         r.timestamp_s,
         escape_str(&r.subject_id),
@@ -170,6 +217,8 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
         scope_part,
         kbid_part,
         mw_part,
+        slot_part,
+        env_part,
         r.exit_code,
         r.outcome.as_str(),
         escape_str(&r.stdout_sha256),
@@ -352,6 +401,8 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
 
     let scope_sha256 = map.get("scope_sha256").cloned().unwrap_or_default();
     let kernel_build_id = map.get("kernel_build_id").cloned().unwrap_or_default();
+    let slot = map.get("slot").cloned().unwrap_or_default();
+    let env_mode = map.get("env_mode").cloned().unwrap_or_default();
 
     let mut_keys = [
         "mut_engine",
@@ -364,6 +415,7 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         "mut_survived",
         "mut_compile_err",
         "mut_timeout",
+        "mut_diff_base",
     ];
     let has_any_mut = mut_keys.iter().any(|k| map.contains_key(*k));
     let mutation_witness = if has_any_mut {
@@ -380,6 +432,7 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
                 .parse()
                 .map_err(|_| "bad mut_compile_err")?,
             timeouts: get("mut_timeout")?.parse().map_err(|_| "bad mut_timeout")?,
+            diff_base: map.get("mut_diff_base").cloned().unwrap_or_default(),
         })
     } else {
         None
@@ -398,6 +451,8 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         scope_sha256,
         kernel_build_id,
         mutation_witness,
+        slot,
+        env_mode,
         exit_code: get("exit_code")?.parse().map_err(|_| "bad exit_code")?,
         outcome,
         stdout_sha256: get("stdout_sha256")?,

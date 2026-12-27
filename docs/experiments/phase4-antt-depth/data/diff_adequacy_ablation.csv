@@ -1,0 +1,7 @@
+suite_strength,mode,witness_succeeded,mut_tested,mut_killed,mut_survived,mut_compile_err,mut_timeout,kill_ratio_pct,localized_survivors,pass_min_50,pass_min_75,pass_min_80,pass_min_100,wall_ms
+strong,full_scope,1,26,26,0,0,0,100,0,1,1,1,1,5025.64
+strong,diff_base_HEAD,1,4,4,0,0,0,100,0,1,1,1,1,772.02
+partial_boundary_weak,full_scope,1,26,6,20,0,0,23,20,0,0,0,0,4800.19
+partial_boundary_weak,diff_base_HEAD,1,4,4,0,0,0,100,0,1,1,1,1,897.66
+vacuous_tautology,full_scope,0,0,0,0,0,0,0,0,0,0,0,0,4641.73
+vacuous_tautology,diff_base_HEAD,0,0,0,0,0,0,0,0,0,0,0,0,927.8

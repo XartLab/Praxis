@@ -90,6 +90,8 @@ pub struct MutateConfig {
     pub max_mutants: usize,
     pub max_per_line: usize,
     pub seed: u64,
+    /// Optional incremental Git-diff filter (`normalized_rel_path -> set of 1-based changed line numbers`).
+    pub changed_lines: Option<BTreeMap<String, BTreeSet<usize>>>,
 }
 
 impl Default for MutateConfig {
@@ -100,6 +102,7 @@ impl Default for MutateConfig {
             max_mutants: 8,
             max_per_line: 2,
             seed: 0,
+            changed_lines: None,
         }
     }
 }
@@ -120,16 +123,70 @@ pub struct MutantCandidate {
     pub mutated_file_sha256: String,
 }
 
-/// Pre-mutagenesis arid-node suppression & deduplication statistics.
+/// Pre-mutagenesis arid-node suppression, diff-scoping & deduplication statistics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AridStats {
     pub total_files: usize,
     pub total_lines: usize,
+    pub skipped_unchanged_lines: usize,
     pub skipped_arid_lines: usize,
     pub skipped_test_block_lines: usize,
     pub skipped_duplicate_clones: usize,
     pub total_raw_candidates: usize,
     pub selected_candidates: usize,
+}
+
+/// Pure zero-I/O, zero-recursion parser for `git diff -U0` unified diff output.
+/// Maps each modified/added normalized relative path (`+++ b/<path>`) to the exact set of
+/// 1-based added/modified line numbers from `@@ -a[,b] +c[,d] @@` hunk headers.
+/// Pure-deletion hunks (`d == 0`) and `/dev/null` deletions produce zero lines.
+pub fn parse_unified_diff_changed_lines(diff_text: &str) -> BTreeMap<String, BTreeSet<usize>> {
+    let mut out: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut current_file: Option<String> = None;
+
+    for raw_line in diff_text.lines() {
+        if let Some(rest) = raw_line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            if trimmed == "/dev/null" {
+                current_file = None;
+                continue;
+            }
+            let cleaned = trimmed
+                .strip_prefix("b/")
+                .unwrap_or(trimmed)
+                .replace('\\', "/");
+            let norm = cleaned.strip_prefix("./").unwrap_or(&cleaned).to_string();
+            current_file = if norm.is_empty() { None } else { Some(norm) };
+            continue;
+        }
+        if raw_line.starts_with("@@ ") {
+            let Some(ref path) = current_file else {
+                continue;
+            };
+            let rest = &raw_line[3..];
+            let hunk_part = rest.split(" @@").next().unwrap_or("");
+            if let Some(after_plus) = hunk_part.split('+').nth(1) {
+                let spec = after_plus.split_whitespace().next().unwrap_or("");
+                let (start_s, count_s) = match spec.split_once(',') {
+                    Some((s, c)) => (s, Some(c)),
+                    None => (spec, None),
+                };
+                if let Ok(start) = start_s.parse::<usize>() {
+                    let count = match count_s {
+                        Some(cs) => cs.parse::<usize>().unwrap_or(0),
+                        None => 1,
+                    };
+                    if start >= 1 && count >= 1 {
+                        let entry = out.entry(path.clone()).or_default();
+                        for ln in start..start.saturating_add(count) {
+                            entry.insert(ln);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,6 +685,17 @@ pub fn generate_mutants_pure(
             let line_len = line_str.len();
             let this_start = line_start_byte;
             line_start_byte += line_len + 1; // +1 for '\n'
+
+            if let Some(ref changed_map) = cfg.changed_lines {
+                let is_changed = changed_map
+                    .get(rel_path)
+                    .map(|set| set.contains(&line_no))
+                    .unwrap_or(false);
+                if !is_changed {
+                    stats.skipped_unchanged_lines += 1;
+                    continue;
+                }
+            }
 
             if cfg.arid_filter && test_lines[line_idx] {
                 stats.skipped_test_block_lines += 1;

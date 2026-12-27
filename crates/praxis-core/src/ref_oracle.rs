@@ -479,7 +479,26 @@ pub fn cross_check(
                                         direct_taint.insert(c.relation.clone());
                                         ok = false;
                                     } else {
-                                        log_verified_ids.insert(c.id.as_str());
+                                        let mut hy_ok = true;
+                                        if let Some(ref req_slot) = opts.require_slot {
+                                            if rec.slot != *req_slot {
+                                                violation_codes.insert("E_SLOT_CONTAMINATION");
+                                                direct_taint.insert(c.relation.clone());
+                                                ok = false;
+                                                hy_ok = false;
+                                            }
+                                        }
+                                        if opts.require_clean_env
+                                            && !rec.env_mode.starts_with("clean")
+                                        {
+                                            violation_codes.insert("E_UNCLEAN_ENV_OBSERVATION");
+                                            direct_taint.insert(c.relation.clone());
+                                            ok = false;
+                                            hy_ok = false;
+                                        }
+                                        if hy_ok {
+                                            log_verified_ids.insert(c.id.as_str());
+                                        }
                                     }
                                 }
                             }
@@ -505,7 +524,26 @@ pub fn cross_check(
                                     direct_taint.insert(c.relation.clone());
                                     ok = false;
                                 } else {
-                                    log_verified_ids.insert(c.id.as_str());
+                                    let mut hy_ok = true;
+                                    if let Some(ref req_slot) = opts.require_slot {
+                                        if rec.slot != *req_slot {
+                                            violation_codes.insert("E_SLOT_CONTAMINATION");
+                                            direct_taint.insert(c.relation.clone());
+                                            ok = false;
+                                            hy_ok = false;
+                                        }
+                                    }
+                                    if opts.require_clean_env
+                                        && !rec.env_mode.starts_with("clean")
+                                    {
+                                        violation_codes.insert("E_UNCLEAN_ENV_OBSERVATION");
+                                        direct_taint.insert(c.relation.clone());
+                                        ok = false;
+                                        hy_ok = false;
+                                    }
+                                    if hy_ok {
+                                        log_verified_ids.insert(c.id.as_str());
+                                    }
                                 }
                             }
                             None => {
@@ -526,7 +564,7 @@ pub fn cross_check(
                 }
             }
 
-            // Independent I17/I18 seen_red + mutation_witness verification.
+            // Independent I17/I18/I23/I24/I27 seen_red + mutation_witness verification.
             if c.verdict.is_supporting()
                 && c.outcome == Some(Outcome::Green)
                 && subj.run.as_deref().map(|r| !oracle_is_noop(r)).unwrap_or(false)
@@ -578,6 +616,34 @@ pub fn cross_check(
                                     if !mw_ok {
                                         violation_codes.insert("E_INVALID_MUTATION_WITNESS");
                                         ok = false;
+                                    } else {
+                                        if let Some(ref req_slot) = opts.require_slot {
+                                            if red_rec.slot != *req_slot {
+                                                violation_codes.insert("E_SLOT_CONTAMINATION");
+                                                direct_taint.insert(c.relation.clone());
+                                                ok = false;
+                                            }
+                                        }
+                                        if opts.require_clean_env
+                                            && !red_rec.env_mode.starts_with("clean")
+                                        {
+                                            violation_codes.insert("E_UNCLEAN_ENV_OBSERVATION");
+                                            direct_taint.insert(c.relation.clone());
+                                            ok = false;
+                                        }
+                                        if let Some(min_pct) = opts.min_kill_ratio_pct {
+                                            let eval_n = mw.killed.saturating_add(mw.survived);
+                                            let pct = if eval_n == 0 {
+                                                0
+                                            } else {
+                                                mw.killed.saturating_mul(100) / eval_n
+                                            };
+                                            if eval_n == 0 || pct < (min_pct as usize) {
+                                                violation_codes.insert("E_INSUFFICIENT_KILL_RATIO");
+                                                direct_taint.insert(c.relation.clone());
+                                                ok = false;
+                                            }
+                                        }
                                     }
                                 } else {
                                     let probe_sha = subj
@@ -611,9 +677,30 @@ pub fn cross_check(
                                     {
                                         violation_codes.insert("E_NO_SEEN_RED");
                                         ok = false;
-                                    } else if opts.require_mutation_witness {
-                                        violation_codes.insert("E_NO_MUTATION_WITNESS");
-                                        ok = false;
+                                    } else {
+                                        if let Some(ref req_slot) = opts.require_slot {
+                                            if red_rec.slot != *req_slot {
+                                                violation_codes.insert("E_SLOT_CONTAMINATION");
+                                                direct_taint.insert(c.relation.clone());
+                                                ok = false;
+                                            }
+                                        }
+                                        if opts.require_clean_env
+                                            && !red_rec.env_mode.starts_with("clean")
+                                        {
+                                            violation_codes.insert("E_UNCLEAN_ENV_OBSERVATION");
+                                            direct_taint.insert(c.relation.clone());
+                                            ok = false;
+                                        }
+                                        if opts.min_kill_ratio_pct.is_some() {
+                                            violation_codes.insert("E_INSUFFICIENT_KILL_RATIO");
+                                            direct_taint.insert(c.relation.clone());
+                                            ok = false;
+                                        }
+                                        if opts.require_mutation_witness {
+                                            violation_codes.insert("E_NO_MUTATION_WITNESS");
+                                            ok = false;
+                                        }
                                     }
                                 }
                             }
@@ -624,14 +711,25 @@ pub fn cross_check(
                         } else {
                             "E_NO_SEEN_RED"
                         });
+                        if opts.min_kill_ratio_pct.is_some() {
+                            violation_codes.insert("E_INSUFFICIENT_KILL_RATIO");
+                            direct_taint.insert(c.relation.clone());
+                        }
                         ok = false;
                     }
-                } else if opts.require_mutation_witness {
-                    violation_codes.insert("E_NO_MUTATION_WITNESS");
-                    ok = false;
-                } else if opts.require_seen_red {
-                    violation_codes.insert("E_NO_SEEN_RED");
-                    ok = false;
+                } else {
+                    if opts.min_kill_ratio_pct.is_some() {
+                        violation_codes.insert("E_INSUFFICIENT_KILL_RATIO");
+                        direct_taint.insert(c.relation.clone());
+                        ok = false;
+                    }
+                    if opts.require_mutation_witness {
+                        violation_codes.insert("E_NO_MUTATION_WITNESS");
+                        ok = false;
+                    } else if opts.require_seen_red {
+                        violation_codes.insert("E_NO_SEEN_RED");
+                        ok = false;
+                    }
                 }
             }
 
@@ -881,6 +979,20 @@ pub fn cross_check(
         oracle_tiers.insert(rel.id.clone(), final_tier);
     }
 
+    // 6b. I23: Strict `without-holes` slot rejects any TrustedAdmission or active `sorry`/`hole` claim.
+    if opts.require_slot.as_deref() == Some("without-holes") {
+        let mut has_sorry_or_hole = false;
+        for c in &active_claims {
+            if matches!(c.verdict, ClaimVerdict::Sorry | ClaimVerdict::Hole) {
+                has_sorry_or_hole = true;
+                direct_taint.insert(c.relation.clone());
+            }
+        }
+        if trusted_bypass || has_sorry_or_hole {
+            violation_codes.insert("E_SLOT_CONTAMINATION");
+        }
+    }
+
     // 7. Independent Kahn cycle analysis + fixed-point taint propagation.
     let (has_unknown_dep, has_cycle, cycle_nodes) = oracle_analyze_depends_kahn(prog);
     if has_unknown_dep {
@@ -941,6 +1053,9 @@ pub fn cross_check(
         "E_NO_SEEN_GREEN",
         "E_LEAN_SORRY",
         "E_UNREADABLE_AS_HOLD",
+        "E_SLOT_CONTAMINATION",
+        "E_INSUFFICIENT_KILL_RATIO",
+        "E_UNCLEAN_ENV_OBSERVATION",
     ] {
         let k_has = kernel_codes.contains(critical);
         let o_has = violation_codes.contains(critical);

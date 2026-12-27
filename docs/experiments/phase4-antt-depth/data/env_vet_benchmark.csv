@@ -1,0 +1,8 @@
+benchmark_part,case_name,repo_source_files,covered_files,uncovered_files,scope_coverage_pct,exit_code,expected_exit_code,check_passed,wall_ms
+env_hygiene,clean_env_strip_ambient,1,1,0,100,0,0,1,356.01
+env_hygiene,clean_env_allow_var,1,1,0,100,0,0,1,123.13
+env_hygiene,observer_mutated_scope_guard,1,1,0,100,3,3,1,121.44
+vet_scaling,synthetic_repo_10_files,10,4,6,40,1,1,1,16.86
+vet_scaling,synthetic_repo_50_files,50,20,30,40,1,1,1,15.54
+vet_scaling,synthetic_repo_200_files,200,80,120,40,1,1,1,20.61
+vet_self_dogfood,praxis_self_repo,36,23,13,63,0,0,1,3035.06

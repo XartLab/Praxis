@@ -33,13 +33,38 @@ enum CoreErr {
 fn usage() -> &'static str {
     "praxis-core 0.5.0 — independent minimal re-checker (TCB = praxis-kernel only)\n\n\
      Usage:\n\
-       praxis-core <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--cross-check] [--allow-spec-edit] [--out-axioms <file>] [--json]\n\
+       praxis-core <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--cross-check] [--allow-spec-edit] [--out-axioms <file>] [--json]\n\
        praxis-core --version\n\n\
      Exit codes:\n\
        0  kernel_checked=true (check verdict.axioms / `clean` for TrustedAdmission status)\n\
        1  Parse, I/O, or kernel hard violation\n\
        3  Tamper detected (pin drift, git-base spec drift, or .obs.jsonl hash-chain corruption)\n\
        4  Cross-check soundness disagreement between praxis-kernel and independent ref_oracle\n"
+}
+
+fn validate_slot_name(slot: &str) -> Result<String, CoreErr> {
+    match slot {
+        "without-holes" | "with-holes" => Ok(slot.to_string()),
+        other => Err(CoreErr::Error(format!(
+            "unknown --slot '{other}' (expected 'without-holes' or 'with-holes')"
+        ))),
+    }
+}
+
+fn default_slot_log_path(px_path: &Path, slot: &str) -> PathBuf {
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = px_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "praxis.px".to_string());
+    base_dir
+        .join(".praxis")
+        .join("slots")
+        .join(slot)
+        .join(format!("{fname}.obs.jsonl"))
 }
 
 fn main() -> ExitCode {
@@ -403,6 +428,9 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
     let mut git_base_rev: Option<String> = None;
     let mut log_override: Option<PathBuf> = None;
     let mut out_axioms: Option<PathBuf> = None;
+    let mut require_slot: Option<String> = None;
+    let mut min_kill_ratio_pct: Option<u8> = None;
+    let mut require_clean_env = false;
     let mut require_obs_log = false;
     let mut require_seen_red = false;
     let mut require_mutation_witness = false;
@@ -435,12 +463,36 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
                         .ok_or_else(|| CoreErr::Error("--log requires a path".to_string()))?,
                 ));
             }
+            "--slot" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| {
+                    CoreErr::Error("--slot requires 'without-holes' or 'with-holes'".to_string())
+                })?;
+                require_slot = Some(validate_slot_name(s)?);
+            }
+            "--min-kill-ratio" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CoreErr::Error("--min-kill-ratio requires an integer in 0..=100".to_string())
+                })?;
+                let pct = v
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&p| p <= 100)
+                    .ok_or_else(|| {
+                        CoreErr::Error(format!(
+                            "invalid --min-kill-ratio '{v}' (expected integer 0..=100)"
+                        ))
+                    })?;
+                min_kill_ratio_pct = Some(pct);
+            }
             "--out-axioms" => {
                 i += 1;
                 out_axioms = Some(PathBuf::from(args.get(i).ok_or_else(|| {
                     CoreErr::Error("--out-axioms requires a path".to_string())
                 })?));
             }
+            "--require-clean-env" => require_clean_env = true,
             "--require-obs-log" => require_obs_log = true,
             "--require-seen-red" => require_seen_red = true,
             "--require-mutation-witness" => require_mutation_witness = true,
@@ -518,7 +570,10 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
             (Some(recs), status)
         }
         None => {
-            let auto = default_sidecar(px_path, ".obs.jsonl");
+            let auto = match require_slot.as_deref() {
+                Some(slot) => default_slot_log_path(px_path, slot),
+                None => default_sidecar(px_path, ".obs.jsonl"),
+            };
             if auto.exists() {
                 let raw = fs::read_to_string(&auto).map_err(|e| {
                     CoreErr::Error(format!("cannot read log '{}': {e}", auto.display()))
@@ -542,6 +597,9 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
         require_obs_log,
         require_seen_red,
         require_mutation_witness,
+        require_slot,
+        min_kill_ratio_pct,
+        require_clean_env,
         allow_spec_edit,
         git_anchor_bypass,
         pin_status,

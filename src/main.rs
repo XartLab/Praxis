@@ -16,13 +16,15 @@ use praxis::praxis::{
 };
 use praxis::render::{render_handback, render_handback_verified};
 use praxis::runner::{
-    observe_all_in_part, observe_subject, observe_subject_witness_fail,
-    observe_subject_witness_mutate, read_and_verify_log, record_to_json, replay_log,
-    InPartSummary, MutateWitnessOptions, RunnerError,
+    compute_kill_ratio_pct, observe_all_in_part_with_options, observe_subject_with_options,
+    observe_subject_witness_fail_with_options, observe_subject_witness_mutate, read_and_verify_log,
+    record_to_json, replay_log, InPartSummary, MutateWitnessOptions, ObserveRunOptions,
+    RunnerError,
 };
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
+use praxis::vet::{is_vettable_source_path, vet_program_pure, vet_to_json, vet_to_text};
 use praxis::PRAXIS_KERNEL_BUILD_ID;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,27 +42,28 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated mutation witness, BFS taint, semantic diff, round-trip handback Net)\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, repo vet, BFS taint, semantic diff, round-trip handback Net)\n\n\
      Usage:\n\
        praxis --version\n\
-       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
-       praxis handback <file.px> [--full] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
-       praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
-       praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--json]\n\
+       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
+       praxis handback <file.px> [--full] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
+       praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
+       praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--json]\n\
+       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--fail-on-blindspots] [--json]\n\
        praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis pin <file.px> [--pins <file.pins>]\n\
-       praxis observe <file.px> --subject <id> [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
-       praxis observe <file.px> --all [--in-part] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
-       praxis replay <file.px> --log <file.jsonl> [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --subject <id> [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --all [--in-part] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis replay <file.px> [--log <file.jsonl>] [--slot <without-holes|with-holes>] [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
        praxis eval <file.px> [--use <name>] [--json]\n\
        praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--json]\n\
        praxis sensitivity <file.px> [--use <name>] [--json]\n\
        praxis trace <file.px> [--json]\n\n\
      Exit codes:\n\
        0  OK\n\
-       1  Verification, parse, diff gate, handback Net, or runtime error\n\
-       3  Unauthorized spec, artifact, Git anchor, or observation-log tampering\n"
+       1  Verification, parse, diff/vet gate, handback Net, or runtime error\n\
+       3  Unauthorized spec, artifact, Git anchor, scope self-modification, or observation-log tampering\n"
 }
 
 fn main() -> ExitCode {
@@ -102,6 +105,129 @@ fn default_log_path(px_file: &Path) -> PathBuf {
     let mut s = px_file.as_os_str().to_os_string();
     s.push(".obs.jsonl");
     PathBuf::from(s)
+}
+
+fn validate_slot_name(slot: &str) -> Result<String, CliErr> {
+    match slot {
+        "without-holes" | "with-holes" => Ok(slot.to_string()),
+        other => Err(CliErr::Error(format!(
+            "unknown --slot '{other}' (expected 'without-holes' or 'with-holes')"
+        ))),
+    }
+}
+
+fn default_slot_log_path(px_file: &Path, slot: &str) -> PathBuf {
+    let base_dir = px_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = px_file
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "praxis.px".to_string());
+    base_dir
+        .join(".praxis")
+        .join("slots")
+        .join(slot)
+        .join(format!("{fname}.obs.jsonl"))
+}
+
+fn collect_repo_source_files_iterative(root_dir: &Path) -> Result<BTreeSet<String>, CliErr> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![root_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| {
+            CliErr::Error(format!("cannot scan directory '{}': {e}", dir.display()))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| CliErr::Error(format!("dir entry error: {e}")))?;
+            let fname = entry.file_name();
+            let fname_s = fname.to_string_lossy();
+            if matches!(
+                fname_s.as_ref(),
+                ".git"
+                    | "target"
+                    | "node_modules"
+                    | ".praxis"
+                    | ".scratch"
+                    | "__pycache__"
+                    | ".venv"
+                    | "venv"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let ftype = entry
+                .file_type()
+                .map_err(|e| CliErr::Error(format!("file_type error for '{}': {e}", path.display())))?;
+            if ftype.is_dir() {
+                stack.push(path);
+            } else if ftype.is_file() {
+                if let Ok(rel) = path.strip_prefix(root_dir) {
+                    let norm = rel.to_string_lossy().replace('\\', "/");
+                    let norm = norm.strip_prefix("./").unwrap_or(&norm).to_string();
+                    if is_vettable_source_path(&norm) {
+                        out.insert(norm);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn collect_git_churn_counts(root_dir: &Path, max_commits: usize) -> BTreeMap<String, usize> {
+    let mut churn = BTreeMap::new();
+    if max_commits == 0 {
+        return churn;
+    }
+    let top_out = match Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(root_dir)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return churn,
+    };
+    let repo_root_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let repo_root = fs::canonicalize(&repo_root_raw).unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
+    let canon_root = fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+    let root_prefix = canon_root
+        .strip_prefix(&repo_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let pref_slash = if root_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", root_prefix.trim_end_matches('/'))
+    };
+
+    let n_arg = format!("-n{max_commits}");
+    let log_out = match Command::new("git")
+        .args(["log", &n_arg, "--name-only", "--pretty=format:"])
+        .current_dir(&repo_root)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return churn,
+    };
+    for raw_line in String::from_utf8_lossy(&log_out.stdout).lines() {
+        let trimmed = raw_line.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rel = if !pref_slash.is_empty() {
+            match trimmed.strip_prefix(&pref_slash) {
+                Some(rest) => rest.to_string(),
+                None => continue,
+            }
+        } else {
+            trimmed
+        };
+        *churn.entry(rel).or_insert(0) += 1;
+    }
+    churn
 }
 
 fn write_verdict_axioms_atomic(path: &Path, content: &str) -> Result<(), CliErr> {
@@ -271,6 +397,7 @@ fn check_git_base_anchor(
 fn load_obs_log_if_present(
     px_path: &Path,
     explicit_log: Option<&Path>,
+    slot_opt: Option<&str>,
 ) -> Result<(Option<Vec<praxis::obs::ObservationRecord>>, String), CliErr> {
     match explicit_log {
         Some(lp) => {
@@ -282,7 +409,10 @@ fn load_obs_log_if_present(
             Ok((Some(recs), status))
         }
         None => {
-            let auto = default_log_path(px_path);
+            let auto = match slot_opt {
+                Some(slot) => default_slot_log_path(px_path, slot),
+                None => default_log_path(px_path),
+            };
             if auto.exists() {
                 let recs = read_and_verify_log(&auto).map_err(|e| match e {
                     RunnerError::Tamper(s) => CliErr::Tamper(s),
@@ -407,7 +537,7 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
         }
         None => (None, "none".to_string()),
     };
-    let (new_obs, new_obs_status) = load_obs_log_if_present(&new_path, new_log_opt.as_deref())?;
+    let (new_obs, new_obs_status) = load_obs_log_if_present(&new_path, new_log_opt.as_deref(), None)?;
 
     let old_opts = VerifyOptions {
         obs_log: old_obs,
@@ -483,6 +613,15 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut require_obs_log = false;
     let mut require_seen_red = false;
     let mut require_mutation_witness = false;
+    let mut slot_opt: Option<String> = None;
+    let mut min_kill_ratio_pct: Option<u8> = None;
+    let mut require_clean_env = false;
+    let mut clean_env = false;
+    let mut allow_env: Vec<String> = Vec::new();
+    let mut root_opt: Option<PathBuf> = None;
+    let mut git_commits: usize = 200;
+    let mut max_uncovered: usize = 20;
+    let mut fail_on_blindspots = false;
     let mut witness_fail = false;
     let mut witness_mutate = false;
     let mut observe_all = false;
@@ -548,6 +687,79 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         .ok_or_else(|| CliErr::Error("--git-base requires a git revision".to_string()))?
                         .clone(),
                 );
+            }
+            "--slot" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--slot requires 'without-holes' or 'with-holes'".to_string())
+                })?;
+                slot_opt = Some(validate_slot_name(s)?);
+            }
+            "--min-kill-ratio" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--min-kill-ratio requires an integer in 0..=100".to_string())
+                })?;
+                let pct = v
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&p| p <= 100)
+                    .ok_or_else(|| {
+                        CliErr::Error(format!(
+                            "invalid --min-kill-ratio '{v}' (expected integer 0..=100)"
+                        ))
+                    })?;
+                min_kill_ratio_pct = Some(pct);
+            }
+            "--allow-env" => {
+                i += 1;
+                allow_env.push(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            CliErr::Error("--allow-env requires an environment variable name".to_string())
+                        })?
+                        .clone(),
+                );
+            }
+            "--diff-base" => {
+                i += 1;
+                mut_opts.diff_base = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--diff-base requires a git revision".to_string()))?
+                        .clone(),
+                );
+            }
+            "--survivor-report" => {
+                i += 1;
+                mut_opts.survivor_report = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--survivor-report requires a path".to_string()))?,
+                ));
+            }
+            "--root" => {
+                i += 1;
+                root_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--root requires a directory".to_string()))?,
+                ));
+            }
+            "--git-commits" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--git-commits requires a non-negative integer".to_string())
+                })?;
+                git_commits = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --git-commits '{v}'")))?;
+            }
+            "--max-uncovered" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--max-uncovered requires a non-negative integer".to_string())
+                })?;
+                max_uncovered = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --max-uncovered '{v}'")))?;
             }
             "--file" => {
                 i += 1;
@@ -688,6 +900,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             "--require-obs-log" => require_obs_log = true,
             "--require-seen-red" => require_seen_red = true,
             "--require-mutation-witness" => require_mutation_witness = true,
+            "--require-clean-env" => require_clean_env = true,
+            "--clean-env" => clean_env = true,
+            "--fail-on-blindspots" => fail_on_blindspots = true,
             "--witness-fail" => witness_fail = true,
             "--witness-mutate" => witness_mutate = true,
             "--in-place-restore" => mut_opts.in_place_restore = true,
@@ -708,12 +923,16 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         git_anchor_bypass: bool,
                         git_base_status: String|
      -> Result<PraxisReport, CliErr> {
-        let (obs_log, obs_log_status) = load_obs_log_if_present(px_path, log_opt.as_deref())?;
+        let (obs_log, obs_log_status) =
+            load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
         let mut opts = VerifyOptions {
             obs_log,
             require_obs_log,
             require_seen_red,
             require_mutation_witness,
+            require_slot: slot_opt.clone(),
+            min_kill_ratio_pct,
+            require_clean_env,
             allow_spec_edit,
             git_anchor_bypass,
             pin_status,
@@ -865,10 +1084,12 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             let target_file = target_file_opt.as_deref().ok_or_else(|| {
                 CliErr::Error("contract requires --file <relative-path>".to_string())
             })?;
-            let (obs_log, obs_log_status) = load_obs_log_if_present(px_path, log_opt.as_deref())?;
+            let (obs_log, obs_log_status) =
+                load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
             let mut opts = VerifyOptions {
                 obs_log,
                 obs_log_status,
+                require_slot: slot_opt.clone(),
                 ..Default::default()
             };
             praxis::praxis::populate_artifacts_from_dir(&prog, base_dir, &mut opts);
@@ -884,6 +1105,42 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             } else {
                 Ok(contract_to_text(&contract))
             }
+        }
+        "vet" => {
+            let vet_root = root_opt.as_deref().unwrap_or(base_dir);
+            let repo_sources = collect_repo_source_files_iterative(vet_root)?;
+            let churn = collect_git_churn_counts(vet_root, git_commits);
+            let (obs_log, _) =
+                load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
+            let mut tmp_opts = VerifyOptions::default();
+            praxis::praxis::populate_artifacts_from_dir(&prog, vet_root, &mut tmp_opts);
+            let scope_files_by_subject: BTreeMap<String, BTreeSet<String>> = tmp_opts
+                .scope_snapshots
+                .iter()
+                .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
+                .collect();
+            let vrep = vet_program_pure(
+                &prog,
+                &hist,
+                &repo_sources,
+                &scope_files_by_subject,
+                &churn,
+                obs_log.as_deref(),
+            );
+            let rendered = if as_json {
+                vet_to_json(&vrep)
+            } else {
+                vet_to_text(&vrep, max_uncovered)
+            };
+            if fail_on_blindspots && vrep.has_blindspots() {
+                println!("{rendered}");
+                return Err(CliErr::Error(format!(
+                    "vet gate failed (--fail-on-blindspots: {} uncovered source file(s), {} empty scope(s))",
+                    vrep.uncovered_files.len(),
+                    vrep.empty_scope_subjects.len()
+                )));
+            }
+            Ok(rendered)
         }
         "pin" => {
             let pins_path = pins_override.unwrap_or_else(|| default_pins_path(px_path));
@@ -909,15 +1166,27 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 ));
             }
             let cwd = cwd_opt.as_deref().unwrap_or(base_dir);
-            let log_path = log_opt.unwrap_or_else(|| default_log_path(px_path));
+            let log_path = log_opt.unwrap_or_else(|| match slot_opt.as_deref() {
+                Some(slot) => default_slot_log_path(px_path, slot),
+                None => default_log_path(px_path),
+            });
+            let run_opts = ObserveRunOptions {
+                slot: slot_opt.clone(),
+                clean_env,
+                allow_env: allow_env.clone(),
+            };
+            mut_opts.slot = slot_opt.clone();
+            mut_opts.clean_env = clean_env;
+            mut_opts.allow_env = allow_env.clone();
 
             if observe_all {
-                let summary: InPartSummary = observe_all_in_part(
+                let summary: InPartSummary = observe_all_in_part_with_options(
                     &prog,
                     rev_opt.as_deref(),
                     base_dir,
                     cwd,
                     &log_path,
+                    &run_opts,
                 )
                 .map_err(|e| match e {
                     RunnerError::Tamper(s) => CliErr::Tamper(s),
@@ -1011,12 +1280,39 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     RunnerError::Tamper(s) => CliErr::Tamper(s),
                     RunnerError::Error(s) => CliErr::Error(s),
                 })?;
-                if as_json {
-                    return Ok(record_to_json(&mrep.record));
-                }
                 let mw = mrep.record.mutation_witness.as_ref();
-                return Ok(format!(
-                    "WITNESS_MUTATE seq={} subject={} outcome={} exit_code={} rev={} hash={}.. op={} target={}:{} killed={}/{} survived={} compile_err={} timeout={} log={}",
+                let kill_ratio_pct = mw.map(compute_kill_ratio_pct).unwrap_or(0);
+                if as_json {
+                    let mut base_json = record_to_json(&mrep.record);
+                    let surv_j: Vec<String> = mrep
+                        .survivors
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{{\"id\":\"{}\",\"operator\":\"{}\",\"file\":\"{}\",\"line\":{},\"col\":{},\"original\":\"{}\",\"replacement\":\"{}\",\"snippet\":\"{}\"}}",
+                                escape_str(&s.id),
+                                s.operator.as_str(),
+                                escape_str(&s.rel_path),
+                                s.line,
+                                s.col,
+                                escape_str(&s.original),
+                                escape_str(&s.replacement),
+                                escape_str(&s.source_line)
+                            )
+                        })
+                        .collect();
+                    if base_json.ends_with('}') {
+                        base_json.pop();
+                        base_json.push_str(&format!(
+                            ",\"kill_ratio_pct\":{},\"survivors\":[{}]}}",
+                            kill_ratio_pct,
+                            surv_j.join(",")
+                        ));
+                    }
+                    return Ok(base_json);
+                }
+                let mut lines = vec![format!(
+                    "WITNESS_MUTATE seq={} subject={} outcome={} exit_code={} rev={} hash={}.. op={} target={}:{} killed={}/{} kill_ratio={}% survived={} compile_err={} timeout={} log={}",
                     mrep.record.seq,
                     mrep.record.subject_id,
                     mrep.record.outcome.as_str(),
@@ -1028,15 +1324,29 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     mw.map(|m| m.line).unwrap_or(0),
                     mw.map(|m| m.killed).unwrap_or(0),
                     mw.map(|m| m.tested).unwrap_or(0),
+                    kill_ratio_pct,
                     mw.map(|m| m.survived).unwrap_or(0),
                     mw.map(|m| m.compile_errors).unwrap_or(0),
                     mw.map(|m| m.timeouts).unwrap_or(0),
                     log_path.display()
-                ));
+                )];
+                for s in mrep.survivors.iter().take(20) {
+                    lines.push(format!(
+                        "  SURVIVED {}:{}:{} [{}] {} -> {} | {}",
+                        s.rel_path,
+                        s.line,
+                        s.col,
+                        s.operator.as_str(),
+                        s.original,
+                        s.replacement,
+                        s.source_line
+                    ));
+                }
+                return Ok(lines.join("\n"));
             }
 
             let rec = if witness_fail {
-                observe_subject_witness_fail(
+                observe_subject_witness_fail_with_options(
                     &prog,
                     subj_id,
                     fail_cmd_opt.as_deref(),
@@ -1045,9 +1355,10 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     base_dir,
                     cwd,
                     &log_path,
+                    &run_opts,
                 )
             } else {
-                observe_subject(
+                observe_subject_with_options(
                     &prog,
                     subj_id,
                     situation_opt.as_deref(),
@@ -1055,6 +1366,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     base_dir,
                     cwd,
                     &log_path,
+                    &run_opts,
                 )
             }
             .map_err(|e| match e {
@@ -1082,7 +1394,10 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             }
         }
         "replay" => {
-            let log_path = log_opt.unwrap_or_else(|| default_log_path(px_path));
+            let log_path = log_opt.unwrap_or_else(|| match slot_opt.as_deref() {
+                Some(slot) => default_slot_log_path(px_path, slot),
+                None => default_log_path(px_path),
+            });
             let cwd = cwd_opt.as_deref().unwrap_or(base_dir);
             let rep = replay_log(&prog, &log_path, base_dir, cwd, exec_verify).map_err(|e| {
                 match e {

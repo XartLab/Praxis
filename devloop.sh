@@ -1,30 +1,36 @@
 #!/usr/bin/env bash
 # Praxis (PX 0.5) Zero-Compromise Development & Soundness Gate (`./devloop.sh`)
-# Modeled directly after anthropics/rattle (`antt/devloop.sh`), upgraded for Phase 3 (A1–A9):
+# Modeled directly after anthropics/rattle (`antt/devloop.sh`), upgraded for Phase 4 (10 Gates):
 #   1. Reject ambient RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS (no silent flag override)
 #   2. Static TCB boundary audit (0 external crates, 0 unsafe, 0 I/O in praxis-kernel,
 #      praxis-core isolated from CLI/runner/render, release overflow-checks = true, doc budgets)
 #   3. `debug-only-places` registry audit (`docs/DEBUG_ONLY_CHECKS.md`)
 #   4. `TrustedAdmission::granted_by_user` call-site allowlist audit (exact 4 sites)
 #   5. Static `recursion-audit` TCB bounded-recursion registry (`docs/RECURSION_AUDIT.md`)
-#   6. Full offline workspace build + 40-test suite (incl. 10,000-trial `algebraic_laws_and_oracle`) under `-D warnings`
+#   6. Full offline workspace build + test suite under `-D warnings`
+#      (plus 100,000-trial `--release` differential oracle stress run under `--stress`)
 #   7. Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID check
 #   8. Byte-identical determinism diff + `schedule_oracle` (`--jobs 1` vs `--jobs 4` witness invariance)
-#   9. Automated kernel soundness mutation suite (24/24 clean-compiling mutants must be KILLED)
+#   9. Automated kernel soundness mutation suite (32/32 clean-compiling mutants must be KILLED)
+#  10. 100% offline second-level compilation & `Cargo.lock` TCB budget hard gate
+#      (0 external packages, isolated cold clean build <= 15.0s, warm incremental rebuild <= 3.0s)
 #
 # Usage:
-#   ./devloop.sh          # Full 9-gate release verification
-#   ./devloop.sh --quick  # Skip Gate 9 (prints mandatory QUICK_SKIP footer)
+#   ./devloop.sh           # Full 10-gate release verification (10k oracle + 32/32 mutants + compile budget)
+#   ./devloop.sh --stress  # Full 10-gate + 100,000-trial `--release` oracle & algebraic-law stress run
+#   ./devloop.sh --quick   # Skip Gates 9–10 (prints mandatory QUICK_SKIP footer)
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 QUICK=0
+STRESS=0
 for arg in "$@"; do
   case "$arg" in
     --quick) QUICK=1 ;;
+    --stress) STRESS=1 ;;
     -h|--help)
-      echo "Usage: ./devloop.sh [--quick]"
+      echo "Usage: ./devloop.sh [--quick] [--stress]"
       exit 0
       ;;
     *)
@@ -42,7 +48,7 @@ if ! command -v cargo >/dev/null 2>&1 && [ -x /tmp/cargo/bin/cargo ]; then
 fi
 
 # Gate 1: Reject ambient RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS (Rattle/AnTT discipline).
-echo "[Gate 1/9] Checking ambient RUSTFLAGS hygiene..."
+echo "[Gate 1/10] Checking ambient RUSTFLAGS hygiene..."
 if [ -n "${RUSTFLAGS:-}" ] || [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
   echo "FAIL [Gate 1]: ambient RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS is set. Unset them before running ./devloop.sh." >&2
   exit 1
@@ -54,7 +60,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/praxis_target}"
 TMP_LANE_DIR="$(mktemp -d /tmp/praxis_devloop.XXXXXX)"
 trap 'rm -rf "$TMP_LANE_DIR"' EXIT
 
-echo "[Gates 2-5/9] Running parallel static TCB, debug-only, TrustedAdmission, and recursion audits..."
+echo "[Gates 2-5/10] Running parallel static TCB, debug-only, TrustedAdmission, and recursion audits..."
 
 # Lane A: Gate 2 (TCB boundaries, zero external crates, zero unsafe, zero I/O, budgets)
 python3 - "$ROOT" >"$TMP_LANE_DIR/gate2.log" 2>&1 <<'PY' &
@@ -221,7 +227,7 @@ if unregistered:
     sys.exit(f"FAIL [Gate 5]: unregistered recursive TCB function(s): {unregistered}")
 if stale:
     sys.exit(f"FAIL [Gate 5]: stale entry in docs/RECURSION_AUDIT.md: {stale}")
-print(f"  [Gate 5 OK] {len(found)} bounded recursive TCB helper(s), 100% matched against docs/RECURSION_AUDIT.md (0 recursion in gate/praxis/obs/mutate/ref_oracle)")
+print(f"  [Gate 5 OK] {len(found)} bounded recursive TCB helper(s), 100% matched against docs/RECURSION_AUDIT.md (0 recursion in gate/praxis/obs/mutate/vet/ref_oracle)")
 PY
 PID_G5=$!
 
@@ -240,16 +246,20 @@ if [ "$LANE_FAIL" -ne 0 ]; then
   exit 1
 fi
 
-# Gate 6: Full offline workspace build + 40-test suite (incl. 10,000-trial `algebraic_laws_and_oracle`).
-echo "[Gate 6/9] Building binaries and running full offline workspace test suite (-D warnings)..."
+# Gate 6: Full offline workspace build + test suite (incl. 100k `--release` stress lane when `--stress` is set).
+echo "[Gate 6/10] Building binaries and running full offline workspace test suite (-D warnings)..."
 RUSTFLAGS="-D warnings" cargo build --workspace --offline --bins
 RUSTFLAGS="-D warnings" cargo test --workspace --offline
+if [ "$STRESS" -eq 1 ]; then
+  echo "[Gate 6b/10] Running 100,000-trial --release differential oracle & algebraic-law stress lane..."
+  PRAXIS_ORACLE_TRIALS=100000 RUSTFLAGS="-D warnings" cargo test --release -p praxis-core --test algebraic_laws_and_oracle --offline -- --nocapture
+fi
 
 PRAXIS_BIN="$CARGO_TARGET_DIR/debug/praxis"
 CORE_BIN="$CARGO_TARGET_DIR/debug/praxis-core"
 
 # Gate 7: Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID check.
-echo "[Gate 7/9] Verifying SKILL.md Worked Example, praxis-core --cross-check, and kernel build ID..."
+echo "[Gate 7/10] Verifying SKILL.md Worked Example, praxis-core --cross-check, and kernel build ID..."
 python3 - "$ROOT/skills/praxis/SKILL.md" "$TMP_LANE_DIR/worked_example.px" <<'PY'
 import pathlib, re, sys
 md = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -276,7 +286,7 @@ fi
 echo "  OK: SKILL.md Worked Example passed check, handback (The Net), praxis-core --cross-check; build_id=${BID_P:0:12}.."
 
 # Gate 8: Byte-identical determinism diff + `schedule_oracle` (`--jobs 1` vs `--jobs 4` witness invariance).
-echo "[Gate 8/9] Checking byte-identical determinism + schedule_oracle (--jobs 1 vs --jobs 4)..."
+echo "[Gate 8/10] Checking byte-identical determinism + schedule_oracle (--jobs 1 vs --jobs 4)..."
 for target_px in "$ROOT/examples/v05/delegated_release.px" "$ROOT/examples/v05/historicity_and_broke.px" "$ROOT/examples/v05/tdx_conflict_grounded.px"; do
   "$PRAXIS_BIN" check "$target_px" --strict-jargon --json > "$TMP_LANE_DIR/c1.out"
   "$PRAXIS_BIN" check "$target_px" --strict-jargon --json > "$TMP_LANE_DIR/c2.out"
@@ -326,18 +336,19 @@ assert j1["mut_killed"] >= 1
 print(f"  OK: byte-identical determinism + schedule_oracle (--jobs 1 == --jobs 4: {j1['mut_killed']}/{j1['mut_tested']} killed, witness={j1['mut_op']}@{j1['mut_file']}:{j1['mut_line']})")
 PY
 
-# Gate 9: Automated kernel soundness mutation suite (24/24 clean-compiling mutants must be KILLED).
 if [ "$QUICK" -eq 1 ]; then
-  echo "[Gate 9/9] SKIPPED due to --quick"
-  echo "QUICK_SKIP: kernel-mutation-tests"
+  echo "[Gates 9-10/10] SKIPPED due to --quick"
+  echo "QUICK_SKIP: kernel-mutation-tests,offline-compile-budget"
   exit 0
 fi
 
-echo "[Gate 9/9] Running 24/24 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+# Gate 9: Automated kernel soundness mutation suite (32/32 clean-compiling mutants must be KILLED).
+echo "[Gate 9/10] Running 32/32 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
+COLD_TARGET="/tmp/praxis_cold_budget_$$"
 mkdir -p "$MUT_STAGE"
-trap 'rm -rf "$TMP_LANE_DIR" "$MUT_STAGE"' EXIT
+trap 'rm -rf "$TMP_LANE_DIR" "$MUT_STAGE" "$COLD_TARGET"' EXIT
 
 python3 - "$ROOT" "$MUT_STAGE" "$MUT_TARGET" <<'PY'
 import os, pathlib, shutil, subprocess, sys
@@ -497,8 +508,8 @@ mutants = [
     (
         "M19_require_mutation_witness_bypass",
         "crates/praxis-kernel/src/praxis.rs",
-        "} else if opts.require_mutation_witness {\n                                        // I18 strict lane:",
-        "} else if false && opts.require_mutation_witness {\n                                        // I18 strict lane:",
+        "if opts.require_mutation_witness {\n                                            // I18 strict lane:",
+        "if false && opts.require_mutation_witness {\n                                            // I18 strict lane:",
         ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
     ),
     (
@@ -535,6 +546,63 @@ mutants = [
         "cycle_nodes.insert(r.id.clone());",
         "let _ = &r.id;",
         ["-p", "praxis-core", "--test", "algebraic_laws_and_oracle"],
+    ),
+    # --- Phase 4 Kernel Soundness Mutants (M25..M32) ---
+    (
+        "M25_slot_match_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "record_slot == required_slot",
+        "{ let _ = (record_slot, required_slot); true }",
+        ["-p", "praxis", "--test", "phase4_antt_depth"],
+    ),
+    (
+        "M26_without_holes_contamination_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "has_trusted_admissions || has_sorry_or_hole",
+        "{ let _ = (has_trusted_admissions, has_sorry_or_hole); false }",
+        ["-p", "praxis", "--test", "phase4_antt_depth"],
+    ),
+    (
+        "M27_kill_ratio_threshold_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "compute_kill_ratio_pct(mw) >= (min_pct as usize)",
+        "{ let _ = (mw, min_pct); true }",
+        ["-p", "praxis", "--test", "phase4_antt_depth"],
+    ),
+    (
+        "M28_kill_ratio_timeout_denominator_pollution",
+        "crates/praxis-kernel/src/obs.rs",
+        "let evaluable = mw.killed.saturating_add(mw.survived);",
+        "let evaluable = mw.killed.saturating_add(mw.survived).saturating_add(mw.compile_errors).saturating_add(mw.timeouts);",
+        ["-p", "praxis", "--test", "phase4_antt_depth"],
+    ),
+    (
+        "M29_diff_changed_lines_filter_bypass",
+        "crates/praxis-kernel/src/mutate.rs",
+        "if !is_changed {",
+        "if false && !is_changed {",
+        ["-p", "praxis", "--test", "phase4_antt_depth"],
+    ),
+    (
+        "M30_diff_dev_null_deletion_leak",
+        "crates/praxis-kernel/src/mutate.rs",
+        'if trimmed == "/dev/null" {',
+        'if false && trimmed == "/dev/null" {',
+        ["-p", "praxis", "--test", "phase4_antt_depth"],
+    ),
+    (
+        "M31_clean_env_requirement_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        'env_mode.starts_with("clean")',
+        '{ let _ = env_mode; true }',
+        ["-p", "praxis", "--test", "phase4_antt_depth"],
+    ),
+    (
+        "M32_vet_uncovered_blindspot_bypass",
+        "crates/praxis-kernel/src/vet.rs",
+        "if !covered_set.contains(path) {",
+        "if false && !covered_set.contains(path) {",
+        ["-p", "praxis", "--test", "phase4_antt_depth"],
     ),
 ]
 
@@ -574,4 +642,66 @@ for name, rel_path, old, new, test_args in mutants:
 print(f"  OK: {killed}/{len(mutants)} clean-compiling kernel soundness mutants KILLED (100%)")
 PY
 
-echo "ALL 9 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 24/24 mutants killed)."
+# Gate 10: 100% offline second-level compilation & Cargo.lock TCB budget hard gate.
+echo "[Gate 10/10] Checking 100% offline compile-speed budget & Cargo.lock zero-external-package audit..."
+python3 - "$ROOT" "$MUT_STAGE" "$COLD_TARGET" <<'PY'
+import os, pathlib, re, subprocess, sys, time
+
+root = pathlib.Path(sys.argv[1])
+stage = pathlib.Path(sys.argv[2])
+cold_target = sys.argv[3]
+
+# 10a. Cargo.lock must contain ONLY local workspace packages (0 external crates).
+lock_txt = (root / "Cargo.lock").read_text(encoding="utf-8")
+pkgs = re.findall(r'(?m)^\[\[package\]\]\s*\nname\s*=\s*"([^"]+)"', lock_txt)
+allowed = {"praxis", "praxis-kernel", "praxis-core"}
+external = [p for p in pkgs if p not in allowed]
+if external or set(pkgs) != allowed:
+    sys.exit(f"FAIL [Gate 10a]: Cargo.lock package mismatch; found={pkgs}, external={external}")
+
+# 10b. Isolated cold clean offline build (<= 15.0s).
+env = os.environ.copy()
+env["CARGO_TARGET_DIR"] = cold_target
+env["RUSTFLAGS"] = "-D warnings"
+t0 = time.monotonic()
+cold = subprocess.run(
+    ["cargo", "build", "--workspace", "--offline", "--bins"],
+    cwd=stage, env=env, capture_output=True, text=True
+)
+cold_s = time.monotonic() - t0
+if cold.returncode != 0:
+    sys.exit(f"FAIL [Gate 10b]: cold clean offline build failed:\n{cold.stderr}")
+if cold_s > 15.0:
+    sys.exit(f"FAIL [Gate 10b]: cold clean offline build exceeded 15.0s budget ({cold_s:.2f}s)")
+
+# 10c. Warm incremental offline rebuild after 1-byte comment edit in main.rs (<= 3.0s).
+main_rs = stage / "src/main.rs"
+orig_main = main_rs.read_text(encoding="utf-8")
+try:
+    main_rs.write_text(orig_main + "\n// warm-budget-probe\n", encoding="utf-8")
+    t1 = time.monotonic()
+    warm = subprocess.run(
+        ["cargo", "build", "--workspace", "--offline", "--bins"],
+        cwd=stage, env=env, capture_output=True, text=True
+    )
+    warm_s = time.monotonic() - t1
+    if warm.returncode != 0:
+        sys.exit(f"FAIL [Gate 10c]: warm incremental offline build failed:\n{warm.stderr}")
+    if warm_s > 3.0:
+        sys.exit(f"FAIL [Gate 10c]: warm incremental offline build exceeded 3.0s budget ({warm_s:.2f}s)")
+finally:
+    main_rs.write_text(orig_main, encoding="utf-8")
+
+# 10d. Report TCB LOC & binary footprint.
+kernel_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in (root / "crates/praxis-kernel/src").rglob("*.rs"))
+core_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in (root / "crates/praxis-core/src").rglob("*.rs"))
+praxis_bin_kb = (pathlib.Path(cold_target) / "debug/praxis").stat().st_size // 1024
+core_bin_kb = (pathlib.Path(cold_target) / "debug/praxis-core").stat().st_size // 1024
+print(
+    f"  OK: Cargo.lock=0 external packages ({len(pkgs)} local), "
+    f"cold_clean_offline={cold_s:.2f}s (<=15.0s), warm_incremental={warm_s:.2f}s (<=3.0s), "
+    f"kernel_loc={kernel_loc}, core_loc={core_loc}, bins=({praxis_bin_kb}KB, {core_bin_kb}KB)"
+)
+PY
+
+echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 32/32 mutants killed, offline compile budget OK)."
