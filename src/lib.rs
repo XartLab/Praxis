@@ -16,13 +16,17 @@ pub use praxis_kernel::mutate;
 pub use praxis_kernel::obs;
 pub use praxis_kernel::parser;
 pub use praxis_kernel::render;
+pub use praxis_kernel::sarif;
 pub use praxis_kernel::trust;
 pub use praxis_kernel::vet;
 pub use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 
+pub mod doctor;
 pub mod pin;
 pub mod praxis;
 pub mod runner;
+pub mod scaffold;
+pub mod skill;
 
 use crate::history::ResolvedHistory;
 use crate::ir::Program;

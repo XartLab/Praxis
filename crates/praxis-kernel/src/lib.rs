@@ -19,6 +19,7 @@ pub mod parser;
 pub mod pin;
 pub mod praxis;
 pub mod render;
+pub mod sarif;
 pub mod trust;
 pub mod vet;
 

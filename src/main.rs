@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use praxis::diff::{diff_programs, diff_to_json, diff_to_text};
+use praxis::doctor::run_doctor;
 use praxis::eval::{eval_all, eval_use, sensitivity, CommitStatus, EvalStatus, UseEval};
 use praxis::history::{NodeStatus, ResolvedHistory};
 use praxis::inquire::{inquire_adaptive, inquire_batch, BatchOutcome, PlanNode, Strategy};
@@ -21,6 +22,13 @@ use praxis::runner::{
     record_to_json, replay_log, InPartSummary, MutateWitnessOptions, ObserveRunOptions,
     RunnerError,
 };
+use praxis::sarif::{
+    check_report_to_sarif, mutation_survivors_to_sarif, vet_report_to_sarif, SarifSurvivorLoc,
+};
+use praxis::scaffold::{scaffold_repo, InitLang};
+use praxis::skill::{
+    install_skills, list_skills_output, show_skill_output, verify_installed_skills,
+};
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
 use praxis::vet::{is_vettable_source_path, vet_program_pure, vet_to_json, vet_to_text};
 use praxis::PRAXIS_KERNEL_BUILD_ID;
@@ -33,6 +41,7 @@ use std::process::{Command, ExitCode};
 enum CliErr {
     Error(String),
     Tamper(String),
+    OutputWithCode { stdout: String, code: u8 },
 }
 
 impl From<String> for CliErr {
@@ -42,18 +51,21 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, repo vet, BFS taint, semantic diff, round-trip handback Net)\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, repo vet, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net)\n\n\
      Usage:\n\
        praxis --version\n\
-       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
+       praxis skill <list|show <name>|install [--dir <dir>] [--target skills|agents|claude] [--dry-run] [--force]|verify [--dir <dir>] [--target skills|agents|claude]> [--json]\n\
+       praxis init [--lang rust|python|generic] [--dir <dir>] [--force]\n\
+       praxis doctor [file.px] [--root <dir>] [--git-base <rev>] [--slot <without-holes|with-holes>] [--json]\n\
+       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--format text|json|sarif] [--json]\n\
        praxis handback <file.px> [--full] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
        praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
        praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--json]\n\
-       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--fail-on-blindspots] [--json]\n\
+       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
        praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis pin <file.px> [--pins <file.pins>]\n\
-       praxis observe <file.px> --subject <id> [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --subject <id> [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--format text|json|sarif] [--json]\n\
        praxis observe <file.px> --all [--in-part] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
        praxis replay <file.px> [--log <file.jsonl>] [--slot <without-holes|with-holes>] [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
        praxis eval <file.px> [--use <name>] [--json]\n\
@@ -62,7 +74,7 @@ fn usage_text() -> &'static str {
        praxis trace <file.px> [--json]\n\n\
      Exit codes:\n\
        0  OK\n\
-       1  Verification, parse, diff/vet gate, handback Net, or runtime error\n\
+       1  Verification, parse, diff/vet/doctor gate, handback Net, or runtime error\n\
        3  Unauthorized spec, artifact, Git anchor, scope self-modification, or observation-log tampering\n"
 }
 
@@ -81,8 +93,24 @@ fn main() -> ExitCode {
     }
     match run(&args) {
         Ok(out) => {
-            println!("{out}");
+            if !out.is_empty() {
+                if out.ends_with('\n') {
+                    print!("{out}");
+                } else {
+                    println!("{out}");
+                }
+            }
             ExitCode::SUCCESS
+        }
+        Err(CliErr::OutputWithCode { stdout, code }) => {
+            if !stdout.is_empty() {
+                if stdout.ends_with('\n') {
+                    print!("{stdout}");
+                } else {
+                    println!("{stdout}");
+                }
+            }
+            ExitCode::from(code)
         }
         Err(CliErr::Tamper(err)) => {
             eprintln!("tamper: {err}");
@@ -586,10 +614,301 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
     Ok(rendered)
 }
 
+fn run_skill(args: &[String]) -> Result<String, CliErr> {
+    let sub = args.get(1).map(String::as_str).unwrap_or("list");
+    let mut as_json = false;
+    let mut dir_opt: Option<PathBuf> = None;
+    let mut target = "skills".to_string();
+    let mut dry_run = false;
+    let mut force = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--dry-run" => dry_run = true,
+            "--force" => force = true,
+            "--dir" | "--root" => {
+                i += 1;
+                dir_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--dir/--root requires a path".to_string()))?,
+                ));
+            }
+            "--target" => {
+                i += 1;
+                target = args
+                    .get(i)
+                    .ok_or_else(|| {
+                        CliErr::Error("--target requires skills|agents|claude".to_string())
+                    })?
+                    .clone();
+            }
+            other if other.starts_with("--") => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis skill`"
+                )));
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    match sub {
+        "list" => Ok(list_skills_output(as_json)),
+        "show" => {
+            let name = positional
+                .first()
+                .map(String::as_str)
+                .unwrap_or("praxis");
+            show_skill_output(name, as_json).map_err(CliErr::Error)
+        }
+        "install" => {
+            let root = dir_opt.unwrap_or_else(|| PathBuf::from("."));
+            let items = install_skills(&root, &target, dry_run, force).map_err(CliErr::Error)?;
+            if as_json {
+                let arr: Vec<String> = items
+                    .iter()
+                    .map(|it| {
+                        format!(
+                            "{{\"name\":\"{}\",\"path\":\"{}\",\"action\":\"{}\"}}",
+                            escape_str(&it.name),
+                            escape_str(&it.path.display().to_string()),
+                            it.action
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{\"dry_run\":{},\"target\":\"{}\",\"items\":[{}]}}",
+                    dry_run,
+                    escape_str(&target),
+                    arr.join(",")
+                ))
+            } else {
+                let mut lines = vec![format!(
+                    "PRAXIS SKILL INSTALL (target={}, dry_run={}):",
+                    target, dry_run
+                )];
+                for it in &items {
+                    lines.push(format!("  [{}] {} -> {}", it.action, it.name, it.path.display()));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
+        "verify" => {
+            let root = dir_opt.unwrap_or_else(|| PathBuf::from("."));
+            let items = verify_installed_skills(&root, &target).map_err(CliErr::Error)?;
+            let all_ok = items.iter().all(|it| it.status == "ok");
+            let rendered = if as_json {
+                let arr: Vec<String> = items
+                    .iter()
+                    .map(|it| {
+                        let actual_json = match &it.actual_sha256 {
+                            Some(h) => format!("\"{h}\""),
+                            None => "null".to_string(),
+                        };
+                        format!(
+                            "{{\"name\":\"{}\",\"path\":\"{}\",\"status\":\"{}\",\"expected_sha256\":\"{}\",\"actual_sha256\":{}}}",
+                            escape_str(&it.name),
+                            escape_str(&it.path.display().to_string()),
+                            it.status,
+                            it.expected_sha256,
+                            actual_json
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{{\"ok\":{},\"target\":\"{}\",\"items\":[{}]}}",
+                    all_ok,
+                    escape_str(&target),
+                    arr.join(",")
+                )
+            } else {
+                let mut lines = vec![format!(
+                    "PRAXIS SKILL VERIFY (target={}, ok={}):",
+                    target, all_ok
+                )];
+                for it in &items {
+                    lines.push(format!(
+                        "  [{}] {} ({})",
+                        it.status.to_uppercase(),
+                        it.name,
+                        it.path.display()
+                    ));
+                }
+                lines.join("\n")
+            };
+            if all_ok {
+                Ok(rendered)
+            } else {
+                Err(CliErr::OutputWithCode {
+                    stdout: rendered,
+                    code: 1,
+                })
+            }
+        }
+        other => Err(CliErr::Error(format!(
+            "unknown `praxis skill` subcommand '{other}' (expected list|show|install|verify)"
+        ))),
+    }
+}
+
+fn run_init(args: &[String]) -> Result<String, CliErr> {
+    let mut lang = InitLang::Rust;
+    let mut dir = PathBuf::from(".");
+    let mut force = false;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lang" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--lang requires rust|python|generic".to_string()))?;
+                lang = InitLang::parse(s).map_err(CliErr::Error)?;
+            }
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--dir requires a path".to_string()))?,
+                );
+            }
+            "--force" => force = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis init`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let out = scaffold_repo(&dir, lang, force).map_err(CliErr::Error)?;
+    if as_json {
+        let created: Vec<String> = out
+            .created
+            .iter()
+            .map(|p| format!("\"{}\"", escape_str(&p.display().to_string())))
+            .collect();
+        let skipped: Vec<String> = out
+            .skipped
+            .iter()
+            .map(|p| format!("\"{}\"", escape_str(&p.display().to_string())))
+            .collect();
+        Ok(format!(
+            "{{\"lang\":\"{}\",\"created\":[{}],\"skipped\":[{}]}}",
+            lang.as_str(),
+            created.join(","),
+            skipped.join(",")
+        ))
+    } else {
+        let mut lines = vec![format!(
+            "PRAXIS INIT (lang={}, dir={}):",
+            lang.as_str(),
+            dir.display()
+        )];
+        for p in &out.created {
+            lines.push(format!("  [CREATED] {}", p.display()));
+        }
+        for p in &out.skipped {
+            lines.push(format!("  [SKIPPED] {} (already exists; use --force to overwrite)", p.display()));
+        }
+        lines.push("Next steps: review praxis.px in domain language, run `praxis doctor praxis.px`, then have human owner run `praxis pin praxis.px` and protect *.px/*.pins via CODEOWNERS.".to_string());
+        Ok(lines.join("\n"))
+    }
+}
+
+fn run_doctor_cli(args: &[String]) -> Result<String, CliErr> {
+    let mut px_file: Option<PathBuf> = None;
+    let mut root_opt: Option<PathBuf> = None;
+    let mut git_base: Option<String> = None;
+    let mut slot_opt: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                root_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--root requires a directory".to_string()))?,
+                ));
+            }
+            "--git-base" => {
+                i += 1;
+                git_base = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--git-base requires a revision".to_string()))?
+                        .clone(),
+                );
+            }
+            "--slot" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--slot requires a slot name".to_string()))?;
+                slot_opt = Some(validate_slot_name(s)?);
+            }
+            "--json" => as_json = true,
+            other if other.starts_with("--") => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis doctor`"
+                )));
+            }
+            other => {
+                if px_file.is_none() {
+                    px_file = Some(PathBuf::from(other));
+                } else {
+                    return Err(CliErr::Error(format!(
+                        "unexpected positional argument '{other}' for `praxis doctor`"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let px_path = px_file.unwrap_or_else(|| PathBuf::from("praxis.px"));
+    let report = run_doctor(
+        &px_path,
+        root_opt.as_deref(),
+        git_base.as_deref(),
+        slot_opt.as_deref(),
+    );
+    let rendered = if as_json {
+        report.to_json()
+    } else {
+        report.to_text()
+    };
+    if report.has_failures() {
+        Err(CliErr::OutputWithCode {
+            stdout: rendered,
+            code: 1,
+        })
+    } else {
+        Ok(rendered)
+    }
+}
+
 fn run(args: &[String]) -> Result<String, CliErr> {
     let cmd = args[0].as_str();
     if cmd == "diff" {
         return run_diff(args);
+    }
+    if cmd == "skill" {
+        return run_skill(args);
+    }
+    if cmd == "init" {
+        return run_init(args);
+    }
+    if cmd == "doctor" {
+        return run_doctor_cli(args);
     }
 
     let file = args
@@ -607,6 +926,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut mode = "adaptive".to_string();
     let mut strategy = Strategy::Auto;
     let mut as_json = false;
+    let mut output_format = "text".to_string();
     let mut full = false;
     let mut allow_spec_edit = false;
     let mut strict_jargon = false;
@@ -893,7 +1213,29 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         .ok_or_else(|| CliErr::Error("--log requires a path".to_string()))?,
                 ));
             }
-            "--json" => as_json = true,
+            "--format" => {
+                i += 1;
+                let f = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--format requires text|json|sarif".to_string()))?;
+                match f.as_str() {
+                    "text" | "json" | "sarif" => {
+                        output_format = f.clone();
+                        if f == "json" {
+                            as_json = true;
+                        }
+                    }
+                    other => {
+                        return Err(CliErr::Error(format!(
+                            "unknown --format '{other}' (expected text|json|sarif)"
+                        )));
+                    }
+                }
+            }
+            "--json" => {
+                as_json = true;
+                output_format = "json".to_string();
+            }
             "--full" => full = true,
             "--allow-spec-edit" => allow_spec_edit = true,
             "--strict-jargon" => strict_jargon = true,
@@ -963,7 +1305,19 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 None => (false, "not_checked".to_string()),
             };
             let report = build_report(pin_status, git_anchor_bypass, git_base_status)?;
-            if !report.is_valid() {
+            let has_violation = !report.is_valid();
+            let has_strict_jargon = strict_jargon && !report.jargon_leaks.is_empty();
+            if output_format == "sarif" {
+                let sarif = check_report_to_sarif(file, &report, strict_jargon);
+                if has_violation || has_strict_jargon {
+                    return Err(CliErr::OutputWithCode {
+                        stdout: sarif,
+                        code: 1,
+                    });
+                }
+                return Ok(sarif);
+            }
+            if has_violation {
                 let msgs: Vec<String> = report
                     .hard_violations
                     .iter()
@@ -975,7 +1329,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     msgs.join("\n")
                 )));
             }
-            if strict_jargon && !report.jargon_leaks.is_empty() {
+            if has_strict_jargon {
                 let msgs: Vec<String> = report
                     .jargon_leaks
                     .iter()
@@ -1127,12 +1481,20 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 &churn,
                 obs_log.as_deref(),
             );
-            let rendered = if as_json {
+            let rendered = if output_format == "sarif" {
+                vet_report_to_sarif(file, &vrep)
+            } else if as_json {
                 vet_to_json(&vrep)
             } else {
                 vet_to_text(&vrep, max_uncovered)
             };
             if fail_on_blindspots && vrep.has_blindspots() {
+                if output_format == "sarif" {
+                    return Err(CliErr::OutputWithCode {
+                        stdout: rendered,
+                        code: 1,
+                    });
+                }
                 println!("{rendered}");
                 return Err(CliErr::Error(format!(
                     "vet gate failed (--fail-on-blindspots: {} uncovered source file(s), {} empty scope(s))",
@@ -1282,6 +1644,21 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 })?;
                 let mw = mrep.record.mutation_witness.as_ref();
                 let kill_ratio_pct = mw.map(compute_kill_ratio_pct).unwrap_or(0);
+                if output_format == "sarif" {
+                    let locs: Vec<SarifSurvivorLoc> = mrep
+                        .survivors
+                        .iter()
+                        .map(|s| SarifSurvivorLoc {
+                            op: s.operator.as_str().to_string(),
+                            file: s.rel_path.clone(),
+                            line: s.line,
+                            col: s.col,
+                            original: s.original.clone(),
+                            mutated: s.replacement.clone(),
+                        })
+                        .collect();
+                    return Ok(mutation_survivors_to_sarif(&mrep.record.subject_id, &locs));
+                }
                 if as_json {
                     let mut base_json = record_to_json(&mrep.record);
                     let surv_j: Vec<String> = mrep

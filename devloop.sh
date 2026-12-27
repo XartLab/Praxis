@@ -200,13 +200,19 @@ for rs in (root / "crates/praxis-kernel/src").rglob("*.rs"):
         if forbidden_io.search(code):
             sys.exit(f"FAIL [Gate 2e]: forbidden I/O in praxis-kernel at {rs.relative_to(root)}:{lineno}: {line.strip()}")
 
-# 2f. Skill & AGENTS.md line budgets
+# 2f. Skill & AGENTS.md line budgets (all role-separated skills <= 260L, AGENTS.md <= 20L)
 agents_lines = len((root / "AGENTS.md").read_text(encoding="utf-8").splitlines())
-skill_lines = len((root / "skills/praxis/SKILL.md").read_text(encoding="utf-8").splitlines())
 if agents_lines > 20:
     sys.exit(f"FAIL [Gate 2f]: AGENTS.md exceeds 20-line budget ({agents_lines} lines)")
-if skill_lines > 260:
-    sys.exit(f"FAIL [Gate 2f]: skills/praxis/SKILL.md exceeds 260-line budget ({skill_lines} lines)")
+skill_paths = sorted((root / "skills").glob("*/SKILL.md"))
+if len(skill_paths) < 4:
+    sys.exit(f"FAIL [Gate 2f]: expected >= 4 role-separated skills under skills/*/SKILL.md, found {len(skill_paths)}")
+skill_summary = []
+for sp in skill_paths:
+    n = len(sp.read_text(encoding="utf-8").splitlines())
+    if n > 260:
+        sys.exit(f"FAIL [Gate 2f]: {sp.relative_to(root)} exceeds 260-line budget ({n} lines)")
+    skill_summary.append(f"{sp.parent.name}={n}L")
 
 # 2g. Exact resolved crate dependency closure via `cargo metadata --offline` (arena0 check-deps pattern)
 meta_out = subprocess.run(
@@ -229,7 +235,7 @@ for name, exp_deps in expected_closure.items():
     if actual_deps != exp_deps:
         sys.exit(f"FAIL [Gate 2g]: crate '{name}' dependency closure mismatch: actual={sorted(actual_deps)} vs expected={sorted(exp_deps)}")
 
-print(f"  [Gate 2 OK] zero external crates, exact dep closure locked, zero unsafe, zero I/O in praxis-kernel, AGENTS.md={agents_lines}L, SKILL.md={skill_lines}L")
+print(f"  [Gate 2 OK] zero external crates, exact dep closure locked, zero unsafe, zero I/O in praxis-kernel, AGENTS.md={agents_lines}L, skills=[{', '.join(skill_summary)}]")
 PY
 PID_G2=$!
 
@@ -292,6 +298,7 @@ root = pathlib.Path(sys.argv[1])
 doc = (root / "docs/RECURSION_AUDIT.md").read_text(encoding="utf-8")
 registered = set(re.findall(r"`(crates/[^`]+:\d+)`\s*\(`([a-zA-Z_][a-zA-Z0-9_]*)`\)", doc))
 
+str_lit = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 fn_def = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\b")
 found = set()
 for sub in ["crates/praxis-kernel/src", "crates/praxis-core/src"]:
@@ -300,17 +307,17 @@ for sub in ["crates/praxis-kernel/src", "crates/praxis-core/src"]:
         lines = rs.read_text(encoding="utf-8").splitlines()
         cur_fn, cur_start, brace, seen_open = None, 0, 0, False
         for i, l in enumerate(lines, 1):
-            code = l.split("//", 1)[0]
-            m = fn_def.match(code)
+            code_nostr = str_lit.sub('""', l).split("//", 1)[0]
+            m = fn_def.match(code_nostr)
             if m and cur_fn is None:
                 cur_fn, cur_start, brace, seen_open = m.group(1), i, 0, False
             if cur_fn is not None:
-                opens, closes = code.count("{"), code.count("}")
+                opens, closes = code_nostr.count("{"), code_nostr.count("}")
                 if opens > 0:
                     seen_open = True
                 brace += opens - closes
-                if i > cur_start and re.search(rf"\b{re.escape(cur_fn)}\s*\(", code):
-                    if not re.search(rf"\.\s*{re.escape(cur_fn)}\s*\(", code) or re.search(rf"self\.\s*{re.escape(cur_fn)}\s*\(", code):
+                if i > cur_start and re.search(rf"\b{re.escape(cur_fn)}\s*\(", code_nostr):
+                    if not re.search(rf"\.\s*{re.escape(cur_fn)}\s*\(", code_nostr) or re.search(rf"self\.\s*{re.escape(cur_fn)}\s*\(", code_nostr):
                         found.add((f"{rel}:{cur_start}", cur_fn))
                 if seen_open and brace <= 0:
                     cur_fn, seen_open = None, False
@@ -357,15 +364,33 @@ fi
 PRAXIS_BIN="$CARGO_TARGET_DIR/debug/praxis"
 CORE_BIN="$CARGO_TARGET_DIR/debug/praxis-core"
 
-# Gate 7: Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID + E_* error-catalog sync.
-echo "[Gate 7/10] Verifying SKILL.md Worked Example, praxis-core --cross-check, kernel build ID, and E_* error catalog sync..."
-python3 - "$ROOT/skills/praxis/SKILL.md" "$TMP_LANE_DIR/worked_example.px" <<'PY'
+# Gate 7: Embedded skill parity + Live Agent Skill Worked Example + 4 recipes + `praxis-core --cross-check` + `--version` build-ID + E_* error-catalog sync.
+echo "[Gate 7/10] Verifying embedded skills parity, SKILL.md Worked Example + 4 recipes, praxis-core --cross-check, kernel build ID, and E_* error catalog sync..."
+"$PRAXIS_BIN" skill verify --target skills --root "$ROOT" >/dev/null
+for sk_name in praxis praxis-review praxis-kernel-dev praxis-init; do
+  "$PRAXIS_BIN" skill show "$sk_name" > "$TMP_LANE_DIR/skill_${sk_name}.md"
+  diff -u "$ROOT/skills/${sk_name}/SKILL.md" "$TMP_LANE_DIR/skill_${sk_name}.md"
+done
+
+python3 - "$ROOT/skills/praxis/SKILL.md" "$ROOT/skills/praxis/references/recipes.md" "$TMP_LANE_DIR" <<'PY'
 import pathlib, re, sys
+out_dir = pathlib.Path(sys.argv[3])
+
 md = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 m = re.search(r"<!-- WORKED_EXAMPLE_START -->\s*```px\s*\n([\s\S]*?)```\s*<!-- WORKED_EXAMPLE_END -->", md)
 if not m:
     sys.exit("FAIL [Gate 7]: could not locate WORKED_EXAMPLE_START..END block in skills/praxis/SKILL.md")
-pathlib.Path(sys.argv[2]).write_text(m.group(1), encoding="utf-8")
+(out_dir / "worked_example.px").write_text(m.group(1), encoding="utf-8")
+
+rec_md = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+recipes = re.findall(r"<!-- RECIPE_START:([a-zA-Z0-9_-]+) -->\s*```px\s*\n([\s\S]*?)```\s*<!-- RECIPE_END -->", rec_md)
+if len(recipes) < 4:
+    sys.exit(f"FAIL [Gate 7]: expected >= 4 machine-checked recipes in skills/praxis/references/recipes.md, found {len(recipes)}")
+names = []
+for name, body in recipes:
+    (out_dir / f"recipe_{name}.px").write_text(body, encoding="utf-8")
+    names.append(name)
+(out_dir / "recipe_names.txt").write_text("\n".join(names) + "\n", encoding="utf-8")
 PY
 
 "$PRAXIS_BIN" check "$TMP_LANE_DIR/worked_example.px" --strict-jargon >/dev/null
@@ -373,6 +398,16 @@ PY
 "$CORE_BIN" "$TMP_LANE_DIR/worked_example.px" --cross-check --out-axioms "$TMP_LANE_DIR/worked.axioms" >/dev/null
 grep -q "^kernel_checked: true$" "$TMP_LANE_DIR/worked.axioms"
 grep -q "^kernel_build_id: [0-9a-f]\{64\}$" "$TMP_LANE_DIR/worked.axioms"
+
+RECIPE_COUNT=0
+while IFS= read -r rname; do
+  [ -z "$rname" ] && continue
+  "$PRAXIS_BIN" check "$TMP_LANE_DIR/recipe_${rname}.px" --strict-jargon >/dev/null
+  "$PRAXIS_BIN" handback "$TMP_LANE_DIR/recipe_${rname}.px" --strict-jargon >/dev/null
+  "$CORE_BIN" "$TMP_LANE_DIR/recipe_${rname}.px" --cross-check --out-axioms "$TMP_LANE_DIR/recipe_${rname}.axioms" >/dev/null
+  grep -q "^kernel_checked: true$" "$TMP_LANE_DIR/recipe_${rname}.axioms"
+  RECIPE_COUNT=$((RECIPE_COUNT + 1))
+done < "$TMP_LANE_DIR/recipe_names.txt"
 
 V_PRAXIS="$("$PRAXIS_BIN" --version)"
 V_CORE="$("$CORE_BIN" --version)"
@@ -384,10 +419,11 @@ if [ -z "$BID_P" ] || [ "$BID_P" != "$BID_C" ]; then
 fi
 
 # Gate 7b: Bidirectional sync between Rust source `E_*` codes and `skills/praxis/references/errors.md`, plus exit codes 0/1/3/4.
-python3 - "$ROOT" <<'PY'
+python3 - "$ROOT" "$RECIPE_COUNT" <<'PY'
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
+recipe_count = int(sys.argv[2])
 src_codes = set()
 str_re = re.compile(r'"(?:\\.|[^"\\])*"')
 code_re = re.compile(r'\b(E_[A-Z][A-Z0-9_]{2,})\b')
@@ -422,12 +458,13 @@ for exit_code in ("0", "1", "3", "4"):
     if not re.search(rf"(?m)^\|\s*`?{exit_code}`?\s*\|", err_md):
         sys.exit(f"FAIL [Gate 7b]: exit code '{exit_code}' missing from skills/praxis/references/errors.md table")
 
-print(f"  OK: SKILL.md Worked Example + praxis-core --cross-check + {len(src_codes)}/{len(doc_codes)} E_* codes & exit codes (0/1/3/4) synced")
+print(f"  OK: 4/4 embedded skills byte-verified + SKILL.md Worked Example + {recipe_count}/4 recipes + praxis-core --cross-check + {len(src_codes)}/{len(doc_codes)} E_* codes & exit codes (0/1/3/4) synced")
 PY
 echo "  OK: build_id=${BID_P:0:12}.."
 
 if [ "$AFFECTED_LANE" = "docs" ]; then
   echo "[Gates 8-10/10] SKIPPED due to --affected (lane=docs)"
+  echo "SKIPPED_GATES: full-test-suite,determinism-oracle,kernel-mutation-tests,offline-compile-budget"
   echo "AFFECTED_SKIP: full-test-suite,determinism-oracle,kernel-mutation-tests,offline-compile-budget"
   exit 0
 fi
@@ -485,12 +522,14 @@ PY
 
 if [ "$AFFECTED_LANE" = "cli" ]; then
   echo "[Gates 9-10/10] SKIPPED due to --affected (lane=cli)"
+  echo "SKIPPED_GATES: kernel-mutation-tests,offline-compile-budget"
   echo "AFFECTED_SKIP: kernel-mutation-tests,offline-compile-budget"
   exit 0
 fi
 
 if [ "$QUICK" -eq 1 ]; then
   echo "[Gates 9-10/10] SKIPPED due to --quick"
+  echo "SKIPPED_GATES: kernel-mutation-tests,offline-compile-budget"
   echo "QUICK_SKIP: kernel-mutation-tests,offline-compile-budget"
   exit 0
 fi
@@ -510,7 +549,7 @@ root = pathlib.Path(sys.argv[1])
 stage = pathlib.Path(sys.argv[2])
 mut_target = sys.argv[3]
 
-for item in ["Cargo.toml", "Cargo.lock", "crates", "src", "tests", "examples"]:
+for item in ["Cargo.toml", "Cargo.lock", "crates", "src", "tests", "examples", "skills"]:
     src = root / item
     if src.is_dir():
         shutil.copytree(src, stage / item, dirs_exist_ok=True)
