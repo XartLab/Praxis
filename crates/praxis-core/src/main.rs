@@ -9,7 +9,11 @@
 
 mod ref_oracle;
 
+use praxis_kernel::history::ResolvedHistory;
+use praxis_kernel::ir::Program;
+use praxis_kernel::module::{load_linked_pure, normalize_import_path, normalize_module_key};
 use praxis_kernel::obs::parse_and_verify_obs_jsonl;
+use praxis_kernel::parser::parse_program;
 use praxis_kernel::pin::{
     compute_pins_pure, compute_spec_pins_pure, parse_pins, verify_pins, ArtifactMap, PinDrift,
     EXIT_SPEC_TAMPER,
@@ -18,7 +22,7 @@ use praxis_kernel::praxis::{verify_praxis_pure, VerifyOptions};
 use praxis_kernel::trust::{format_verdict_axioms, verdict_axioms_to_json};
 use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 use ref_oracle::{cross_check, EXIT_ORACLE_DISAGREEMENT};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -301,6 +305,113 @@ fn load_artifacts_and_scopes_from_disk(
     (artifacts, missing, scope_snapshots, scope_errors)
 }
 
+fn load_from_path(px_path: &Path) -> Result<(Program, ResolvedHistory, Vec<String>), CoreErr> {
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entry_name = px_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| {
+            CoreErr::Error(format!(
+                "cannot determine filename for '{}'",
+                px_path.display()
+            ))
+        })?;
+    let entry_key = normalize_module_key(&entry_name).map_err(CoreErr::Error)?;
+    let entry_src = fs::read_to_string(px_path)
+        .map_err(|e| CoreErr::Error(format!("cannot read '{}': {e}", px_path.display())))?;
+
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut queued: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    sources.insert(entry_key.clone(), entry_src);
+    queued.insert(entry_key.clone());
+    queue.push_back(entry_key.clone());
+
+    while let Some(cur_key) = queue.pop_front() {
+        let Some(src) = sources.get(&cur_key) else {
+            continue;
+        };
+        let Ok(parsed) = parse_program(src) else {
+            continue;
+        };
+        for imp in &parsed.imports {
+            let dep_key = normalize_import_path(&cur_key, &imp.path).map_err(CoreErr::Error)?;
+            if queued.insert(dep_key.clone()) {
+                let dep_path = base_dir.join(&dep_key);
+                if let Ok(dep_src) = fs::read_to_string(&dep_path) {
+                    sources.insert(dep_key.clone(), dep_src);
+                    queue.push_back(dep_key);
+                }
+            }
+        }
+    }
+
+    load_linked_pure(&entry_key, &sources).map_err(CoreErr::Error)
+}
+
+fn load_from_git(
+    repo_root: &Path,
+    git_rev: &str,
+    git_rel: &str,
+) -> Result<(Program, ResolvedHistory, Vec<String>), CoreErr> {
+    let entry_key = normalize_module_key(git_rel).map_err(CoreErr::Error)?;
+    let entry_spec = format!("{git_rev}:{entry_key}");
+    let out = Command::new("git")
+        .args(["show", &entry_spec])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| CoreErr::Error(format!("cannot run git show '{entry_spec}': {e}")))?;
+    if !out.status.success() {
+        return Err(CoreErr::Error(format!(
+            "git show '{entry_spec}' failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let entry_src = String::from_utf8(out.stdout)
+        .map_err(|e| CoreErr::Error(format!("git show '{entry_spec}' is not UTF-8: {e}")))?;
+
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut queued: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    sources.insert(entry_key.clone(), entry_src);
+    queued.insert(entry_key.clone());
+    queue.push_back(entry_key.clone());
+
+    while let Some(cur_key) = queue.pop_front() {
+        let Some(src) = sources.get(&cur_key) else {
+            continue;
+        };
+        let Ok(parsed) = parse_program(src) else {
+            continue;
+        };
+        for imp in &parsed.imports {
+            let dep_key = normalize_import_path(&cur_key, &imp.path).map_err(CoreErr::Error)?;
+            if queued.insert(dep_key.clone()) {
+                let dep_spec = format!("{git_rev}:{dep_key}");
+                let dep_out = Command::new("git")
+                    .args(["show", &dep_spec])
+                    .current_dir(repo_root)
+                    .output()
+                    .map_err(|e| CoreErr::Error(format!("cannot run git show '{dep_spec}': {e}")))?;
+                if dep_out.status.success() {
+                    let dep_src = String::from_utf8(dep_out.stdout).map_err(|e| {
+                        CoreErr::Error(format!("git show '{dep_spec}' is not UTF-8: {e}"))
+                    })?;
+                    sources.insert(dep_key.clone(), dep_src);
+                    queue.push_back(dep_key);
+                }
+            }
+        }
+    }
+
+    load_linked_pure(&entry_key, &sources).map_err(CoreErr::Error)
+}
+
 fn check_git_base_anchor(
     prog: &praxis_kernel::ir::Program,
     px_path: &Path,
@@ -338,21 +449,7 @@ fn check_git_base_anchor(
         })?;
     let git_rel = normalize_rel_path(rel_px);
     let spec = format!("{git_rev}:{git_rel}");
-    let show_out = Command::new("git")
-        .args(["show", &spec])
-        .current_dir(&repo_root)
-        .output()
-        .map_err(|e| CoreErr::Error(format!("cannot run git show '{spec}': {e}")))?;
-    if !show_out.status.success() {
-        return Err(CoreErr::Error(format!(
-            "git show '{spec}' failed: {}",
-            String::from_utf8_lossy(&show_out.stderr).trim()
-        )));
-    }
-    let base_src = String::from_utf8(show_out.stdout)
-        .map_err(|e| CoreErr::Error(format!("git show '{spec}' is not UTF-8: {e}")))?;
-    let (base_prog, _) = praxis_kernel::load(&base_src)
-        .map_err(|e| CoreErr::Error(format!("cannot parse baseline spec '{spec}': {e}")))?;
+    let (base_prog, _, _) = load_from_git(&repo_root, git_rev, &git_rel)?;
 
     let base_pins = compute_spec_pins_pure(&base_prog);
     let cur_pins = compute_spec_pins_pure(prog);
@@ -504,9 +601,7 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
         i += 1;
     }
 
-    let source = fs::read_to_string(px_path)
-        .map_err(|e| CoreErr::Error(format!("cannot read '{}': {e}", px_path.display())))?;
-    let (prog, hist) = praxis_kernel::load(&source).map_err(CoreErr::Error)?;
+    let (prog, hist, _) = load_from_path(px_path)?;
     let (artifacts, missing_artifacts, scope_snapshots, scope_errors) =
         load_artifacts_and_scopes_from_disk(&prog, base_dir);
 

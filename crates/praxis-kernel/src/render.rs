@@ -661,6 +661,11 @@ pub fn verify_handback_net(
         for a in &prog.allows {
             allowed_lower.insert(a.term.to_ascii_lowercase());
         }
+        for g in &prog.glossaries {
+            for term in &g.allow {
+                allowed_lower.insert(term.to_ascii_lowercase());
+            }
+        }
         let cleaned_body = strip_formal_diagnostic_clauses(default_body);
         let mut rendered_leaks: Vec<JargonLeak> = Vec::new();
         scan_jargon(

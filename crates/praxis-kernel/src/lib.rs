@@ -13,6 +13,7 @@ pub mod gate;
 pub mod history;
 pub mod inquire;
 pub mod ir;
+pub mod module;
 pub mod mutate;
 pub mod obs;
 pub mod parser;

@@ -128,6 +128,46 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
         );
         pins.insert(format!("forbids:{}", f.id), sha256_hex(canon.as_bytes()));
     }
+    if !prog.glossaries.is_empty() {
+        let mut all_entries: Vec<String> = Vec::new();
+        for g in &prog.glossaries {
+            let mut terms: Vec<String> = g
+                .allow
+                .iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect();
+            terms.sort();
+            let g_canon = format!(
+                "glossary|id={}|by={}|because={}|allow={}",
+                g.id.as_deref().unwrap_or(""),
+                g.by.as_deref().unwrap_or(""),
+                g.because.as_deref().unwrap_or(""),
+                terms.join(",")
+            );
+            if let Some(gid) = &g.id {
+                pins.insert(format!("glossary:{gid}"), sha256_hex(g_canon.as_bytes()));
+            }
+            all_entries.push(g_canon);
+        }
+        // Also lock any inline `allow` entries once a human-pinned `glossary` is present,
+        // preventing agents from silently sneaking in `allow "..." because "..."` exemptions.
+        for a in &prog.allows {
+            all_entries.push(format!(
+                "allow|term={}|because={}",
+                a.term.trim().to_ascii_lowercase(),
+                a.because
+            ));
+        }
+        all_entries.sort();
+        pins.insert(
+            "glossary:terms".to_string(),
+            sha256_hex(all_entries.join("\n").as_bytes()),
+        );
+    }
+    for imp in &prog.imports {
+        let canon = format!("import|{}", imp.path);
+        pins.insert(format!("import:{}", imp.path), sha256_hex(canon.as_bytes()));
+    }
 
     pins
 }

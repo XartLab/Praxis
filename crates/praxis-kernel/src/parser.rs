@@ -6,8 +6,8 @@
 
 use crate::ir::{
     AllowTerm, AskItem, AttrMap, BrokeEvent, Claim, ClaimVerdict, DecisionEvent, Determinacy,
-    Event, EventKind, ForbidRule, Modality, Outcome, Program, Rational, Relation, Situation,
-    Subject, SubjectKind, Tobe, TobeChange, UseSpec, Value, World,
+    Event, EventKind, ForbidRule, GlossaryDecl, ImportDecl, Modality, Outcome, Program, Rational,
+    Relation, Situation, Subject, SubjectKind, Tobe, TobeChange, UseSpec, Value, World,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -486,6 +486,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
     let mut ask_ids = BTreeSet::new();
     let mut decision_ids = BTreeSet::new();
     let mut forbid_ids = BTreeSet::new();
+    let mut glossary_ids = BTreeSet::new();
     let mut timeline_seq: usize = 0;
 
     cur.skip_seps();
@@ -1298,6 +1299,106 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     to,
                     line,
                 });
+                cur.expect_stmt_end(line)?;
+            }
+            "import" => {
+                let path = cur.expect_str("import relative .px path", line)?;
+                if path.trim().is_empty() {
+                    return Err(format!("line {line}: 'import' path cannot be empty"));
+                }
+                prog.imports.push(ImportDecl { path, line });
+                cur.expect_stmt_end(line)?;
+            }
+            "glossary" => {
+                let is_shorthand = matches!(
+                    cur.peek().map(|t| &t.kind),
+                    Some(TokKind::Word(w)) if w == "allow"
+                );
+                if is_shorthand {
+                    let _ = cur.bump();
+                    cur.expect_eq(line)?;
+                    let allow = match cur.parse_field_val("allow", line)? {
+                        FieldVal::List(v) => v,
+                        FieldVal::Scalar(v) => vec![value_as_string(v)],
+                    };
+                    for term in &allow {
+                        if term.trim().is_empty() {
+                            return Err(format!(
+                                "line {line}: 'glossary' allow list cannot contain an empty term"
+                            ));
+                        }
+                    }
+                    let mut because = None;
+                    let mut by = None;
+                    while !cur.at_stmt_end() {
+                        let (k, v) = cur.parse_kv(line)?;
+                        match k.as_str() {
+                            "because" => {
+                                let s = value_as_string(v);
+                                if s.trim().is_empty() {
+                                    return Err(format!(
+                                        "line {line}: 'glossary' because reason cannot be empty"
+                                    ));
+                                }
+                                because = Some(s);
+                            }
+                            "by" => {
+                                let s = value_as_string(v);
+                                if s.trim().is_empty() {
+                                    return Err(format!(
+                                        "line {line}: 'glossary' by actor cannot be empty"
+                                    ));
+                                }
+                                by = Some(s);
+                            }
+                            other => {
+                                return Err(format!(
+                                    "line {line}: unknown glossary option '{other}' (expected 'because' or 'by')"
+                                ));
+                            }
+                        }
+                    }
+                    prog.glossaries.push(GlossaryDecl {
+                        id: None,
+                        allow,
+                        because,
+                        by,
+                        line,
+                    });
+                } else {
+                    let id = cur.expect_ident("glossary id", line)?;
+                    if !glossary_ids.insert(id.clone()) {
+                        return Err(format!("line {line}: duplicate glossary id '{id}'"));
+                    }
+                    let ctx = format!("glossary '{id}'");
+                    let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                    let Some(allow_val) = fields.remove("allow") else {
+                        return Err(format!(
+                            "line {line}: glossary '{id}' requires 'allow=[...]'"
+                        ));
+                    };
+                    let allow = match allow_val {
+                        FieldVal::List(v) => v,
+                        FieldVal::Scalar(v) => vec![value_as_string(v)],
+                    };
+                    for term in &allow {
+                        if term.trim().is_empty() {
+                            return Err(format!(
+                                "line {line}: glossary '{id}' allow list cannot contain an empty term"
+                            ));
+                        }
+                    }
+                    let because = take_opt_str_rich(&mut fields, "because", &ctx, line)?;
+                    let by = take_opt_str_rich(&mut fields, "by", &ctx, line)?;
+                    ensure_no_extra_fields_rich(&fields, &ctx, line)?;
+                    prog.glossaries.push(GlossaryDecl {
+                        id: Some(id),
+                        allow,
+                        because,
+                        by,
+                        line,
+                    });
+                }
                 cur.expect_stmt_end(line)?;
             }
             other => {

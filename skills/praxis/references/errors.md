@@ -50,4 +50,8 @@
 | `E_USE_NOT_READY` | `praxis` | `claim` 依赖 `use` 宣称保住，但该 `use` 仍处于 `Breakdown` 分叉或 `Conflict` 冲突 | 用 `praxis inquire` 补做区分观测或由人裁决冲突 |
 | `E_USE_UNSUPPORTED` | `praxis` | `use` 缺少必需前置条件（`Unsupported`） | 补齐缺失的前置观测或条件 |
 | `E_THE_NET_LOSSY` | `render` | `The Net` 双向逆解析 `parse_handback_back()` 检出信息丢失或篡改（缺失 `[status]` 标签、分区条数不符、漏列关系/模态/历史曾破损标记/未决 `ask`、或隐瞒 `边界提醒：` 中的留白与放行数量） | 使用 `praxis handback` 生成完整无损交还文本，严禁手删状态标签、历史破损或边界提醒段落 |
-| `E_HANDBACK_NET_MISMATCH` | `render` | `The Net` 结构级回读发现：开头 `M/N` 汇总数与内核不符、分区归属错位（非 `Held` 混入已保住区）、出现越权完成短语、或泄漏中/英黑话及 5 类形态代码标识（`--flag`、`E_*`、`::`/源码路径、`snake_case`、`camelCase`/`PascalCase`） | 修正渲染漏项、删去越权措辞、将工程黑话与代码标识符改写为活动语言（或在确属业务词汇时显式 `allow`） |
+| `E_HANDBACK_NET_MISMATCH` | `render` | `The Net` 结构级回读发现：开头 `M/N` 汇总数与内核不符、分区归属错位（非 `Held` 混入已保住区）、出现越权完成短语、或泄漏中/英黑话及 5 类形态代码标识（`--flag`、`E_*`、`::`/源码路径、`snake_case`、`camelCase`/`PascalCase`） | 修正渲染漏项、删去越权措辞、将工程黑话与代码标识符改写为活动语言（或在确属业务词汇时显式 `allow` / `glossary`） |
+| `E_IMPORT_PATH_INVALID` | `module` | `import` 路径为空、含 NUL、使用绝对路径/盘符、非 `.px` 后缀、或通过 `..` 越出工程根目录 | 改为仓内相对 `.px` 路径（如 `import ".praxis/auth.px"`） |
+| `E_IMPORT_MISSING` | `module` | `import` 引用的 `.px` 模块文件在当前磁盘快照或 `--git-base` 基线提交中不存在 | 补齐缺失的 `.px` 模块文件或修正 `import` 路径，并同步提交到 Git 基线 |
+| `E_IMPORT_CYCLE` | `module` | 多文件 `.px` 模块间出现直接自环或传递循环导入（`a.px -> b.px -> a.px`；迭代 3 色 DFS 零递归检出） | 抽取公共 `tobe`/`relation`/`glossary` 到无环基础模块，拆断循环导入 |
+| `E_IMPORT_DUPLICATE_ID` | `module` | 不同导入模块声明了重名实体 ID（`tobe`/`relation`/`subject`/`situation`/`claim`/`forbids`/`glossary` 等） | 为各领域模块使用模块前缀命名实体 ID，确保跨模块全局唯一 |

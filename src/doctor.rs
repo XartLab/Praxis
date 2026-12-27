@@ -10,7 +10,6 @@ use crate::praxis::populate_artifacts_from_dir;
 use crate::runner::read_and_verify_log;
 use crate::skill::verify_installed_skills;
 use praxis_kernel::ir::escape_str;
-use praxis_kernel::load;
 use praxis_kernel::praxis::{verify_praxis_pure, VerifyOptions};
 use praxis_kernel::vet::{is_vettable_source_path, vet_program_pure};
 use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
@@ -308,45 +307,40 @@ pub fn run_doctor(
         }
     }
 
-    // Parse .px file
-    let source = match fs::read_to_string(px_path) {
-        Ok(s) => s,
-        Err(e) => {
-            checks.push(DoctorCheck {
-                id: "spec",
-                label: "PX contract",
-                status: CheckStatus::Fail,
-                detail: format!("cannot read '{}': {e}", px_path.display()),
-                fix: Some("run `praxis init` to scaffold a minimal praxis.px".to_string()),
-            });
-            return DoctorReport { checks };
-        }
-    };
-
-    let (prog, hist) = match load(&source) {
-        Ok(parsed) => {
+    // Parse .px file (including transitive `import` modules)
+    let (prog, hist) = match crate::load_from_path(px_path) {
+        Ok((prog, hist, mods)) => {
+            let mod_note = if mods.len() > 1 {
+                format!(", {} modules", mods.len())
+            } else {
+                String::new()
+            };
             checks.push(DoctorCheck {
                 id: "spec",
                 label: "PX contract",
                 status: CheckStatus::Ok,
                 detail: format!(
-                    "{} parsed ({} relations, {} subjects, {} claims)",
+                    "{} parsed ({} relations, {} subjects, {} claims{})",
                     px_path.display(),
-                    parsed.0.relations.len(),
-                    parsed.0.subjects.len(),
-                    parsed.0.claims.len()
+                    prog.relations.len(),
+                    prog.subjects.len(),
+                    prog.claims.len(),
+                    mod_note
                 ),
                 fix: None,
             });
-            parsed
+            (prog, hist)
         }
         Err(e) => {
             checks.push(DoctorCheck {
                 id: "spec",
                 label: "PX contract",
                 status: CheckStatus::Fail,
-                detail: format!("parse/history error: {e}"),
-                fix: Some(format!("fix syntax/history errors in '{}'", px_path.display())),
+                detail: format!("load/parse error: {e}"),
+                fix: Some(format!(
+                    "fix missing files or syntax/import errors in '{}'",
+                    px_path.display()
+                )),
             });
             return DoctorReport { checks };
         }

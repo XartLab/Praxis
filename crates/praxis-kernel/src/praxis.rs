@@ -885,6 +885,33 @@ pub fn verify_praxis_pure(
             agent_exploitable: false,
         });
     }
+    for g in &prog.glossaries {
+        let basis = g
+            .because
+            .as_deref()
+            .unwrap_or("human-pinned project glossary");
+        let actor = g.by.as_deref().unwrap_or("owner");
+        for term in &g.allow {
+            allowed_lower.insert(term.to_ascii_lowercase());
+            axioms.push(AxiomEntry {
+                category: "PINNED_GLOSSARY",
+                entity: term.clone(),
+                detail: format!("glossary term pinned by {actor}: {basis}"),
+            });
+            numbered_assumptions.push(NumberedAssumption {
+                id: ac.next_id(AssumptionGroup::HumanBoundary),
+                group: AssumptionGroup::HumanBoundary,
+                category: "PINNED_GLOSSARY",
+                entity: term.clone(),
+                summary: format!("glossary term '{}' human-pinned", term),
+                evidence_basis: basis.to_string(),
+                calibration: EvidenceCalibration::Manual,
+                affected_relations: Vec::new(),
+                breakable_by: "human reader unfamiliar with pinned domain glossary term".to_string(),
+                agent_exploitable: false,
+            });
+        }
+    }
 
     // 2. Resolve current state of every `tobe` + change history.
     let mut tobe_states_map: BTreeMap<String, TobeState> = BTreeMap::new();

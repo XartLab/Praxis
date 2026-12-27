@@ -17,6 +17,9 @@
 - `crates/praxis-kernel/src/render.rs`（面向人交还文本渲染与 `The Net` 往返解析）
 - `crates/praxis-kernel/src/pin.rs`（规格锁与 Git 信任锚摘要计算）
 - `crates/praxis-kernel/src/diff.rs`（语义精化演进比对）
+- `crates/praxis-kernel/src/module.rs`（多文件 `.praxis/` 模块 `import` 迭代 3 色 DFS 链接与合并）
+- `crates/praxis-kernel/src/vet.rs`（源码边界、导入图 BFS 闭包与 `forbids` 静态审查）
+- `crates/praxis-kernel/src/sarif.rs`（SARIF 2.1.0 零依赖序列化）
 - `crates/praxis-kernel/src/trust.rs`（单点 `TrustedAdmission` 与 `EvidenceCalibration` 账本）
 - `crates/praxis-core/src/ref_oracle.rs`（独立净室参考复核器：Kahn 拓扑剥离 + 不动点污点闭包）
 - `crates/praxis-core/src/main.rs`（极小独立复核器 CLI）

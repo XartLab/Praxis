@@ -826,6 +826,21 @@ mutants = [
         "if false && matches_to {\n                    forbid_violations.push(",
         ["-p", "praxis", "--test", "phase5_vet_deep"],
     ),
+    # --- Phase 5 Wave 4A Kernel Soundness Mutants (M37..M38, Issue #16) ---
+    (
+        "M37_import_cycle_detection_bypass",
+        "crates/praxis-kernel/src/module.rs",
+        "if dep_state == 1 {",
+        "if dep_state == 1 { continue; }\n                if false {",
+        ["-p", "praxis", "--test", "phase5_modular_glossary"],
+    ),
+    (
+        "M38_glossary_pin_tamper_bypass",
+        "crates/praxis-kernel/src/pin.rs",
+        "if !prog.glossaries.is_empty() {",
+        "if false && !prog.glossaries.is_empty() {",
+        ["-p", "praxis", "--test", "phase5_modular_glossary"],
+    ),
 ]
 
 killed = 0

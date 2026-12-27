@@ -424,21 +424,8 @@ fn check_git_base_anchor(
     })?;
     let git_rel = rel_px.to_string_lossy().replace('\\', "/");
     let spec = format!("{git_rev}:{git_rel}");
-    let show_out = Command::new("git")
-        .args(["show", &spec])
-        .current_dir(&repo_root)
-        .output()
-        .map_err(|e| CliErr::Error(format!("cannot run git show '{spec}': {e}")))?;
-    if !show_out.status.success() {
-        return Err(CliErr::Error(format!(
-            "git show '{spec}' failed: {}",
-            String::from_utf8_lossy(&show_out.stderr).trim()
-        )));
-    }
-    let base_src = String::from_utf8(show_out.stdout)
-        .map_err(|e| CliErr::Error(format!("git show '{spec}' is not UTF-8: {e}")))?;
-    let (base_prog, _) = praxis::load(&base_src)
-        .map_err(|e| CliErr::Error(format!("cannot parse baseline spec '{spec}': {e}")))?;
+    let (base_prog, _, _) = praxis::load_from_git(&repo_root, git_rev, &git_rel)
+        .map_err(|e| CliErr::Error(format!("cannot load baseline spec '{spec}': {e}")))?;
 
     let base_pins = compute_spec_pins_pure(&base_prog);
     let cur_pins = compute_spec_pins_pure(prog);
@@ -565,7 +552,7 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
         i += 1;
     }
 
-    let (old_src, old_base_dir, new_path) = if let Some(rev) = base_rev {
+    let (old_prog, old_hist, old_base_dir, new_path) = if let Some(rev) = base_rev {
         let file = positional
             .first()
             .ok_or_else(|| CliErr::Error("diff --base <git-rev> requires <file.px>".to_string()))?;
@@ -574,20 +561,19 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let spec = format!("{rev}:{file}");
-        let out = Command::new("git")
-            .args(["show", &spec])
+        let top_out = Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(dir)
             .output()
-            .map_err(|e| CliErr::Error(format!("cannot run git show '{spec}': {e}")))?;
-        if !out.status.success() {
-            return Err(CliErr::Error(format!(
-                "git show '{spec}' failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        let old_text = String::from_utf8(out.stdout)
-            .map_err(|e| CliErr::Error(format!("git show output is not UTF-8: {e}")))?;
-        (old_text, Some(dir.to_path_buf()), new_p)
+            .map_err(|e| CliErr::Error(format!("cannot run git rev-parse: {e}")))?;
+        let repo_root = if top_out.status.success() {
+            PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim())
+        } else {
+            PathBuf::from(".")
+        };
+        let (p, h, _) = praxis::load_from_git(&repo_root, &rev, file)
+            .map_err(|e| CliErr::Error(format!("cannot load baseline '{rev}:{file}': {e}")))?;
+        (p, h, Some(dir.to_path_buf()), new_p)
     } else {
         if positional.len() < 2 {
             return Err(CliErr::Error(
@@ -596,22 +582,14 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
         }
         let old_p = PathBuf::from(&positional[0]);
         let new_p = PathBuf::from(&positional[1]);
-        let old_text = fs::read_to_string(&old_p)
-            .map_err(|e| CliErr::Error(format!("cannot read '{}': {e}", old_p.display())))?;
+        let (p, h, _) = praxis::load_from_path(&old_p)?;
         let old_dir = old_p
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        (old_text, Some(old_dir), new_p)
+        (p, h, Some(old_dir), new_p)
     };
-
-    let new_src = fs::read_to_string(&new_path)
-        .map_err(|e| CliErr::Error(format!("cannot read '{}': {e}", new_path.display())))?;
-    let new_dir = new_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
 
     let (old_obs, old_obs_status) = match old_log_opt.as_deref() {
         Some(p) => {
@@ -625,21 +603,22 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
     };
     let (new_obs, new_obs_status) = load_obs_log_if_present(&new_path, new_log_opt.as_deref(), None)?;
 
-    let old_opts = VerifyOptions {
+    let mut old_opts = VerifyOptions {
         obs_log: old_obs,
         obs_log_status: old_obs_status,
         ..Default::default()
     };
+    if let Some(dir) = old_base_dir.as_deref() {
+        praxis::praxis::populate_artifacts_from_dir(&old_prog, dir, &mut old_opts);
+    }
+    let old_rep = praxis::praxis::verify_praxis_pure(&old_prog, &old_hist, &old_opts);
+
     let new_opts = VerifyOptions {
         obs_log: new_obs,
         obs_log_status: new_obs_status,
         ..Default::default()
     };
-
-    let (old_prog, _, old_rep) =
-        praxis::load_and_verify_with_options(&old_src, old_base_dir.as_deref(), old_opts)?;
-    let (new_prog, _, new_rep) =
-        praxis::load_and_verify_with_options(&new_src, Some(new_dir), new_opts)?;
+    let (new_prog, _, new_rep) = praxis::load_path_and_verify_with_options(&new_path, new_opts)?;
 
     let diff_rep = diff_programs(&old_prog, &old_rep, &new_prog, &new_rep);
     let rendered = if as_json {
@@ -977,8 +956,6 @@ fn run(args: &[String]) -> Result<String, CliErr> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let source = fs::read_to_string(px_path)
-        .map_err(|e| CliErr::Error(format!("cannot read '{file}': {e}")))?;
 
     let mut use_filter: Option<String> = None;
     let mut mode = "adaptive".to_string();
@@ -1326,7 +1303,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
         i += 1;
     }
 
-    let (prog, hist) = praxis::load(&source)?;
+    let (prog, hist, _) = praxis::load_from_path(px_path)?;
 
     // For commands that verify practice claims (`check`, `handback`, `axioms`), verify pins/git-base/obs_log upfront.
     let build_report = |pin_status: String,

@@ -596,6 +596,25 @@ pub struct ForbidRule {
     pub line: usize,
 }
 
+/// Modular specification import: `import ".praxis/auth.px"`.
+/// Resolved iteratively with Fail-Closed cycle, traversal, missing-file, and duplicate-ID checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub line: usize,
+}
+
+/// Human-pinned domain glossary respected by `--strict-jargon` and `The Net`.
+/// Cryptographically locked in `.pins` and `--git-base` so agents cannot silently exempt jargon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlossaryDecl {
+    pub id: Option<String>,
+    pub allow: Vec<String>,
+    pub because: Option<String>,
+    pub by: Option<String>,
+    pub line: usize,
+}
+
 /// Complete parsed PX 0.5 program (strict superset of PX 0.4).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Program {
@@ -611,6 +630,7 @@ pub struct Program {
     pub tobe_changes: Vec<TobeChange>,
     pub relations: Vec<Relation>,
     pub allows: Vec<AllowTerm>,
+    pub glossaries: Vec<GlossaryDecl>,
     pub subjects: Vec<Subject>,
     pub situations: Vec<Situation>,
     pub claims: Vec<Claim>,
@@ -618,6 +638,7 @@ pub struct Program {
     pub asks: Vec<AskItem>,
     pub decisions: Vec<DecisionEvent>,
     pub forbids: Vec<ForbidRule>,
+    pub imports: Vec<ImportDecl>,
 }
 
 impl Program {
