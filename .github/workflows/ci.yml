@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+jobs:
+  rust-linux:
+    runs-on: cp
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --offline
+
+  rust-windows:
+    runs-on: cp-win
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --offline
