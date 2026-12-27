@@ -1,10 +1,13 @@
 //! Unified immutable Intermediate Representation (IR) for PX 0.5.
 //!
 //! Preserves 100% of PX 0.4 situated worlds, uses, and append-only provenance events,
-//! while adding the P1-P6 practice-first primitives derived in `docs/THEORY.md`:
-//! - P1: `tobe` (no `done`), `relation` (mandatory `cancel`, `under`, `source`), `allow`
+//! while supporting the P1-P6 practice-first primitives derived in `docs/THEORY.md`
+//! plus Rattle/AnTT + SSoT hardening fields:
+//! - P1: `tobe` (no `done`), `relation` (mandatory `cancel`, `under`, optional `source`,
+//!       `depends`, `determinacy`), `allow`
 //! - P2: `subject` (instrument kind + command/artifact), `situation` (and families),
-//!       `Modality` strength lattice, `Outcome`, `Claim` with `seen_green` gate
+//!       `Modality` strength lattice, `Outcome`, `Claim` with `seen_green` gate and
+//!       cryptographic `obs_hash` binding
 //! - P3: `TobeChange` (re-reading trigger), `BrokeEvent` (practical breakdown feedback),
 //!       unified monotonic `timeline_seq` across all historical events
 //! - P6: `AskItem` (explicit human decision handback), `DecisionEvent` (human sign-off)
@@ -232,6 +235,54 @@ pub struct TobeChange {
     pub timeline_seq: usize,
 }
 
+/// SSoT-inspired 4-state specification determinacy for a relation.
+///
+/// Crucially distinguishes intentional implementation freedom (`impl_defined`) and
+/// genuine environmental/runtime nondeterminism (`nondeterministic`) from unresolved
+/// specification ambiguity (`vague`, which MUST be decided by a human before entering `VerifiedHeld`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Determinacy {
+    /// Uniquely specified practical boundary (default).
+    #[default]
+    Determined,
+    /// Deliberately left to implementation choice within the stated boundary.
+    ImplDefined,
+    /// Genuinely varies at runtime across legal executions.
+    Nondeterministic,
+    /// Ambiguous specification awaiting explicit human decision (`ask` + `decide`).
+    Vague,
+}
+
+impl Determinacy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "determined" => Some(Self::Determined),
+            "impl_defined" => Some(Self::ImplDefined),
+            "nondeterministic" => Some(Self::Nondeterministic),
+            "vague" => Some(Self::Vague),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Determined => "determined",
+            Self::ImplDefined => "impl_defined",
+            Self::Nondeterministic => "nondeterministic",
+            Self::Vague => "vague",
+        }
+    }
+
+    pub fn human_label_zh(self) -> &'static str {
+        match self {
+            Self::Determined => "边界明确",
+            Self::ImplDefined => "允许实现方自定细节",
+            Self::Nondeterministic => "允许运行期合法波动",
+            Self::Vague => "表述尚模糊，待委托人拍板定界",
+        }
+    }
+}
+
 /// P1: Uncancellable practical relation anchored to a `tobe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relation {
@@ -242,6 +293,8 @@ pub struct Relation {
     pub source: Option<String>,
     pub author: Option<String>,
     pub use_name: Option<String>,
+    pub depends: Vec<String>,
+    pub determinacy: Determinacy,
     pub line: usize,
 }
 
@@ -478,6 +531,7 @@ pub struct Claim {
     pub outcome: Option<Outcome>,
     pub rev: Option<String>,
     pub seen_green: Option<String>,
+    pub obs_hash: Option<String>,
     pub detail: Option<String>,
     pub use_name: Option<String>,
 }

@@ -1,0 +1,8 @@
+[package]
+name = "praxis-kernel"
+version = "0.5.0"
+edition = "2021"
+publish = false
+description = "Zero-I/O pure-Rust trusted kernel for Praxis (PX 0.5): IR, parser, provenance history, finite-world MUS/MCS eval, inquiry, modality/log-binding verifier, nominal gate + BFS taint isolation, bidirectional semantic diff, and handback Net"
+
+[dependencies]

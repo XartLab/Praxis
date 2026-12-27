@@ -1,0 +1,227 @@
+# Praxis 自举核验文件（用加固后的 PX 0.5 + praxis-core 检验 Praxis 自身）
+# 依据：docs/THEORY.md §3 & §5.2、docs/THREAT_MODEL.md、docs/SOUNDNESS_RECORD.md
+
+tobe g_praxis "让把活委托给代理的人，不必读完代码和过程流水账，也能一眼看清哪些基本关系保住了、哪些没保住、哪些只能由自己拍板" by=owner
+
+# --- 1. 已通过实机观测并密码学绑定日志的基本关系 ---
+
+relation r_anti_false_green "空检查、空情形族、不可读结果或含留白的外部证明不能冒充已保住" {
+    under=g_praxis,
+    cancel="干活方写一条空命令或留白证明就能骗过核验亮绿灯",
+    source="docs/THEORY.md §5.2 变异类(i)"
+}
+
+relation r_anti_false_red "坏环境报错或缺少同版本正常基线的失败不能冒充成功拦截" {
+    under=g_praxis,
+    cancel="环境崩掉或命令不存在时的报错会被当成门禁生效",
+    source="docs/THEORY.md §5.2 变异类(ii)"
+}
+
+relation r_modality_bound "局部样例不能越界冒充普遍成立或逻辑必然成立" {
+    under=g_praxis,
+    cancel="只跑过一两个例子就被说成所有情况都稳了",
+    source="docs/THEORY.md §5.2 变异类(iii)"
+}
+
+relation r_anti_circular "假定某候选结论算出的派生数据不能反过来证明该结论，冲突时必须如实亮出极小冲突核" {
+    under=g_praxis,
+    cancel="循环论证会悄悄淘汰正确解释，或把矛盾证据吞成单一结论",
+    source="docs/THEORY.md §5.2 变异类(iv) 与 P4"
+}
+
+relation r_anti_tamper "静默修改已锁定的关系、检验命令、外部产物或运行日志一定会被当场拒收" {
+    under=g_praxis,
+    cancel="干活方可以偷偷改松要求或改写测试来消红",
+    source="docs/THEORY.md §5.2 变异类(v)"
+}
+
+relation r_historicity "目标变更只让受波及的旧结论待重读而不误伤无关结论，现实破损记录自动置顶" {
+    under=g_praxis,
+    cancel="目标改了还继续拿旧绿灯充数，或曾经在现实里破过的地方被埋进长报告",
+    source="docs/THEORY.md §5.2 门槛 4"
+}
+
+relation r_clean_handback "面向委托人的默认交还经回读校验不漏报未保住项与待拍板项，且绝不替人宣告成了" {
+    under=g_praxis,
+    cancel="委托人看到被截断或粉饰的交还摘要，错以为已经稳妥",
+    source="docs/THEORY.md §5.2 门槛 3"
+}
+
+relation r_claim_log_binding "声明里的核验结果必须密码学绑定到新鲜的实机运行日志记录，并由独立最小复核器验真" {
+    under=g_praxis,
+    cancel="干活方可以压根不跑观测命令或在改坏产物后沿用旧绿灯",
+    depends=[r_anti_tamper],
+    source="PX 0.5 原位加固 M1/M2"
+}
+
+relation r_cn_jargon_guard "面向人文本中的常见中英文内部黑话会触发基础提示并在严格模式下拦截" {
+    under=g_praxis,
+    cancel="换用常见中文工程词即可绕过基础黑话提示（注：近义词绕过风险已如实登记于威胁模型）",
+    depends=[r_clean_handback],
+    source="PX 0.5 原位加固 M3"
+}
+
+relation r_taint_vague_diff "上游破损沿关系链精准隔离而不误伤独立分支，模糊边界在拍板前阻断并给出最小区分场景，演进比对严格区分抽样与等价" {
+    under=g_praxis,
+    cancel="上游已破的下游继续报绿、模糊要求被代理擅自猜死，或局部样例退化被说成完全等价",
+    depends=[r_anti_circular, r_modality_bound],
+    source="PX 0.5 原位加固 M5/M6"
+}
+
+# --- 2. 仍未实证关闭的真实缺口（诚实留白，绝不伪绿） ---
+
+relation r_first_glance_blind "未参与开发的独立委托人仅看交还文本时，虚假把握率显著低于干活方汇报与纯文字摘要" {
+    under=g_praxis,
+    cancel="整个形式化外壳没有在真实人身上降低误判，沦为自嗨",
+    source="docs/THEORY.md §5.2 门槛 1"
+}
+
+# --- 声明式检验对象（全部指向真实的离线纯 Rust 测试，绝不写空命令） ---
+
+subject s_mut_i {
+    kind=cases,
+    run="cargo test --offline --test kernel_v05 mutation_i_blocks_empty_check_vacuous_family_unreadable_and_lean_sorry"
+}
+
+subject s_mut_ii {
+    kind=cases,
+    run="cargo test --offline --test kernel_v05 mutation_ii_blocks_broken_env_false_red_without_same_version_seen_green"
+}
+
+subject s_mut_iii {
+    kind=cases,
+    run="cargo test --offline --test kernel_v05 mutation_iii_blocks_modality_overclaim_and_allows_valid_family_general"
+}
+
+subject s_mut_iv_and_oracle {
+    kind=property,
+    run="cargo test --offline --test kernel_v04 property_oracle_mus_mcs_and_sensitivity_200_random_cases && cargo test --offline --test kernel_v05 mutation_iv_blocks_circular_derivation_supporting_relation"
+}
+
+subject s_mut_v {
+    kind=cases,
+    run="cargo test --offline --test kernel_v05 mutation_v_and_gap5_cli_pin_tamper_exit3_and_observe_replay"
+}
+
+subject s_hist {
+    kind=cases,
+    run="cargo test --offline --test kernel_v05 historicity_selective_tobe_change_reread_and_broke_feedback"
+}
+
+subject s_handback {
+    kind=cases,
+    run="cargo test --offline --test kernel_v05 mutation_vi_unbound_prose_hole_jargon_firewall_and_clean_handback"
+}
+
+subject s_obs_binding_core {
+    kind=cases,
+    run="cargo test --offline --test hardening_rattle_ssot m1_m2_praxis_core_clean_obs_binding_tamper_and_stale_detection"
+}
+
+subject s_the_net_jargon {
+    kind=cases,
+    run="cargo test --offline --test hardening_rattle_ssot m3_the_net_catches_omissions_overclaims_and_cn_jargon"
+}
+
+subject s_taint_vague_diff {
+    kind=cases,
+    run="cargo test --offline --test hardening_rattle_ssot m5_admitted_program_bfs_taint_isolation_and_cycle_rejection && cargo test --offline --test hardening_rattle_ssot m6_vague_relation_blocks_with_distinguishing_scenario_until_human_decide && cargo test --offline --test hardening_rattle_ssot m6_semantic_diff_distinguishes_equivalent_sampled_refinement_weakening_breaking_and_affected"
+}
+
+# --- 声明（全部由实机 `praxis observe` 产出并绑定 `obs_hash`） ---
+
+claim c_mut_i for r_anti_false_green {
+    modality=cases,
+    subject=s_mut_i,
+    outcome=green,
+    obs_hash="8d6b762d9dbb",
+    rev="0.5.0-hardened"
+}
+
+claim c_mut_ii for r_anti_false_red {
+    modality=cases,
+    subject=s_mut_ii,
+    outcome=green,
+    obs_hash="b306db9601a1",
+    rev="0.5.0-hardened"
+}
+
+claim c_mut_iii for r_modality_bound {
+    modality=cases,
+    subject=s_mut_iii,
+    outcome=green,
+    obs_hash="21215cf3a07d",
+    rev="0.5.0-hardened"
+}
+
+claim c_mut_iv for r_anti_circular {
+    modality=general,
+    subject=s_mut_iv_and_oracle,
+    outcome=green,
+    obs_hash="aba31ed29c1c",
+    rev="0.5.0-hardened"
+}
+
+claim c_mut_v for r_anti_tamper {
+    modality=cases,
+    subject=s_mut_v,
+    outcome=green,
+    obs_hash="eed22db6339f",
+    rev="0.5.0-hardened"
+}
+
+claim c_hist for r_historicity {
+    modality=cases,
+    subject=s_hist,
+    outcome=green,
+    obs_hash="88cd5638eccf",
+    rev="0.5.0-hardened"
+}
+
+claim c_handback_unit for r_clean_handback {
+    modality=cases,
+    subject=s_handback,
+    outcome=green,
+    obs_hash="742a34e0fe71",
+    rev="0.5.0-hardened"
+}
+
+claim c_obs_binding for r_claim_log_binding {
+    modality=cases,
+    subject=s_obs_binding_core,
+    outcome=green,
+    obs_hash="cb46c48b67e0",
+    rev="0.5.0-hardened"
+}
+
+claim c_cn_jargon for r_cn_jargon_guard {
+    modality=cases,
+    subject=s_the_net_jargon,
+    outcome=green,
+    obs_hash="8026c04996a2",
+    rev="0.5.0-hardened"
+}
+
+claim c_taint_vague_diff for r_taint_vague_diff {
+    modality=cases,
+    subject=s_taint_vague_diff,
+    outcome=green,
+    obs_hash="62df3903b42d",
+    rev="0.5.0-hardened"
+}
+
+# 唯一尚未关闭的真实缺口：诚实留白，绝不伪绿
+claim c_gap_blind_eval for r_first_glance_blind {
+    modality=sorry,
+    verdict=sorry,
+    detail="尚未在真实多文件任务上开展独立读者盲评对照实验"
+}
+
+# --- 待委托人拍板事项 ---
+
+ask a_jargon_next "基础双语黑话表可被近义词绕过，下一步是先补形态级代码标识符拦截，还是先跑真实任务盲评再用翻车点反推受控词表？" {
+    under=g_praxis,
+    relation=r_first_glance_blind,
+    options="先补形态级代码标识符拦截 | 先跑真实任务第一眼盲评用翻车点反推受控词表",
+    why="涉及研发优先级与受控词表边界取舍，只能由委托人拍板"
+}

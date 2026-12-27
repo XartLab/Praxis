@@ -1,0 +1,281 @@
+//! Pure zero-I/O cryptographic observation log codec & SHA-256 hash-chain verifier.
+//!
+//! Shared identically by:
+//! - `praxis-core` (independent re-checker)
+//! - `praxis::runner` (writer + `read_back` decoder verification before atomic rename)
+//! - `praxis-kernel::praxis` (cryptographic `claim.obs_hash` and freshness binding)
+
+use crate::history::sha256_hex;
+use crate::ir::{escape_str, Outcome};
+use std::collections::BTreeMap;
+
+/// Genesis predecessor hash for sequence 0 of every `.obs.jsonl` hash chain.
+pub const GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationRecord {
+    pub seq: usize,
+    pub timestamp_s: u64,
+    pub subject_id: String,
+    pub subject_kind: String,
+    pub instrument: String,
+    pub situation_id: String,
+    pub rev: String,
+    pub command_sha256: String,
+    pub artifact_sha256: String,
+    pub exit_code: i32,
+    pub outcome: Outcome,
+    pub stdout_sha256: String,
+    pub stderr_sha256: String,
+    pub prev_hash: String,
+    pub record_hash: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObsChainError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for ObsChainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "log line {}: {}", self.line, self.message)
+    }
+}
+
+/// Canonical SHA-256 hash of an observation record over all tamper-sensitive fields.
+pub fn compute_record_hash(r: &ObservationRecord) -> String {
+    let canon = format!(
+        "obs|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        r.seq,
+        r.timestamp_s,
+        r.subject_id,
+        r.subject_kind,
+        r.instrument,
+        r.situation_id,
+        r.rev,
+        r.command_sha256,
+        r.artifact_sha256,
+        r.exit_code,
+        r.outcome.as_str(),
+        r.stdout_sha256,
+        r.stderr_sha256,
+        r.prev_hash
+    );
+    sha256_hex(canon.as_bytes())
+}
+
+/// Deterministic flat-JSON serialization of one observation record.
+pub fn record_to_json(r: &ObservationRecord) -> String {
+    format!(
+        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\",\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
+        r.seq,
+        r.timestamp_s,
+        escape_str(&r.subject_id),
+        escape_str(&r.subject_kind),
+        escape_str(&r.instrument),
+        escape_str(&r.situation_id),
+        escape_str(&r.rev),
+        escape_str(&r.command_sha256),
+        escape_str(&r.artifact_sha256),
+        r.exit_code,
+        r.outcome.as_str(),
+        escape_str(&r.stdout_sha256),
+        escape_str(&r.stderr_sha256),
+        escape_str(&r.prev_hash),
+        escape_str(&r.record_hash),
+        escape_str(&r.note),
+    )
+}
+
+/// Parse and cryptographically verify an entire `.obs.jsonl` hash chain in memory.
+pub fn parse_and_verify_obs_jsonl(content: &str) -> Result<Vec<ObservationRecord>, ObsChainError> {
+    let mut out = Vec::new();
+    let mut expected_prev = GENESIS_HASH.to_string();
+
+    for (line_idx, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line_no = line_idx + 1;
+        let rec = parse_record_json(line).map_err(|e| ObsChainError {
+            line: line_no,
+            message: format!("corrupted: {e}"),
+        })?;
+        if rec.seq != out.len() {
+            return Err(ObsChainError {
+                line: line_no,
+                message: format!(
+                    "sequence mismatch (expected {}, found {})",
+                    out.len(),
+                    rec.seq
+                ),
+            });
+        }
+        if rec.prev_hash != expected_prev {
+            return Err(ObsChainError {
+                line: line_no,
+                message: "hash chain broken (prev_hash mismatch)".to_string(),
+            });
+        }
+        let recomputed = compute_record_hash(&rec);
+        if rec.record_hash != recomputed {
+            return Err(ObsChainError {
+                line: line_no,
+                message: format!(
+                    "record_hash tampered (expected {}, found {})",
+                    recomputed, rec.record_hash
+                ),
+            });
+        }
+        expected_prev = rec.record_hash.clone();
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+/// Minimal zero-dependency parser for flat JSON objects emitted by `record_to_json`.
+pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < chars.len() && chars[*i].is_whitespace() {
+            *i += 1;
+        }
+    };
+    let parse_str = |i: &mut usize| -> Result<String, String> {
+        skip_ws(i);
+        if *i >= chars.len() || chars[*i] != '"' {
+            return Err("expected '\"'".to_string());
+        }
+        *i += 1;
+        let mut s = String::new();
+        while *i < chars.len() {
+            let ch = chars[*i];
+            *i += 1;
+            if ch == '"' {
+                return Ok(s);
+            }
+            if ch == '\\' {
+                if *i >= chars.len() {
+                    return Err("unterminated escape".to_string());
+                }
+                let esc = chars[*i];
+                *i += 1;
+                match esc {
+                    '"' => s.push('"'),
+                    '\\' => s.push('\\'),
+                    'n' => s.push('\n'),
+                    'r' => s.push('\r'),
+                    't' => s.push('\t'),
+                    'u' => {
+                        if *i + 4 > chars.len() {
+                            return Err("short unicode escape".to_string());
+                        }
+                        let hex: String = chars[*i..*i + 4].iter().collect();
+                        *i += 4;
+                        let cp = u32::from_str_radix(&hex, 16)
+                            .map_err(|_| format!("invalid unicode escape \\u{hex}"))?;
+                        if let Some(c) = char::from_u32(cp) {
+                            s.push(c);
+                        }
+                    }
+                    other => s.push(other),
+                }
+            } else {
+                s.push(ch);
+            }
+        }
+        Err("unterminated string".to_string())
+    };
+    let parse_num = |i: &mut usize| -> Result<String, String> {
+        skip_ws(i);
+        let start = *i;
+        if *i < chars.len() && chars[*i] == '-' {
+            *i += 1;
+        }
+        while *i < chars.len() && chars[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        if *i == start {
+            return Err("expected integer".to_string());
+        }
+        Ok(chars[start..*i].iter().collect())
+    };
+
+    skip_ws(&mut i);
+    if i >= chars.len() || chars[i] != '{' {
+        return Err("expected '{'".to_string());
+    }
+    i += 1;
+
+    let mut map = BTreeMap::<String, String>::new();
+    loop {
+        skip_ws(&mut i);
+        if i >= chars.len() {
+            return Err("unexpected end of JSON".to_string());
+        }
+        if chars[i] == '}' {
+            i += 1;
+            break;
+        }
+        let k = parse_str(&mut i)?;
+        skip_ws(&mut i);
+        if i >= chars.len() || chars[i] != ':' {
+            return Err("expected ':'".to_string());
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let v = if i < chars.len() && chars[i] == '"' {
+            parse_str(&mut i)?
+        } else {
+            parse_num(&mut i)?
+        };
+        map.insert(k, v);
+        skip_ws(&mut i);
+        if i < chars.len() && chars[i] == ',' {
+            i += 1;
+        } else if i < chars.len() && chars[i] == '}' {
+            i += 1;
+            break;
+        } else {
+            return Err("expected ',' or '}'".to_string());
+        }
+    }
+    skip_ws(&mut i);
+    if i < chars.len() {
+        return Err("unexpected trailing characters after JSON object".to_string());
+    }
+
+    let get = |k: &str| -> Result<String, String> {
+        map.get(k)
+            .cloned()
+            .ok_or_else(|| format!("missing field '{k}'"))
+    };
+
+    let outcome_s = get("outcome")?;
+    let outcome = Outcome::parse(&outcome_s)
+        .ok_or_else(|| format!("invalid outcome '{outcome_s}'"))?;
+
+    Ok(ObservationRecord {
+        seq: get("seq")?.parse().map_err(|_| "bad seq")?,
+        timestamp_s: get("timestamp_s")?.parse().map_err(|_| "bad timestamp_s")?,
+        subject_id: get("subject_id")?,
+        subject_kind: get("subject_kind")?,
+        instrument: get("instrument")?,
+        situation_id: get("situation_id")?,
+        rev: get("rev")?,
+        command_sha256: get("command_sha256")?,
+        artifact_sha256: get("artifact_sha256")?,
+        exit_code: get("exit_code")?.parse().map_err(|_| "bad exit_code")?,
+        outcome,
+        stdout_sha256: get("stdout_sha256")?,
+        stderr_sha256: get("stderr_sha256")?,
+        prev_hash: get("prev_hash")?,
+        record_hash: get("record_hash")?,
+        note: get("note")?,
+    })
+}

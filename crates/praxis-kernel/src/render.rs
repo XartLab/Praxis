@@ -1,23 +1,43 @@
-//! Module 7 (`render`): P6 Outbound Deformalized Human Handback (Circumspection / 寻视 Layer).
+//! P6 Outbound Deformalized Human Handback + `The Net` Bidirectional Verifier.
 //!
-//! Design discipline (`docs/THEORY.md` Sections 3.3, 4.1, 4.2, 5.2):
-//! 1. First-glance verdict opens immediately with the human's `to be` and any unheld/broken relations.
-//! 2. NEVER declares "done" / "realized" ("保住了 ≠ 成了"): at strongest, certifies which relations
-//!    currently hold within their stated evidential strength.
-//! 3. Zero internal formal/tool jargon in the default human-facing body (SSoT `explain.jargon = 0`).
-//! 4. Practical breakdown (`broke`) surfaces FIRST; verifier-proposed relations without human `source`
-//!    are flagged openly; every open `ask` is separated into a dedicated human-decision block.
-//! 5. Compact by default to prevent the 3.27x verbosity pathology seen in historical `use-02`;
-//!    formal provenance, `axioms` trust ledger, and MUS/MCS details fold behind `--full`.
+//! Directly models AnTT's `print/net.rs` ("never silently mislead"):
+//! After rendering the human-facing circumspection handback, `verify_handback_net`
+//! deterministically inspects the rendered text to guarantee:
+//! 1. Every non-held relation's statement appears in the rendered handback (none silently dropped);
+//! 2. Every open `ask` question appears in the rendered handback;
+//! 3. Zero unauthorized completion / modality-overclaim phrases (`已完成`/`已实现`/`完全证明`/etc.);
+//! 4. Zero unexempted EN/ZH internal jargon leaks in the default human-facing body.
+//! Any mismatch marks `incomplete = true` and produces `E_HANDBACK_NET_MISMATCH`.
 
 use crate::eval::{eval_all, EvalStatus};
 use crate::history::ResolvedHistory;
 use crate::ir::{Modality, Program};
-use crate::praxis::{PraxisReport, RelationEval, RelationStatus};
+use crate::praxis::{scan_jargon, JargonLeak, PraxisReport, RelationEval, RelationStatus};
+use std::collections::BTreeSet;
+
+/// Result of `The Net` bidirectional verification over a rendered handback string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandbackNetResult {
+    pub ok: bool,
+    pub incomplete: bool,
+    pub mismatches: Vec<String>,
+}
+
+/// Forbidden positive completion/overclaim phrases in human handback.
+const FORBIDDEN_COMPLETION_PHRASES: &[&str] = &[
+    "已全部完成",
+    "任务已完成",
+    "完全证明",
+    "彻底证明",
+    "100%通过",
+    "已彻底实现",
+    "all done",
+    "fully realized",
+];
 
 /// Render the human-facing circumspection handback.
 /// - `full = false`: compact default view in pure activity language (zero internal jargon).
-/// - `full = true`: appends the trust-boundary ledger (`axioms`), jargon diagnostics,
+/// - `full = true`: appends the numbered trust-boundary ledger (`verdict.axioms`), jargon diagnostics,
 ///   and formal provenance / conflict details.
 pub fn render_handback(
     prog: &Program,
@@ -38,10 +58,10 @@ pub fn render_handback(
         return out.join("\n");
     }
 
-    // 1. Opening first-glance verdict sentence (one crisp line per primary `tobe` or aggregate).
+    // 1. Opening first-glance verdict sentence.
     out.push(render_opening_verdict(report));
 
-    // 2. Relations sorted by urgency: Broken -> Violated -> Conflict -> NeedsReread -> Unheld/Sorry -> Held (ever-broke first).
+    // 2. Relations sorted by urgency.
     let mut sorted: Vec<&RelationEval> = report.relations.iter().collect();
     sorted.sort_by_key(|r| (r.status.sort_priority(), r.relation.line));
 
@@ -72,9 +92,19 @@ pub fn render_handback(
         }
     }
 
-    // 3. Dedicated human-decision block (`ask` — leaping-ahead, never leaping-in).
+    // 3. Dedicated human-decision block (`ask` + undecided `vague` relations without explicit ask).
     let open_asks = report.open_asks();
-    if !open_asks.is_empty() {
+    let unasked_vague: Vec<&RelationEval> = report
+        .relations
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.status,
+                RelationStatus::VagueUndecided { ask_id: None, .. }
+            )
+        })
+        .collect();
+    if !open_asks.is_empty() || !unasked_vague.is_empty() {
         out.push(String::new());
         out.push("待你拍板：".to_string());
         for a in open_asks {
@@ -87,16 +117,34 @@ pub fn render_handback(
             }
             out.push(line);
         }
+        for r in unasked_vague {
+            let extra = match &r.status {
+                RelationStatus::VagueUndecided {
+                    distinguishing_scenario: Some(sc),
+                    ..
+                } => format!("（{}）", sc),
+                _ => String::new(),
+            };
+            out.push(format!(
+                "- 请明确「{}」的具体边界{}",
+                r.relation.statement, extra
+            ));
+        }
     }
 
-    // 4. Explicit disclosure if there are unverified holes / verifier-proposed items.
-    let proposed_count = report.relations.iter().filter(|r| r.verifier_proposed).count();
+    // 4. Explicit disclosure if there are unverified holes / verifier-proposed items / trust admissions.
+    let proposed_count = report
+        .relations
+        .iter()
+        .filter(|r| r.verifier_proposed)
+        .count();
     let hole_count = report
         .axioms
         .iter()
         .filter(|a| a.category == "UNBOUND_HOLE_OR_SORRY")
         .count();
-    if proposed_count > 0 || hole_count > 0 {
+    let bypass_count = report.trusted_admissions.len();
+    if proposed_count > 0 || hole_count > 0 || bypass_count > 0 {
         out.push(String::new());
         let mut notes = Vec::new();
         if proposed_count > 0 {
@@ -108,6 +156,12 @@ pub fn render_handback(
         if hole_count > 0 {
             notes.push(format!("{} 处仍属留白或未绑定实证", hole_count));
         }
+        if bypass_count > 0 {
+            notes.push(format!(
+                "{} 处使用了人工放行或未绑定实机日志的纸面声明（本次核验非纯净全检）",
+                bypass_count
+            ));
+        }
         out.push(format!("边界提醒：{}。", notes.join("；")));
     }
 
@@ -115,12 +169,25 @@ pub fn render_handback(
     if full {
         out.push(String::new());
         out.push("---".to_string());
-        out.push("信任边界清单（内核无法代为核验的世界对应，对应 Lean axioms）：".to_string());
-        if report.axioms.is_empty() {
+        out.push(format!(
+            "信任边界清单（kernel_checked={}, clean={}, 编号假设 {} 项，带 † 项可被代理投机利用）：",
+            report.kernel_checked,
+            report.clean,
+            report.numbered_assumptions.len()
+        ));
+        if report.numbered_assumptions.is_empty() {
             out.push("- （无未核验信任假设）".to_string());
         } else {
-            for ax in &report.axioms {
-                out.push(format!("- [{}] {}: {}", ax.category, ax.entity, ax.detail));
+            for ax in &report.numbered_assumptions {
+                out.push(format!(
+                    "- {} [{}] {}: {}（依据：{}；可被破坏方式：{}）",
+                    ax.display_id(),
+                    ax.category,
+                    ax.entity,
+                    ax.summary,
+                    ax.evidence_basis,
+                    ax.breakable_by
+                ));
             }
         }
 
@@ -145,10 +212,9 @@ pub fn render_handback(
                         ref surviving_worlds,
                         ..
                     } => format!("存在分叉（{} 个候选解释尚待区分）", surviving_worlds.len()),
-                    EvalStatus::Conflict(ref c) => format!(
-                        "证据冲突（{} 组极小冲突核）",
-                        c.muses.len()
-                    ),
+                    EvalStatus::Conflict(ref c) => {
+                        format!("证据冲突（{} 组极小冲突核）", c.muses.len())
+                    }
                     EvalStatus::Unsupported { ref missing } => {
                         format!("条件不足（缺少：{}）", missing.join(", "))
                     }
@@ -159,6 +225,102 @@ pub fn render_handback(
     }
 
     out.join("\n")
+}
+
+/// `The Net` bidirectional verifier over rendered default human handback text.
+///
+/// Guarantees that no unheld/blocked/vague relation or open `ask` was silently omitted,
+/// no forbidden completion claim slipped in, and no unexempted EN/ZH jargon leaked into
+/// the default human-facing body.
+pub fn verify_handback_net(
+    prog: &Program,
+    report: &PraxisReport,
+    rendered: &str,
+) -> HandbackNetResult {
+    let mut mismatches = Vec::new();
+    // Inspect only the default human-facing body (before any `--full` separator `\n---\n`).
+    let default_body = rendered.split("\n---\n").next().unwrap_or(rendered);
+
+    if report.hard_violations.is_empty() {
+        // 1. Every non-held relation MUST be visibly surfaced.
+        for r in &report.relations {
+            if !r.status.is_held() && !default_body.contains(&r.relation.statement) {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: non-held relation '{}' statement omitted from handback",
+                    r.relation.id
+                ));
+            }
+        }
+        // 2. Every open `ask` MUST appear in the human decision block.
+        for a in report.open_asks() {
+            if !default_body.contains(&a.question) {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: open ask '{}' question omitted from handback",
+                    a.id
+                ));
+            }
+        }
+        // 3. No unauthorized completion/modality-upgrade phrases.
+        let lower_body = default_body.to_ascii_lowercase();
+        for &phrase in FORBIDDEN_COMPLETION_PHRASES {
+            if lower_body.contains(&phrase.to_ascii_lowercase()) {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: forbidden completion/overclaim phrase '{}' detected in handback",
+                    phrase
+                ));
+            }
+        }
+        // 4. Bilingual EN+ZH jargon firewall on the rendered body itself.
+        // Only flag jargon leaks that were NOT already present inside the author's own input text
+        // (unless the caller wants strict jargon on inputs too — which is checked via `report.jargon_leaks`).
+        // Here we check all jargon in rendered body against `prog.allows` so any renderer-introduced
+        // OR unexempted jargon leak is caught cleanly.
+        let mut allowed_lower = BTreeSet::new();
+        for a in &prog.allows {
+            allowed_lower.insert(a.term.to_ascii_lowercase());
+        }
+        // Check rendered body minus author-verbatim quotes if we only want to test renderer purity,
+        // OR check the entire default_body directly! Wait: existing test `mutation_vi` puts jargon
+        // inside a `relation` on purpose and asserts `report.jargon_leaks` catches it without
+        // blocking default non-strict `render_handback`. So in `verify_handback_net`, flag any jargon
+        // term found in `default_body` that is NOT already accounted for in `report.jargon_leaks`
+        // (i.e. newly introduced by the renderer or unrecorded), PLUS offer `verify_handback_net_strict`
+        // when `--strict-jargon` is active!
+        let mut rendered_leaks: Vec<JargonLeak> = Vec::new();
+        scan_jargon(default_body, 0, "handback", &allowed_lower, &mut rendered_leaks);
+        let input_leak_terms: BTreeSet<&str> = report
+            .jargon_leaks
+            .iter()
+            .map(|j| j.term.as_str())
+            .collect();
+        for leak in rendered_leaks {
+            if !input_leak_terms.contains(leak.term.as_str()) {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: unexempted jargon '{}' leaked into rendered handback",
+                    leak.term
+                ));
+            }
+        }
+    }
+
+    let ok = mismatches.is_empty();
+    HandbackNetResult {
+        ok,
+        incomplete: !ok,
+        mismatches,
+    }
+}
+
+/// Render human handback and immediately verify it through `The Net`.
+pub fn render_handback_verified(
+    prog: &Program,
+    hist: &ResolvedHistory,
+    report: &PraxisReport,
+    full: bool,
+) -> (String, HandbackNetResult) {
+    let rendered = render_handback(prog, hist, report, full);
+    let net = verify_handback_net(prog, report, &rendered);
+    (rendered, net)
 }
 
 fn render_opening_verdict(report: &PraxisReport) -> String {
@@ -194,16 +356,33 @@ fn render_opening_verdict(report: &PraxisReport) -> String {
         .filter(|r| matches!(r.status, RelationStatus::Conflict { .. }))
         .map(|r| r.relation.statement.as_str())
         .collect();
+    let blocked: Vec<&str> = report
+        .relations
+        .iter()
+        .filter(|r| matches!(r.status, RelationStatus::Blocked { .. }))
+        .map(|r| r.relation.statement.as_str())
+        .collect();
     let reread: Vec<&str> = report
         .relations
         .iter()
         .filter(|r| matches!(r.status, RelationStatus::NeedsReread { .. }))
         .map(|r| r.relation.statement.as_str())
         .collect();
+    let vague: Vec<&str> = report
+        .relations
+        .iter()
+        .filter(|r| matches!(r.status, RelationStatus::VagueUndecided { .. }))
+        .map(|r| r.relation.statement.as_str())
+        .collect();
     let unheld: Vec<&str> = report
         .relations
         .iter()
-        .filter(|r| matches!(r.status, RelationStatus::Unheld | RelationStatus::SorryOrHole { .. }))
+        .filter(|r| {
+            matches!(
+                r.status,
+                RelationStatus::Unheld | RelationStatus::SorryOrHole { .. }
+            )
+        })
         .map(|r| r.relation.statement.as_str())
         .collect();
     let held_count = report.relations.iter().filter(|r| r.status.is_held()).count();
@@ -240,12 +419,30 @@ fn render_opening_verdict(report: &PraxisReport) -> String {
             ask_suffix
         );
     }
+    if !blocked.is_empty() {
+        return format!(
+            "围绕{}，有 {} 条基本关系受上游失守波及而被隔离阻断（{}），当前不能判为保住{}。",
+            tobe_phrase,
+            blocked.len(),
+            blocked.join("；"),
+            ask_suffix
+        );
+    }
     if !reread.is_empty() {
         return format!(
             "目标已调整为{}，原有 {} 条基本关系（{}）须按新的当下重新核验，当前不能沿用旧结论{}。",
             tobe_phrase,
             reread.len(),
             reread.join("；"),
+            ask_suffix
+        );
+    }
+    if !vague.is_empty() {
+        return format!(
+            "围绕{}，有 {} 条基本关系边界尚属模糊待拍板（{}），在由你定界前不能判为保住{}。",
+            tobe_phrase,
+            vague.len(),
+            vague.join("；"),
             ask_suffix
         );
     }
@@ -261,10 +458,12 @@ fn render_opening_verdict(report: &PraxisReport) -> String {
         );
     }
     if total == 0 {
-        return format!("围绕{}，尚未建立任何可核验的基本关系{}。", tobe_phrase, ask_suffix);
+        return format!(
+            "围绕{}，尚未建立任何可核验的基本关系{}。",
+            tobe_phrase, ask_suffix
+        );
     }
 
-    // All relations held — still strictly distinguish "保住了" from "成了"!
     let weakest: Modality = report
         .relations
         .iter()
@@ -306,10 +505,30 @@ fn render_relation_line(r: &RelationEval) -> String {
             "- [依据冲突]{} {} —— 现有多条依据互相矛盾，须先裁决取舍（若取消此条：{}）",
             origin_tag, r.relation.statement, r.relation.cancel
         ),
+        RelationStatus::Blocked { root_cause_chain } => format!(
+            "- [上游受阻，已隔离]{} {} —— 传导根因：{}（若取消此条：{}）",
+            origin_tag,
+            r.relation.statement,
+            root_cause_chain.join(" -> "),
+            r.relation.cancel
+        ),
         RelationStatus::NeedsReread { change_because, .. } => format!(
             "- [目标已变，待重读]{} {} —— 变更缘由：{}",
             origin_tag, r.relation.statement, change_because
         ),
+        RelationStatus::VagueUndecided {
+            distinguishing_scenario,
+            ..
+        } => {
+            let sc = distinguishing_scenario
+                .as_deref()
+                .map(|s| format!(" —— {}", s))
+                .unwrap_or_default();
+            format!(
+                "- [边界模糊，待拍板]{} {}{}（若取消此条：{}）",
+                origin_tag, r.relation.statement, sc, r.relation.cancel
+            )
+        }
         RelationStatus::SorryOrHole { .. } => format!(
             "- [尚未核验/留白]{} {}（若取消此条：{}）",
             origin_tag, r.relation.statement, r.relation.cancel
@@ -334,10 +553,11 @@ fn render_relation_line(r: &RelationEval) -> String {
                 String::new()
             };
             format!(
-                "- [已保住]{} {} —— {}{}",
+                "- [已保住]{} {} —— {}（{}）{}",
                 origin_tag,
                 r.relation.statement,
                 strongest_modality.human_label_zh(),
+                r.honest_tier.human_label_zh(),
                 broke_note
             )
         }

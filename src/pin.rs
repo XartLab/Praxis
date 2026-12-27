@@ -1,178 +1,59 @@
-//! Module 6 (`pin`): AEL-inspired Read-Only Spec & Verifier Anti-Tamper Boundary.
-//!
-//! Computes deterministic SHA-256 fingerprints over every committed specification unit
-//! (`tobe` original text, `relation`, `subject`, bound `artifact` file bytes, `situation`,
-//! `world`, `use`, `probe`, `have`).
-//!
-//! Appending new observations, claims, `broke` events, `ask` items, `decide`s, `retract`s,
-//! `commit`s, or explicit `tobe ... changed because "..."` events preserves all existing pins.
-//! Silently editing or deleting any pinned relation, cancel justification, subject command,
-//! instrument kind, or bound verifier artifact triggers `PinDrift` (CLI exit code `3`).
+//! Host filesystem adapter over pure `praxis_kernel::pin` with AnTT-style `read_back` atomic writes.
 
-use crate::history::sha256_hex;
+pub use praxis_kernel::pin::{
+    compute_pins_pure, format_pins, parse_pins, verify_pins, ArtifactMap, PinDrift,
+    EXIT_SPEC_TAMPER,
+};
+
 use crate::ir::Program;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Dedicated CLI exit code on unauthorized spec/pin tampering (mirrors AEL readonly guard).
-pub const EXIT_SPEC_TAMPER: u8 = 3;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PinDrift {
-    Modified {
-        key: String,
-        expected: String,
-        actual: String,
-    },
-    Deleted {
-        key: String,
-        expected: String,
-    },
-}
-
-/// Compute canonical SHA-256 pins for every protected specification unit in `prog`.
+/// Compute canonical SHA-256 pins by loading bound artifacts from `base_dir` into an `ArtifactMap`
+/// and delegating to the pure zero-I/O `praxis_kernel::pin::compute_pins_pure`.
 pub fn compute_pins(prog: &Program, base_dir: Option<&Path>) -> BTreeMap<String, String> {
-    let mut pins = BTreeMap::new();
-
-    for t in &prog.tobes {
-        let canon = format!("tobe|{}|{}|{}", t.id, t.text, t.by.as_deref().unwrap_or(""));
-        pins.insert(format!("tobe:{}", t.id), sha256_hex(canon.as_bytes()));
-    }
-    for r in &prog.relations {
-        let canon = format!(
-            "relation|{}|under={}|stmt={}|cancel={}|source={}|use={}",
-            r.id,
-            r.under,
-            r.statement,
-            r.cancel,
-            r.source.as_deref().unwrap_or(""),
-            r.use_name.as_deref().unwrap_or("")
-        );
-        pins.insert(format!("relation:{}", r.id), sha256_hex(canon.as_bytes()));
-    }
-    for s in &prog.subjects {
-        let canon = format!(
-            "subject|{}|kind={}|run={}|inst={}|art={}|g={}|r={}|u={}",
-            s.id,
-            s.kind.as_str(),
-            s.run.as_deref().unwrap_or(""),
-            s.instrument.as_deref().unwrap_or(""),
-            s.artifact.as_deref().unwrap_or(""),
-            s.green.as_deref().unwrap_or(""),
-            s.red.as_deref().unwrap_or(""),
-            s.unreadable.as_deref().unwrap_or("")
-        );
-        pins.insert(format!("subject:{}", s.id), sha256_hex(canon.as_bytes()));
-        if let Some(art) = &s.artifact {
-            if let Some(dir) = base_dir {
-                let p = dir.join(art);
-                if let Ok(bytes) = fs::read(&p) {
-                    pins.insert(format!("artifact:{}:{art}", s.id), sha256_hex(&bytes));
+    let mut artifacts = ArtifactMap::new();
+    if let Some(dir) = base_dir {
+        for s in &prog.subjects {
+            if let Some(art) = &s.artifact {
+                if !artifacts.contains_key(art) {
+                    if let Ok(bytes) = fs::read(dir.join(art)) {
+                        artifacts.insert(art.clone(), bytes);
+                    }
                 }
             }
         }
     }
-    for sit in &prog.situations {
-        let canon = format!(
-            "situation|{}|desc={}|setup={}|fam={}|rev={}|exp={}",
-            sit.id,
-            sit.description,
-            sit.setup.as_deref().unwrap_or(""),
-            sit.family.as_deref().unwrap_or(""),
-            sit.rev.as_deref().unwrap_or(""),
-            sit.expected.map(|o| o.as_str()).unwrap_or("")
-        );
-        pins.insert(format!("situation:{}", sit.id), sha256_hex(canon.as_bytes()));
-    }
-    for w in &prog.worlds {
-        let attrs: Vec<String> = w.attrs.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        let canon = format!("world|{}|w={}|{}", w.id, w.weight, attrs.join(","));
-        pins.insert(format!("world:{}", w.id), sha256_hex(canon.as_bytes()));
-    }
-    for u in &prog.uses {
-        let probes = u
-            .probes
-            .as_ref()
-            .map(|p| p.join(","))
-            .unwrap_or_else(|| "*".to_string());
-        let canon = format!(
-            "use|{}|ask={}|probes={}|needs={}",
-            u.name,
-            u.ask.join(","),
-            probes,
-            u.needs.join(",")
-        );
-        pins.insert(format!("use:{}", u.name), sha256_hex(canon.as_bytes()));
-    }
-    if !prog.have.is_empty() {
-        let caps: Vec<&str> = prog.have.iter().map(|s| s.as_str()).collect();
-        pins.insert("have".to_string(), sha256_hex(caps.join(",").as_bytes()));
-    }
-    for (attr, cost) in &prog.probe_costs {
-        let canon = format!("probe|{attr}|{cost}");
-        pins.insert(format!("probe:{attr}"), sha256_hex(canon.as_bytes()));
-    }
-
-    pins
+    compute_pins_pure(prog, &artifacts)
 }
 
-/// Format a deterministic pin lockfile.
-pub fn format_pins(pins: &BTreeMap<String, String>) -> String {
-    let mut out = String::from("# praxis-pins v1\n");
-    for (k, v) in pins {
-        out.push_str(&format!("{k} {v}\n"));
-    }
-    out
-}
-
-/// Parse a pin lockfile generated by `format_pins`.
-pub fn parse_pins(input: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut pins = BTreeMap::new();
-    for (idx, raw) in input.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once(' ') else {
-            return Err(format!("pins line {}: malformed entry '{line}'", idx + 1));
-        };
-        let v = v.trim();
-        if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("pins line {}: invalid sha256 digest for '{k}'", idx + 1));
-        }
-        pins.insert(k.to_string(), v.to_string());
-    }
-    Ok(pins)
-}
-
-/// Compare pinned digests against current program digests.
-/// Returns every modified or deleted pinned key.
-pub fn verify_pins(
-    pinned: &BTreeMap<String, String>,
-    current: &BTreeMap<String, String>,
-) -> Vec<PinDrift> {
-    let mut drifts = Vec::new();
-    for (k, expected) in pinned {
-        match current.get(k) {
-            Some(actual) if actual == expected => {}
-            Some(actual) => drifts.push(PinDrift::Modified {
-                key: k.clone(),
-                expected: expected.clone(),
-                actual: actual.clone(),
-            }),
-            None => drifts.push(PinDrift::Deleted {
-                key: k.clone(),
-                expected: expected.clone(),
-            }),
-        }
-    }
-    drifts
-}
-
+/// Write a `.pins` lockfile via `write_temp -> read_back(parse_pins) -> atomic rename`.
 pub fn write_pins_file(path: &Path, pins: &BTreeMap<String, String>) -> Result<(), String> {
-    fs::write(path, format_pins(pins))
-        .map_err(|e| format!("cannot write pins file '{}': {e}", path.display()))
+    let formatted = format_pins(pins);
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    fs::write(&tmp, &formatted)
+        .map_err(|e| format!("cannot write temp pins file '{}': {e}", tmp.display()))?;
+    let read_back = fs::read_to_string(&tmp).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("read_back failed for pins temp '{}': {e}", tmp.display())
+    })?;
+    let decoded = parse_pins(&read_back).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("read_back decode failed for pins '{}': {e}", path.display())
+    })?;
+    if decoded != *pins {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "read_back integrity mismatch for pins '{}': decoded entries differ from written map",
+            path.display()
+        ));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("atomic rename to pins '{}' failed: {e}", path.display())
+    })?;
+    Ok(())
 }
 
 pub fn read_pins_file(path: &Path) -> Result<BTreeMap<String, String>, String> {

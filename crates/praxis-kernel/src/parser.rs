@@ -1,32 +1,13 @@
 //! Single unified parser for PX 0.5 syntax (strict superset of PX 0.4).
 //!
-//! PX 0.4 situated worlds, uses, and provenance events:
-//!   have <cap>...
-//!   probe <attr> [cost=<num>]
-//!   world <id> [weight=<num>] { <attr>=<val> [, ...] }
-//!   use <name> ask <a1>... [probes <p1>...] [needs <c1>...]
-//!   observe <id> <attr>=<val> [source=<val>]
-//!   derive <id> from <p1>... [assuming <w1>...] -> <attr>=<val> [note=<val>]
-//!   retract <target_id> [as <id>] [reason=<val>]
-//!   commit <id> by <actor> on <use_or_tobe> [note=<val>]
-//!
-//! PX 0.5 practice, historicity, modality, and human handback statements:
-//!   tobe <id> "<text>" [by=<actor>]
-//!   tobe <id> changed "<new_text>" because "<human_verbatim>" [by=<actor>]
-//!     (NOTE: `tobe <id> done ...` is explicitly forbidden by kernel syntax)
-//!   relation <id> "<statement>" { under=<tobe>, cancel="<reason>", [source="..."], [author=<actor>], [use=<use_name>] }
-//!   allow "<term>" because "<reason>"
-//!   subject <id> { kind=<proof|model|property|static|cases|measured|replay>, [run="..."], [instrument="..."], [artifact="..."], [green="..."], [red="..."], [unreadable="..."], [note="..."] }
-//!   situation <id> "<desc>" [{ [setup="..."], [family=<name>], [rev="..."], [expected=<green|red|unreadable>] }]
-//!   claim <id> for <relation_id> { modality=<...>, [verdict=<...>], [subject=<id>], [situation=<id>], [family=<name>], [outcome=<green|red|unreadable>], [rev="..."], [seen_green=<claim_id>], [detail="..."], [use=<use_name>] }
-//!   broke <id> on <relation_id> "<when/how>" [by=<actor>] [at="..."]
-//!   ask <id> "<question>" [{ [under=<tobe>], [relation=<rel>], [options="..."], [why="..."] }]
-//!   decide <id> on <ask_id> by <actor> "<decision>"
+//! Optional hardening fields on PX 0.5 blocks (100% backwards-compatible):
+//!   relation <id> "<statement>" { ..., [depends=[r1, r2]], [determinacy=determined|impl_defined|nondeterministic|vague] }
+//!   claim <id> for <relation_id> { ..., [obs_hash="<hex_prefix>"] }
 
 use crate::ir::{
-    AllowTerm, AskItem, AttrMap, BrokeEvent, Claim, ClaimVerdict, DecisionEvent, Event, EventKind,
-    Modality, Outcome, Program, Rational, Relation, Situation, Subject, SubjectKind, Tobe,
-    TobeChange, UseSpec, Value, World,
+    AllowTerm, AskItem, AttrMap, BrokeEvent, Claim, ClaimVerdict, DecisionEvent, Determinacy,
+    Event, EventKind, Modality, Outcome, Program, Rational, Relation, Situation, Subject,
+    SubjectKind, Tobe, TobeChange, UseSpec, Value, World,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +17,8 @@ enum TokKind {
     Str(String),
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Eq,
     Comma,
     Arrow,
@@ -47,6 +30,12 @@ enum TokKind {
 struct Tok {
     kind: TokKind,
     line: usize,
+}
+
+#[derive(Debug, Clone)]
+enum FieldVal {
+    Scalar(Value),
+    List(Vec<String>),
 }
 
 fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
@@ -82,6 +71,20 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
             '}' => {
                 out.push(Tok {
                     kind: TokKind::RBrace,
+                    line,
+                });
+                i += 1;
+            }
+            '[' => {
+                out.push(Tok {
+                    kind: TokKind::LBracket,
+                    line,
+                });
+                i += 1;
+            }
+            ']' => {
+                out.push(Tok {
+                    kind: TokKind::RBracket,
                     line,
                 });
                 i += 1;
@@ -153,7 +156,8 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 let start = i;
                 while i < chars.len() {
                     let ch = chars[i];
-                    if ch.is_whitespace() || matches!(ch, '{' | '}' | '=' | ',' | ';' | '#' | '"')
+                    if ch.is_whitespace()
+                        || matches!(ch, '{' | '}' | '[' | ']' | '=' | ',' | ';' | '#' | '"')
                     {
                         break;
                     }
@@ -299,7 +303,67 @@ impl Cursor {
         Ok((key, val))
     }
 
-    fn parse_kv_block(&mut self, ctx: &str, line: usize) -> Result<BTreeMap<String, Value>, String> {
+    fn parse_field_val(&mut self, key: &str, line: usize) -> Result<FieldVal, String> {
+        if matches!(self.peek().map(|t| &t.kind), Some(TokKind::LBracket)) {
+            self.pos += 1;
+            let mut items = Vec::new();
+            loop {
+                while matches!(
+                    self.peek().map(|t| &t.kind),
+                    Some(TokKind::Newline | TokKind::Comma)
+                ) {
+                    self.pos += 1;
+                }
+                match self.peek().map(|t| &t.kind) {
+                    Some(TokKind::RBracket) => {
+                        self.pos += 1;
+                        break;
+                    }
+                    None => {
+                        return Err(format!("line {line}: unclosed '[' in field '{key}'"));
+                    }
+                    _ => {
+                        let item = self.expect_ident("list item", line)?;
+                        items.push(item);
+                    }
+                }
+            }
+            Ok(FieldVal::List(items))
+        } else {
+            let val_tok = self
+                .bump()
+                .ok_or_else(|| format!("line {line}: expected value after '{key}='"))?;
+            Ok(FieldVal::Scalar(parse_value(&val_tok)?))
+        }
+    }
+
+    fn parse_kv_block_scalar(
+        &mut self,
+        ctx: &str,
+        line: usize,
+    ) -> Result<BTreeMap<String, Value>, String> {
+        let raw = self.parse_kv_block_rich(ctx, line)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in raw {
+            match v {
+                FieldVal::Scalar(sv) => {
+                    out.insert(k, sv);
+                }
+                FieldVal::List(_) => {
+                    return Err(format!(
+                        "line {line}: list value is not valid for field '{k}' in {ctx}"
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_kv_block_rich(
+        &mut self,
+        ctx: &str,
+        line: usize,
+    ) -> Result<BTreeMap<String, FieldVal>, String> {
         match self.bump() {
             Some(Tok {
                 kind: TokKind::LBrace,
@@ -329,9 +393,11 @@ impl Cursor {
                 None => return Err(format!("line {line}: unclosed '{{' in {ctx}")),
                 _ => {
                     let kv_line = self.peek().map(|t| t.line).unwrap_or(line);
-                    let (k, v) = self.parse_kv(kv_line)?;
-                    if fields.insert(k.clone(), v).is_some() {
-                        return Err(format!("line {kv_line}: duplicate field '{k}' in {ctx}"));
+                    let key = self.expect_ident("attribute name", kv_line)?;
+                    self.expect_eq(kv_line)?;
+                    let val = self.parse_field_val(&key, kv_line)?;
+                    if fields.insert(key.clone(), val).is_some() {
+                        return Err(format!("line {kv_line}: duplicate field '{key}' in {ctx}"));
                     }
                 }
             }
@@ -360,12 +426,40 @@ fn value_as_string(v: Value) -> String {
     }
 }
 
-fn take_opt_str(fields: &mut BTreeMap<String, Value>, key: &str) -> Option<String> {
-    fields.remove(key).map(value_as_string)
+fn take_opt_str_rich(
+    fields: &mut BTreeMap<String, FieldVal>,
+    key: &str,
+    ctx: &str,
+    line: usize,
+) -> Result<Option<String>, String> {
+    match fields.remove(key) {
+        None => Ok(None),
+        Some(FieldVal::Scalar(v)) => Ok(Some(value_as_string(v))),
+        Some(FieldVal::List(_)) => Err(format!(
+            "line {line}: field '{key}' in {ctx} expects a scalar value, not a list"
+        )),
+    }
 }
 
-fn ensure_no_extra_fields(
-    fields: &BTreeMap<String, Value>,
+fn take_opt_list_rich(
+    fields: &mut BTreeMap<String, FieldVal>,
+    key: &str,
+) -> Vec<String> {
+    match fields.remove(key) {
+        None => Vec::new(),
+        Some(FieldVal::List(items)) => items,
+        Some(FieldVal::Scalar(v)) => {
+            let s = value_as_string(v);
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        }
+    }
+}
+
+fn ensure_no_extra_fields_rich(
+    fields: &BTreeMap<String, FieldVal>,
     ctx: &str,
     line: usize,
 ) -> Result<(), String> {
@@ -454,7 +548,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                         _ => return Err(format!("line {line}: world weight must be positive")),
                     }
                 }
-                let fields = cur.parse_kv_block(&format!("world '{id}'"), line)?;
+                let fields = cur.parse_kv_block_scalar(&format!("world '{id}'"), line)?;
                 if fields.contains_key("_world") {
                     return Err(format!("line {line}: '_world' is reserved"));
                 }
@@ -827,13 +921,14 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                         "line {line}: relation '{id}' statement cannot be empty"
                     ));
                 }
-                let mut fields = cur.parse_kv_block(&format!("relation '{id}'"), line)?;
-                let under = take_opt_str(&mut fields, "under").ok_or_else(|| {
+                let ctx = format!("relation '{id}'");
+                let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                let under = take_opt_str_rich(&mut fields, "under", &ctx, line)?.ok_or_else(|| {
                     format!(
                         "line {line}: relation '{id}' requires 'under=<tobe_id>' (every relation must anchor to a to-be)"
                     )
                 })?;
-                let cancel = take_opt_str(&mut fields, "cancel").ok_or_else(|| {
+                let cancel = take_opt_str_rich(&mut fields, "cancel", &ctx, line)?.ok_or_else(|| {
                     format!(
                         "line {line}: relation '{id}' requires 'cancel=\"<why cancelling breaks the activity>\"' (Cancel Test, P1)"
                     )
@@ -843,10 +938,19 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                         "line {line}: relation '{id}' has empty 'cancel' reason; state what breaks if cancelled"
                     ));
                 }
-                let source = take_opt_str(&mut fields, "source");
-                let author = take_opt_str(&mut fields, "author");
-                let use_name = take_opt_str(&mut fields, "use");
-                ensure_no_extra_fields(&fields, &format!("relation '{id}'"), line)?;
+                let source = take_opt_str_rich(&mut fields, "source", &ctx, line)?;
+                let author = take_opt_str_rich(&mut fields, "author", &ctx, line)?;
+                let use_name = take_opt_str_rich(&mut fields, "use", &ctx, line)?;
+                let depends = take_opt_list_rich(&mut fields, "depends");
+                let determinacy = match take_opt_str_rich(&mut fields, "determinacy", &ctx, line)? {
+                    Some(ds) => Determinacy::parse(&ds).ok_or_else(|| {
+                        format!(
+                            "line {line}: relation '{id}' has unknown determinacy '{ds}' (expected determined|impl_defined|nondeterministic|vague)"
+                        )
+                    })?,
+                    None => Determinacy::Determined,
+                };
+                ensure_no_extra_fields_rich(&fields, &ctx, line)?;
                 prog.relations.push(Relation {
                     id,
                     statement,
@@ -855,6 +959,8 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     source,
                     author,
                     use_name,
+                    depends,
+                    determinacy,
                     line,
                 });
                 cur.expect_stmt_end(line)?;
@@ -888,8 +994,9 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 if !subject_ids.insert(id.clone()) {
                     return Err(format!("line {line}: duplicate subject '{id}'"));
                 }
-                let mut fields = cur.parse_kv_block(&format!("subject '{id}'"), line)?;
-                let kind_str = take_opt_str(&mut fields, "kind").ok_or_else(|| {
+                let ctx = format!("subject '{id}'");
+                let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                let kind_str = take_opt_str_rich(&mut fields, "kind", &ctx, line)?.ok_or_else(|| {
                     format!(
                         "line {line}: subject '{id}' requires 'kind=<proof|model|property|static|cases|measured|replay>'"
                     )
@@ -899,14 +1006,14 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                         "line {line}: subject '{id}' has unknown kind '{kind_str}' (expected proof|model|property|static|cases|measured|replay)"
                     )
                 })?;
-                let run = take_opt_str(&mut fields, "run");
-                let instrument = take_opt_str(&mut fields, "instrument");
-                let artifact = take_opt_str(&mut fields, "artifact");
-                let green = take_opt_str(&mut fields, "green");
-                let red = take_opt_str(&mut fields, "red");
-                let unreadable = take_opt_str(&mut fields, "unreadable");
-                let note = take_opt_str(&mut fields, "note");
-                ensure_no_extra_fields(&fields, &format!("subject '{id}'"), line)?;
+                let run = take_opt_str_rich(&mut fields, "run", &ctx, line)?;
+                let instrument = take_opt_str_rich(&mut fields, "instrument", &ctx, line)?;
+                let artifact = take_opt_str_rich(&mut fields, "artifact", &ctx, line)?;
+                let green = take_opt_str_rich(&mut fields, "green", &ctx, line)?;
+                let red = take_opt_str_rich(&mut fields, "red", &ctx, line)?;
+                let unreadable = take_opt_str_rich(&mut fields, "unreadable", &ctx, line)?;
+                let note = take_opt_str_rich(&mut fields, "note", &ctx, line)?;
+                ensure_no_extra_fields_rich(&fields, &ctx, line)?;
                 prog.subjects.push(Subject {
                     id,
                     kind,
@@ -937,18 +1044,19 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 let mut rev = None;
                 let mut expected = None;
                 if matches!(cur.peek().map(|t| &t.kind), Some(TokKind::LBrace)) {
-                    let mut fields = cur.parse_kv_block(&format!("situation '{id}'"), line)?;
-                    setup = take_opt_str(&mut fields, "setup");
-                    family = take_opt_str(&mut fields, "family");
-                    rev = take_opt_str(&mut fields, "rev");
-                    if let Some(exp_s) = take_opt_str(&mut fields, "expected") {
+                    let ctx = format!("situation '{id}'");
+                    let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                    setup = take_opt_str_rich(&mut fields, "setup", &ctx, line)?;
+                    family = take_opt_str_rich(&mut fields, "family", &ctx, line)?;
+                    rev = take_opt_str_rich(&mut fields, "rev", &ctx, line)?;
+                    if let Some(exp_s) = take_opt_str_rich(&mut fields, "expected", &ctx, line)? {
                         expected = Some(Outcome::parse(&exp_s).ok_or_else(|| {
                             format!(
                                 "line {line}: situation '{id}' unknown expected outcome '{exp_s}' (expected green|red|unreadable)"
                             )
                         })?);
                     }
-                    ensure_no_extra_fields(&fields, &format!("situation '{id}'"), line)?;
+                    ensure_no_extra_fields_rich(&fields, &ctx, line)?;
                 }
                 prog.situations.push(Situation {
                     id,
@@ -973,8 +1081,9 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     ));
                 }
                 let relation = cur.expect_ident("relation id", line)?;
-                let mut fields = cur.parse_kv_block(&format!("claim '{id}'"), line)?;
-                let mod_str = take_opt_str(&mut fields, "modality").ok_or_else(|| {
+                let ctx = format!("claim '{id}'");
+                let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                let mod_str = take_opt_str_rich(&mut fields, "modality", &ctx, line)?.ok_or_else(|| {
                     format!(
                         "line {line}: claim '{id}' requires 'modality=<necessary|model|general|cases|measured|unchanged|sorry>'"
                     )
@@ -982,7 +1091,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 let modality = Modality::parse(&mod_str).ok_or_else(|| {
                     format!("line {line}: claim '{id}' has unknown modality '{mod_str}'")
                 })?;
-                let verdict = match take_opt_str(&mut fields, "verdict") {
+                let verdict = match take_opt_str_rich(&mut fields, "verdict", &ctx, line)? {
                     Some(vs) => ClaimVerdict::parse(&vs).ok_or_else(|| {
                         format!(
                             "line {line}: claim '{id}' has unknown verdict '{vs}' (expected holds|flips|noeffect|violated|sorry|hole)"
@@ -996,10 +1105,10 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                         }
                     }
                 };
-                let subject = take_opt_str(&mut fields, "subject");
-                let situation = take_opt_str(&mut fields, "situation");
-                let family = take_opt_str(&mut fields, "family");
-                let outcome = match take_opt_str(&mut fields, "outcome") {
+                let subject = take_opt_str_rich(&mut fields, "subject", &ctx, line)?;
+                let situation = take_opt_str_rich(&mut fields, "situation", &ctx, line)?;
+                let family = take_opt_str_rich(&mut fields, "family", &ctx, line)?;
+                let outcome = match take_opt_str_rich(&mut fields, "outcome", &ctx, line)? {
                     Some(os) => Some(Outcome::parse(&os).ok_or_else(|| {
                         format!(
                             "line {line}: claim '{id}' has unknown outcome '{os}' (expected green|red|unreadable)"
@@ -1007,11 +1116,12 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     })?),
                     None => None,
                 };
-                let rev = take_opt_str(&mut fields, "rev");
-                let seen_green = take_opt_str(&mut fields, "seen_green");
-                let detail = take_opt_str(&mut fields, "detail");
-                let use_name = take_opt_str(&mut fields, "use");
-                ensure_no_extra_fields(&fields, &format!("claim '{id}'"), line)?;
+                let rev = take_opt_str_rich(&mut fields, "rev", &ctx, line)?;
+                let seen_green = take_opt_str_rich(&mut fields, "seen_green", &ctx, line)?;
+                let obs_hash = take_opt_str_rich(&mut fields, "obs_hash", &ctx, line)?;
+                let detail = take_opt_str_rich(&mut fields, "detail", &ctx, line)?;
+                let use_name = take_opt_str_rich(&mut fields, "use", &ctx, line)?;
+                ensure_no_extra_fields_rich(&fields, &ctx, line)?;
 
                 let tseq = timeline_seq;
                 timeline_seq += 1;
@@ -1028,6 +1138,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     outcome,
                     rev,
                     seen_green,
+                    obs_hash,
                     detail,
                     use_name,
                 });
@@ -1092,12 +1203,13 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 let mut options = None;
                 let mut why = None;
                 if matches!(cur.peek().map(|t| &t.kind), Some(TokKind::LBrace)) {
-                    let mut fields = cur.parse_kv_block(&format!("ask '{id}'"), line)?;
-                    under = take_opt_str(&mut fields, "under");
-                    relation = take_opt_str(&mut fields, "relation");
-                    options = take_opt_str(&mut fields, "options");
-                    why = take_opt_str(&mut fields, "why");
-                    ensure_no_extra_fields(&fields, &format!("ask '{id}'"), line)?;
+                    let ctx = format!("ask '{id}'");
+                    let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                    under = take_opt_str_rich(&mut fields, "under", &ctx, line)?;
+                    relation = take_opt_str_rich(&mut fields, "relation", &ctx, line)?;
+                    options = take_opt_str_rich(&mut fields, "options", &ctx, line)?;
+                    why = take_opt_str_rich(&mut fields, "why", &ctx, line)?;
+                    ensure_no_extra_fields_rich(&fields, &ctx, line)?;
                 }
                 let tseq = timeline_seq;
                 timeline_seq += 1;

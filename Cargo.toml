@@ -1,9 +1,20 @@
+[workspace]
+members = [
+    ".",
+    "crates/praxis-kernel",
+    "crates/praxis-core",
+]
+resolver = "2"
+
 [package]
 name = "praxis"
 version = "0.5.0"
 edition = "2021"
 publish = false
 description = "PX 0.5 minimal pure-Rust kernel for practice-grounded verification, historicity, modality discipline, MUS/MCS conflict analysis, anti-tamper pins, and human circumspection handback"
+
+[dependencies]
+praxis-kernel = { path = "crates/praxis-kernel" }
 
 [lib]
 name = "praxis"
@@ -12,3 +23,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "praxis"
 path = "src/main.rs"
+
+[profile.release]
+overflow-checks = true
