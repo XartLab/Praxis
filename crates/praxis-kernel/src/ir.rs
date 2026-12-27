@@ -585,6 +585,17 @@ pub struct DecisionEvent {
     pub decision: String,
 }
 
+/// Optional architectural boundary rule enforced by `praxis vet` and locked in `.pins` / `--git-base`.
+/// Example: `forbids f_kernel_io "内核禁止依赖 CLI" { from="crates/praxis-kernel/**", to="src/**" }`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForbidRule {
+    pub id: String,
+    pub reason: String,
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    pub line: usize,
+}
+
 /// Complete parsed PX 0.5 program (strict superset of PX 0.4).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Program {
@@ -606,6 +617,7 @@ pub struct Program {
     pub brokes: Vec<BrokeEvent>,
     pub asks: Vec<AskItem>,
     pub decisions: Vec<DecisionEvent>,
+    pub forbids: Vec<ForbidRule>,
 }
 
 impl Program {

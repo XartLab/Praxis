@@ -6,8 +6,8 @@
 
 use crate::ir::{
     AllowTerm, AskItem, AttrMap, BrokeEvent, Claim, ClaimVerdict, DecisionEvent, Determinacy,
-    Event, EventKind, Modality, Outcome, Program, Rational, Relation, Situation, Subject,
-    SubjectKind, Tobe, TobeChange, UseSpec, Value, World,
+    Event, EventKind, ForbidRule, Modality, Outcome, Program, Rational, Relation, Situation,
+    Subject, SubjectKind, Tobe, TobeChange, UseSpec, Value, World,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -485,6 +485,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
     let mut broke_ids = BTreeSet::new();
     let mut ask_ids = BTreeSet::new();
     let mut decision_ids = BTreeSet::new();
+    let mut forbid_ids = BTreeSet::new();
     let mut timeline_seq: usize = 0;
 
     cur.skip_seps();
@@ -1263,6 +1264,39 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     ask_id,
                     by,
                     decision,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "forbids" => {
+                let id = cur.expect_ident("forbids id", line)?;
+                if !forbid_ids.insert(id.clone()) {
+                    return Err(format!("line {line}: duplicate forbids id '{id}'"));
+                }
+                let reason = cur.expect_str("architectural boundary reason", line)?;
+                if reason.trim().is_empty() {
+                    return Err(format!("line {line}: forbids '{id}' reason cannot be empty"));
+                }
+                let ctx = format!("forbids '{id}'");
+                let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                let from = take_opt_list_rich(&mut fields, "from");
+                let to = take_opt_list_rich(&mut fields, "to");
+                ensure_no_extra_fields_rich(&fields, &ctx, line)?;
+                if from.is_empty() {
+                    return Err(format!(
+                        "line {line}: forbids '{id}' requires non-empty 'from' pattern(s)"
+                    ));
+                }
+                if to.is_empty() {
+                    return Err(format!(
+                        "line {line}: forbids '{id}' requires non-empty 'to' pattern(s)"
+                    ));
+                }
+                prog.forbids.push(ForbidRule {
+                    id,
+                    reason,
+                    from,
+                    to,
+                    line,
                 });
                 cur.expect_stmt_end(line)?;
             }

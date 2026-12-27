@@ -1,15 +1,19 @@
-//! Pure zero-I/O repository contract vetting engine (`praxis vet`, `I28`).
+//! Pure zero-I/O repository contract vetting engine (`praxis vet`, `I28` + Phase 5 `#15`).
 //!
-//! Inspired by AEL's `vet` + Deletion Test discipline while remaining 100% pure Rust with
-//! zero external dependencies (no Tree-sitter/KCL) and zero recursion:
+//! Inspired by AEL's `vet` + Deletion Test + architectural boundary discipline while remaining
+//! 100% pure Rust with zero external dependencies (no Tree-sitter/KCL) and zero recursion:
 //! - Surfaces high-churn source files not guarded by any active `subject.scope` (blind spots)
+//! - Pure-Rust local import graph extraction (Rust `mod`/`use crate::`/`super::`/`self::` +
+//!   Python `import`/`from ... import` incl. relative dots) and iterative BFS unscoped-import closure
+//! - Git cochange blindspot ranking (uncovered files frequently modified alongside covered files)
+//! - Architectural `forbids` rule enforcement over local import edges (locked in `.pins` / `--git-base`)
 //! - Detects orphan/unused subjects, empty scopes, duplicate `(run, scope)` subjects, and
 //!   dormant/unobserved relations.
 
 use crate::history::ResolvedHistory;
 use crate::ir::{escape_str, ClaimVerdict, Determinacy, Program};
 use crate::obs::ObservationRecord;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// One repository source file not covered by any active `subject.scope`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +30,34 @@ pub struct DuplicateSubjectGroup {
     pub subject_ids: Vec<String>,
 }
 
+/// An uncovered local source file reachable via local imports from at least one covered file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnscopedImport {
+    pub path: String,
+    pub imported_by: Vec<String>,
+    pub depth: usize,
+    pub churn: usize,
+}
+
+/// An uncovered source file that frequently co-changes in Git commits with covered source files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CochangeBlindspot {
+    pub path: String,
+    pub cochange_count: usize,
+    pub cochanged_with: Vec<String>,
+    pub churn: usize,
+}
+
+/// A local import edge violating a human-pinned `forbids` architectural boundary rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForbidViolation {
+    pub rule_id: String,
+    pub reason: String,
+    pub from_file: String,
+    pub to_file: String,
+    pub line: usize,
+}
+
 /// Deterministic repository contract vetting report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VetReport {
@@ -37,11 +69,17 @@ pub struct VetReport {
     pub empty_scope_subjects: Vec<String>,
     pub duplicate_subjects: Vec<DuplicateSubjectGroup>,
     pub dormant_relations: Vec<String>,
+    pub unscoped_imports: Vec<UnscopedImport>,
+    pub cochange_blindspots: Vec<CochangeBlindspot>,
+    pub forbid_violations: Vec<ForbidViolation>,
 }
 
 impl VetReport {
     pub fn has_blindspots(&self) -> bool {
-        !self.uncovered_files.is_empty() || !self.empty_scope_subjects.is_empty()
+        !self.uncovered_files.is_empty()
+            || !self.empty_scope_subjects.is_empty()
+            || !self.unscoped_imports.is_empty()
+            || !self.forbid_violations.is_empty()
     }
 }
 
@@ -63,8 +101,464 @@ pub fn is_vettable_source_path(rel_path: &str) -> bool {
         || lower.ends_with(".sh")
 }
 
+fn normalize_rel_path(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+        } else {
+            parts.push(seg);
+        }
+    }
+    parts.join("/")
+}
+
+fn parent_dir(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => String::new(),
+    }
+}
+
+fn file_stem(path: &str) -> &str {
+    let base = path.rsplit_once('/').map(|(_, f)| f).unwrap_or(path);
+    base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base)
+}
+
+fn join_rel(dir: &str, rel: &str) -> String {
+    if dir.is_empty() {
+        normalize_rel_path(rel)
+    } else {
+        normalize_rel_path(&format!("{dir}/{rel}"))
+    }
+}
+
+/// Find the enclosing Rust crate `src` root directory for `src_file`, if any.
+fn rust_crate_src_root(src_file: &str, repo_files: &BTreeSet<String>) -> String {
+    let mut dir = parent_dir(src_file);
+    loop {
+        let lib_cand = join_rel(&dir, "lib.rs");
+        let main_cand = join_rel(&dir, "main.rs");
+        if repo_files.contains(&lib_cand) || repo_files.contains(&main_cand) {
+            return dir;
+        }
+        if dir.ends_with("/src") || dir == "src" {
+            return dir;
+        }
+        if dir.is_empty() {
+            return String::new();
+        }
+        dir = parent_dir(&dir);
+    }
+}
+
+/// Try resolving a Rust module segment chain under `base_dir` to an existing repo `.rs` file.
+fn resolve_rust_segments(
+    base_dir: &str,
+    segments: &[&str],
+    repo_files: &BTreeSet<String>,
+) -> Option<String> {
+    if segments.is_empty() {
+        return None;
+    }
+    // Try longest matching prefix down to 1 segment (handles `use crate::foo::BarStruct;`).
+    for len in (1..=segments.len()).rev() {
+        let sub = segments[..len].join("/");
+        let direct = join_rel(base_dir, &format!("{sub}.rs"));
+        if repo_files.contains(&direct) {
+            return Some(direct);
+        }
+        let mod_rs = join_rel(base_dir, &format!("{sub}/mod.rs"));
+        if repo_files.contains(&mod_rs) {
+            return Some(mod_rs);
+        }
+    }
+    None
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn extract_rust_imports(
+    src_file: &str,
+    content: &str,
+    repo_files: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut targets = BTreeSet::new();
+    let cur_dir = parent_dir(src_file);
+    let stem = file_stem(src_file);
+    let crate_root = rust_crate_src_root(src_file, repo_files);
+
+    // Submodule search directory: for lib.rs/main.rs/mod.rs it's `cur_dir`, else `cur_dir/<stem>`.
+    let submod_dir = if matches!(stem, "lib" | "main" | "mod") {
+        cur_dir.clone()
+    } else {
+        join_rel(&cur_dir, stem)
+    };
+
+    for raw in content.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        // 1. `mod foo;` or `pub mod foo;` / `pub(crate) mod foo;`
+        let after_vis = strip_rust_vis(line);
+        if let Some(rest) = after_vis.strip_prefix("mod ") {
+            let trimmed = rest.trim();
+            if let Some(semi) = trimmed.strip_suffix(';') {
+                let mod_name = semi.trim();
+                if !mod_name.is_empty() && mod_name.bytes().all(is_ident_char) {
+                    if let Some(hit) = resolve_rust_segments(&submod_dir, &[mod_name], repo_files)
+                        .or_else(|| resolve_rust_segments(&cur_dir, &[mod_name], repo_files))
+                    {
+                        if hit != src_file {
+                            targets.insert(hit);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2. `use crate::...;` / `use super::...;` / `use self::...;` / external local crate `use praxis_kernel::...;`
+        if let Some(rest) = after_vis.strip_prefix("use ") {
+            let stmt = rest.trim().trim_end_matches(';').trim();
+            if let Some(after_crate) = stmt.strip_prefix("crate::") {
+                for segs in expand_rust_use_paths(after_crate) {
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    if let Some(hit) = resolve_rust_segments(&crate_root, &refs, repo_files) {
+                        if hit != src_file {
+                            targets.insert(hit);
+                        }
+                    }
+                }
+            } else if let Some(after_super) = stmt.strip_prefix("super::") {
+                let mut up_dir = if matches!(stem, "lib" | "main" | "mod") {
+                    parent_dir(&cur_dir)
+                } else {
+                    cur_dir.clone()
+                };
+                let mut rem = after_super;
+                while let Some(next) = rem.strip_prefix("super::") {
+                    up_dir = parent_dir(&up_dir);
+                    rem = next;
+                }
+                for segs in expand_rust_use_paths(rem) {
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    if let Some(hit) = resolve_rust_segments(&up_dir, &refs, repo_files) {
+                        if hit != src_file {
+                            targets.insert(hit);
+                        }
+                    }
+                }
+            } else if let Some(after_self) = stmt.strip_prefix("self::") {
+                for segs in expand_rust_use_paths(after_self) {
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    if let Some(hit) = resolve_rust_segments(&submod_dir, &refs, repo_files)
+                        .or_else(|| resolve_rust_segments(&cur_dir, &refs, repo_files))
+                    {
+                        if hit != src_file {
+                            targets.insert(hit);
+                        }
+                    }
+                }
+            } else if let Some((first_crate, rest_path)) = stmt.split_once("::") {
+                // Workspace local crate match: e.g., `crates/<crate-name>/src/<mod>.rs`
+                let crate_dash = first_crate.trim().replace('_', "-");
+                let crate_under = first_crate.trim();
+                for cand_root in [
+                    format!("crates/{crate_dash}/src"),
+                    format!("crates/{crate_under}/src"),
+                    "src".to_string(),
+                ] {
+                    if !repo_files.contains(&format!("{cand_root}/lib.rs"))
+                        && !repo_files.contains(&format!("{cand_root}/main.rs"))
+                    {
+                        continue;
+                    }
+                    for segs in expand_rust_use_paths(rest_path) {
+                        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                        if let Some(hit) = resolve_rust_segments(&cand_root, &refs, repo_files) {
+                            if hit != src_file {
+                                targets.insert(hit);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+fn strip_rust_vis(line: &str) -> &str {
+    let s = line.trim_start();
+    if let Some(rest) = s.strip_prefix("pub(") {
+        if let Some((_, after)) = rest.split_once(')') {
+            return after.trim_start();
+        }
+    }
+    if let Some(rest) = s.strip_prefix("pub ") {
+        return rest.trim_start();
+    }
+    s
+}
+
+/// Expand single-level Rust use paths like `a::b::{c, d}` into segment vectors (iterative, zero recursion).
+fn expand_rust_use_paths(expr: &str) -> Vec<Vec<String>> {
+    let clean = expr.split(" as ").next().unwrap_or(expr).trim();
+    if let Some((prefix, brace_rest)) = clean.split_once('{') {
+        let base: Vec<String> = prefix
+            .split("::")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(is_ident_char))
+            .map(str::to_string)
+            .collect();
+        let inner = brace_rest.split('}').next().unwrap_or("");
+        let mut out = Vec::new();
+        for item in inner.split(',') {
+            let item_clean = item.split(" as ").next().unwrap_or(item).trim();
+            if item_clean.is_empty() || item_clean == "*" || item_clean == "self" {
+                if !base.is_empty() {
+                    out.push(base.clone());
+                }
+                continue;
+            }
+            let mut full = base.clone();
+            for seg in item_clean.split("::") {
+                let s = seg.trim();
+                if !s.is_empty() && s.bytes().all(is_ident_char) {
+                    full.push(s.to_string());
+                }
+            }
+            if !full.is_empty() {
+                out.push(full);
+            }
+        }
+        if out.is_empty() && !base.is_empty() {
+            out.push(base);
+        }
+        out
+    } else {
+        let segs: Vec<String> = clean
+            .split("::")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*" && s.bytes().all(is_ident_char))
+            .map(str::to_string)
+            .collect();
+        if segs.is_empty() {
+            Vec::new()
+        } else {
+            vec![segs]
+        }
+    }
+}
+
+fn resolve_python_module(
+    base_dir: &str,
+    mod_parts: &[&str],
+    repo_files: &BTreeSet<String>,
+) -> Option<String> {
+    if mod_parts.is_empty() {
+        return None;
+    }
+    for len in (1..=mod_parts.len()).rev() {
+        let sub = mod_parts[..len].join("/");
+        let py = join_rel(base_dir, &format!("{sub}.py"));
+        if repo_files.contains(&py) {
+            return Some(py);
+        }
+        let init_py = join_rel(base_dir, &format!("{sub}/__init__.py"));
+        if repo_files.contains(&init_py) {
+            return Some(init_py);
+        }
+    }
+    None
+}
+
+fn extract_python_imports(
+    src_file: &str,
+    content: &str,
+    repo_files: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut targets = BTreeSet::new();
+    let cur_dir = parent_dir(src_file);
+
+    for raw in content.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("from ") {
+            let Some((mod_part, imp_part)) = rest.split_once(" import ") else {
+                continue;
+            };
+            let mod_spec = mod_part.trim();
+            let dots = mod_spec.bytes().take_while(|&b| b == b'.').count();
+            let tail = &mod_spec[dots..];
+            let tail_parts: Vec<&str> = tail
+                .split('.')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.bytes().all(is_ident_char))
+                .collect();
+
+            let mut search_bases: Vec<String> = Vec::new();
+            if dots > 0 {
+                let mut rel_base = cur_dir.clone();
+                for _ in 1..dots {
+                    rel_base = parent_dir(&rel_base);
+                }
+                search_bases.push(rel_base);
+            } else {
+                search_bases.push(String::new());
+                if !cur_dir.is_empty() {
+                    search_bases.push(cur_dir.clone());
+                }
+                search_bases.push("src".to_string());
+            }
+
+            // First try resolving `mod_spec` itself.
+            for base in &search_bases {
+                if let Some(hit) = resolve_python_module(base, &tail_parts, repo_files) {
+                    if hit != src_file {
+                        targets.insert(hit);
+                    }
+                }
+                // Also try `from pkg import submod` -> `pkg/submod.py`.
+                for item in imp_part.trim_matches(|c| c == '(' || c == ')').split(',') {
+                    let name = item.split(" as ").next().unwrap_or(item).trim();
+                    if name.is_empty() || !name.bytes().all(is_ident_char) {
+                        continue;
+                    }
+                    let mut combined = tail_parts.clone();
+                    combined.push(name);
+                    if let Some(hit) = resolve_python_module(base, &combined, repo_files) {
+                        if hit != src_file {
+                            targets.insert(hit);
+                        }
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("import ") {
+            for item in rest.split(',') {
+                let mod_spec = item.split(" as ").next().unwrap_or(item).trim();
+                let parts: Vec<&str> = mod_spec
+                    .split('.')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.bytes().all(is_ident_char))
+                    .collect();
+                for base in [String::new(), cur_dir.clone(), "src".to_string()] {
+                    if let Some(hit) = resolve_python_module(&base, &parts, repo_files) {
+                        if hit != src_file {
+                            targets.insert(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// Extract pure local intra-repository import edges (`src_file -> {imported_repo_files}`)
+/// across Rust (`.rs`) and Python (`.py`) files. Zero I/O, zero recursion.
+pub fn extract_local_imports_pure(
+    repo_source_files: &BTreeSet<String>,
+    file_contents: &BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, content) in file_contents {
+        let lower = path.to_ascii_lowercase();
+        let deps = if lower.ends_with(".rs") {
+            extract_rust_imports(path, content, repo_source_files)
+        } else if lower.ends_with(".py") {
+            extract_python_imports(path, content, repo_source_files)
+        } else {
+            BTreeSet::new()
+        };
+        if !deps.is_empty() {
+            graph.insert(path.clone(), deps);
+        }
+    }
+    graph
+}
+
+/// Iterative glob/prefix matcher for `forbids` rules (`*` matches within one segment,
+/// `**` matches across segments, trailing `/` matches any file beneath that prefix).
+/// Strictly iterative (zero recursion).
+pub fn path_matches_rule_pattern(path: &str, pattern: &str) -> bool {
+    let norm_path = normalize_rel_path(path);
+    let trimmed = pattern.trim().replace('\\', "/");
+    let norm_pat = trimmed.trim_start_matches("./");
+    if norm_pat.is_empty() {
+        return false;
+    }
+    if norm_pat.ends_with('/') {
+        let prefix = norm_pat.trim_end_matches('/');
+        return norm_path == prefix || norm_path.starts_with(&format!("{prefix}/"));
+    }
+    if !norm_pat.contains('*') {
+        return norm_path == norm_pat || norm_path.starts_with(&format!("{norm_pat}/"));
+    }
+    // Segment-level DP matching supporting `*` (intra-segment wildcard) and `**` (0+ segments).
+    let p_segs: Vec<&str> = norm_pat.split('/').collect();
+    let s_segs: Vec<&str> = norm_path.split('/').collect();
+    let m = p_segs.len();
+    let n = s_segs.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if p_segs[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            if p_segs[i - 1] == "**" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if seg_matches_wildcard(s_segs[j - 1], p_segs[i - 1]) {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[m][n]
+}
+
+fn seg_matches_wildcard(seg: &str, pat: &str) -> bool {
+    let s = seg.as_bytes();
+    let p = pat.as_bytes();
+    let (mut si, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si: usize = 0;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            si += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Pure zero-I/O contract vetting over pre-collected repository source files, expanded subject
-/// scopes, Git commit churn counts, and optional observation logs.
+/// scopes, Git commit churn counts, and optional observation logs (backward-compatible entry point).
 pub fn vet_program_pure(
     prog: &Program,
     hist: &ResolvedHistory,
@@ -72,6 +566,34 @@ pub fn vet_program_pure(
     scope_files_by_subject: &BTreeMap<String, BTreeSet<String>>,
     git_churn_counts: &BTreeMap<String, usize>,
     obs_log: Option<&[ObservationRecord]>,
+) -> VetReport {
+    vet_program_deep_pure(
+        prog,
+        hist,
+        repo_source_files,
+        scope_files_by_subject,
+        git_churn_counts,
+        obs_log,
+        &BTreeMap::new(),
+        &[],
+    )
+}
+
+/// Full Phase 5 `#15` zero-I/O, zero-recursion repository contract vetting including:
+/// - Uncovered files ranked by Git churn
+/// - Transitive local import closure (Rust + Python) exposing unscoped imported dependencies
+/// - Git cochange blindspot ranking (uncovered files co-changed with covered files)
+/// - Architectural `forbids` boundary rule enforcement
+#[allow(clippy::too_many_arguments)]
+pub fn vet_program_deep_pure(
+    prog: &Program,
+    hist: &ResolvedHistory,
+    repo_source_files: &BTreeSet<String>,
+    scope_files_by_subject: &BTreeMap<String, BTreeSet<String>>,
+    git_churn_counts: &BTreeMap<String, usize>,
+    obs_log: Option<&[ObservationRecord]>,
+    file_contents: &BTreeMap<String, String>,
+    cochange_commits: &[BTreeSet<String>],
 ) -> VetReport {
     let active_claims: Vec<_> = prog
         .claims
@@ -200,6 +722,130 @@ pub fn vet_program_pure(
     }
     dormant_relations.sort();
 
+    // 5. Local import graph extraction + iterative BFS unscoped transitive import closure.
+    let import_graph = extract_local_imports_pure(repo_source_files, file_contents);
+    let mut depth_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut parents_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    for cov in &covered_set {
+        depth_map.insert(cov.clone(), 0);
+        queue.push_back((cov.clone(), 0));
+    }
+    while let Some((node, d)) = queue.pop_front() {
+        if let Some(deps) = import_graph.get(&node) {
+            for dep in deps {
+                let next_d = d.saturating_add(1);
+                if !covered_set.contains(dep) {
+                    parents_map
+                        .entry(dep.clone())
+                        .or_default()
+                        .insert(node.clone());
+                }
+                if !depth_map.contains_key(dep) {
+                    depth_map.insert(dep.clone(), next_d);
+                    queue.push_back((dep.clone(), next_d));
+                }
+            }
+        }
+    }
+    let mut unscoped_imports: Vec<UnscopedImport> = Vec::new();
+    for (dep, parents) in parents_map {
+        if !covered_set.contains(&dep) {
+            let depth = depth_map.get(&dep).copied().unwrap_or(1);
+            let churn = git_churn_counts.get(&dep).copied().unwrap_or(0);
+            unscoped_imports.push(UnscopedImport {
+                path: dep,
+                imported_by: parents.into_iter().collect(),
+                depth,
+                churn,
+            });
+        }
+    }
+    unscoped_imports.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then_with(|| b.churn.cmp(&a.churn))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    // 6. Git cochange blindspot ranking (ignore mega-commits touching >50 files).
+    let mut cochange_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cochange_partners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for commit_files in cochange_commits {
+        if commit_files.len() < 2 || commit_files.len() > 50 {
+            continue;
+        }
+        let cov_in_commit: Vec<&String> = commit_files
+            .iter()
+            .filter(|f| covered_set.contains(f.as_str()))
+            .collect();
+        if cov_in_commit.is_empty() {
+            continue;
+        }
+        for f in commit_files {
+            if repo_source_files.contains(f) && !covered_set.contains(f) {
+                *cochange_counts.entry(f.clone()).or_insert(0) += 1;
+                let partners = cochange_partners.entry(f.clone()).or_default();
+                for c in &cov_in_commit {
+                    partners.insert((*c).clone());
+                }
+            }
+        }
+    }
+    let mut cochange_blindspots: Vec<CochangeBlindspot> = cochange_counts
+        .into_iter()
+        .map(|(path, cochange_count)| {
+            let cochanged_with: Vec<String> = cochange_partners
+                .remove(&path)
+                .unwrap_or_default()
+                .into_iter()
+                .take(5)
+                .collect();
+            let churn = git_churn_counts.get(&path).copied().unwrap_or(0);
+            CochangeBlindspot {
+                path,
+                cochange_count,
+                cochanged_with,
+                churn,
+            }
+        })
+        .collect();
+    cochange_blindspots.sort_by(|a, b| {
+        b.cochange_count
+            .cmp(&a.cochange_count)
+            .then_with(|| b.churn.cmp(&a.churn))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    // 7. Architectural `forbids` boundary rule enforcement across all local import edges.
+    let mut forbid_violations: Vec<ForbidViolation> = Vec::new();
+    for rule in &prog.forbids {
+        for (src, deps) in &import_graph {
+            let matches_from = rule.from.iter().any(|p| path_matches_rule_pattern(src, p));
+            if !matches_from {
+                continue;
+            }
+            for dst in deps {
+                let matches_to = rule.to.iter().any(|p| path_matches_rule_pattern(dst, p));
+                if matches_to {
+                    forbid_violations.push(ForbidViolation {
+                        rule_id: rule.id.clone(),
+                        reason: rule.reason.clone(),
+                        from_file: src.clone(),
+                        to_file: dst.clone(),
+                        line: rule.line,
+                    });
+                }
+            }
+        }
+    }
+    forbid_violations.sort_by(|a, b| {
+        a.rule_id
+            .cmp(&b.rule_id)
+            .then_with(|| a.from_file.cmp(&b.from_file))
+            .then_with(|| a.to_file.cmp(&b.to_file))
+    });
+
     VetReport {
         total_source_files,
         covered_source_files,
@@ -209,6 +855,9 @@ pub fn vet_program_pure(
         empty_scope_subjects,
         duplicate_subjects,
         dormant_relations,
+        unscoped_imports,
+        cochange_blindspots,
+        forbid_violations,
     }
 }
 
@@ -216,16 +865,57 @@ pub fn vet_program_pure(
 pub fn vet_to_text(r: &VetReport, max_uncovered: usize) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "PRAXIS VET — scope coverage: {}/{} ({}%) | uncovered: {} | orphans: {} | empty_scopes: {} | duplicates: {} | dormant_relations: {}\n",
+        "PRAXIS VET — scope coverage: {}/{} ({}%) | uncovered: {} | unscoped_imports: {} | cochange_blindspots: {} | forbid_violations: {} | orphans: {} | empty_scopes: {} | duplicates: {} | dormant_relations: {}\n",
         r.covered_source_files,
         r.total_source_files,
         r.scope_coverage_pct,
         r.uncovered_files.len(),
+        r.unscoped_imports.len(),
+        r.cochange_blindspots.len(),
+        r.forbid_violations.len(),
         r.orphan_subjects.len(),
         r.empty_scope_subjects.len(),
         r.duplicate_subjects.len(),
         r.dormant_relations.len()
     ));
+    if !r.forbid_violations.is_empty() {
+        out.push_str("Architectural `forbids` violations:\n");
+        for fv in &r.forbid_violations {
+            out.push_str(&format!(
+                "  - [{}] {} -> {} ({})\n",
+                fv.rule_id, fv.from_file, fv.to_file, fv.reason
+            ));
+        }
+    }
+    if !r.unscoped_imports.is_empty() {
+        out.push_str("Unscoped local imports (transitive closure blind spots):\n");
+        for ui in &r.unscoped_imports {
+            out.push_str(&format!(
+                "  - {} (depth={}, churn={}, imported_by=[{}])\n",
+                ui.path,
+                ui.depth,
+                ui.churn,
+                ui.imported_by.join(", ")
+            ));
+        }
+    }
+    if !r.cochange_blindspots.is_empty() {
+        out.push_str("Git cochange blind spots (frequently edited alongside covered files):\n");
+        let limit = if max_uncovered == 0 {
+            r.cochange_blindspots.len()
+        } else {
+            max_uncovered.min(r.cochange_blindspots.len())
+        };
+        for cb in &r.cochange_blindspots[..limit] {
+            out.push_str(&format!(
+                "  - {} (cochanges={}, churn={}, with=[{}])\n",
+                cb.path,
+                cb.cochange_count,
+                cb.churn,
+                cb.cochanged_with.join(", ")
+            ));
+        }
+    }
     if !r.uncovered_files.is_empty() {
         out.push_str("Uncovered source blind spots (ranked by Git churn):\n");
         let limit = if max_uncovered == 0 {
@@ -288,6 +978,56 @@ pub fn vet_to_json(r: &VetReport) -> String {
             )
         })
         .collect();
+    let uimp: Vec<String> = r
+        .unscoped_imports
+        .iter()
+        .map(|u| {
+            let parents: Vec<String> = u
+                .imported_by
+                .iter()
+                .map(|p| format!("\"{}\"", escape_str(p)))
+                .collect();
+            format!(
+                "{{\"path\":\"{}\",\"depth\":{},\"churn\":{},\"imported_by\":[{}]}}",
+                escape_str(&u.path),
+                u.depth,
+                u.churn,
+                parents.join(",")
+            )
+        })
+        .collect();
+    let coch: Vec<String> = r
+        .cochange_blindspots
+        .iter()
+        .map(|c| {
+            let withs: Vec<String> = c
+                .cochanged_with
+                .iter()
+                .map(|p| format!("\"{}\"", escape_str(p)))
+                .collect();
+            format!(
+                "{{\"path\":\"{}\",\"cochange_count\":{},\"churn\":{},\"cochanged_with\":[{}]}}",
+                escape_str(&c.path),
+                c.cochange_count,
+                c.churn,
+                withs.join(",")
+            )
+        })
+        .collect();
+    let forb: Vec<String> = r
+        .forbid_violations
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"rule_id\":\"{}\",\"reason\":\"{}\",\"from_file\":\"{}\",\"to_file\":\"{}\",\"line\":{}}}",
+                escape_str(&f.rule_id),
+                escape_str(&f.reason),
+                escape_str(&f.from_file),
+                escape_str(&f.to_file),
+                f.line
+            )
+        })
+        .collect();
     let orphans: Vec<String> = r
         .orphan_subjects
         .iter()
@@ -326,12 +1066,15 @@ pub fn vet_to_json(r: &VetReport) -> String {
         .map(|s| format!("\"{}\"", escape_str(s)))
         .collect();
     format!(
-        "{{\"total_source_files\":{},\"covered_source_files\":{},\"scope_coverage_pct\":{},\"has_blindspots\":{},\"uncovered_files\":[{}],\"orphan_subjects\":[{}],\"empty_scope_subjects\":[{}],\"duplicate_subjects\":[{}],\"dormant_relations\":[{}]}}",
+        "{{\"total_source_files\":{},\"covered_source_files\":{},\"scope_coverage_pct\":{},\"has_blindspots\":{},\"uncovered_files\":[{}],\"unscoped_imports\":[{}],\"cochange_blindspots\":[{}],\"forbid_violations\":[{}],\"orphan_subjects\":[{}],\"empty_scope_subjects\":[{}],\"duplicate_subjects\":[{}],\"dormant_relations\":[{}]}}",
         r.total_source_files,
         r.covered_source_files,
         r.scope_coverage_pct,
         r.has_blindspots(),
         unc.join(","),
+        uimp.join(","),
+        coch.join(","),
+        forb.join(","),
         orphans.join(","),
         empty.join(","),
         dups.join(","),

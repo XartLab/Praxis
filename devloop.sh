@@ -534,8 +534,8 @@ if [ "$QUICK" -eq 1 ]; then
   exit 0
 fi
 
-# Gate 9: Automated kernel soundness mutation suite (34/34 clean-compiling mutants must be KILLED).
-echo "[Gate 9/10] Running 34/34 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+# Gate 9: Automated kernel soundness mutation suite (36/36 clean-compiling mutants must be KILLED).
+echo "[Gate 9/10] Running 36/36 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 COLD_TARGET="/tmp/praxis_cold_budget_$$"
@@ -811,6 +811,21 @@ mutants = [
         "{ let _ = rec; false }",
         ["-p", "praxis", "--test", "phase5_p0_guards"],
     ),
+    # --- Phase 5 Wave 3 Kernel Soundness Mutants (M35..M36, Issue #15) ---
+    (
+        "M35_vet_unscoped_import_closure_bypass",
+        "crates/praxis-kernel/src/vet.rs",
+        "if !covered_set.contains(dep) {\n                    parents_map",
+        "if false && !covered_set.contains(dep) {\n                    parents_map",
+        ["-p", "praxis", "--test", "phase5_vet_deep"],
+    ),
+    (
+        "M36_vet_forbids_rule_bypass",
+        "crates/praxis-kernel/src/vet.rs",
+        "if matches_to {\n                    forbid_violations.push(",
+        "if false && matches_to {\n                    forbid_violations.push(",
+        ["-p", "praxis", "--test", "phase5_vet_deep"],
+    ),
 ]
 
 killed = 0
@@ -911,4 +926,4 @@ print(
 )
 PY
 
-echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 34/34 mutants killed, E_* catalog synced, offline compile budget OK)."
+echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 36/36 mutants killed, E_* catalog synced, offline compile budget OK)."

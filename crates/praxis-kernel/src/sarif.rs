@@ -306,6 +306,82 @@ pub fn vet_report_to_sarif(px_uri: &str, report: &VetReport) -> String {
         });
     }
 
+    for fv in &report.forbid_violations {
+        ensure_rule(
+            &mut rules,
+            "PRAXIS_VET_FORBID_VIOLATION",
+            "Local import violates a human-pinned architectural forbids boundary",
+            "error",
+        );
+        let from_uri = normalize_uri(&fv.from_file);
+        let to_uri = normalize_uri(&fv.to_file);
+        let msg = format!(
+            "architectural rule '{}' forbids '{}' -> '{}' ({})",
+            fv.rule_id, from_uri, to_uri, fv.reason
+        );
+        results.push(SarifResultEntry {
+            rule_id: "PRAXIS_VET_FORBID_VIOLATION".to_string(),
+            level: "error",
+            fingerprint: fingerprint("PRAXIS_VET_FORBID_VIOLATION", &from_uri, 1, &msg),
+            message: msg,
+            uri: from_uri,
+            start_line: 1,
+            start_column: 1,
+        });
+    }
+
+    for ui in &report.unscoped_imports {
+        ensure_rule(
+            &mut rules,
+            "PRAXIS_VET_UNSCOPED_IMPORT",
+            "Covered source file transitively imports an unscoped local repository file",
+            "error",
+        );
+        let target_uri = normalize_uri(&ui.path);
+        let msg = format!(
+            "unscoped local import '{}' (depth={}, churn={}) is reachable from [{}]",
+            target_uri,
+            ui.depth,
+            ui.churn,
+            ui.imported_by.join(", ")
+        );
+        results.push(SarifResultEntry {
+            rule_id: "PRAXIS_VET_UNSCOPED_IMPORT".to_string(),
+            level: "error",
+            fingerprint: fingerprint("PRAXIS_VET_UNSCOPED_IMPORT", &target_uri, 1, &msg),
+            message: msg,
+            uri: target_uri,
+            start_line: 1,
+            start_column: 1,
+        });
+    }
+
+    for cb in &report.cochange_blindspots {
+        ensure_rule(
+            &mut rules,
+            "PRAXIS_VET_COCHANGE_BLINDSPOT",
+            "Uncovered source file frequently co-changes in Git commits with covered files",
+            "warning",
+        );
+        let target_uri = normalize_uri(&cb.path);
+        let msg = format!(
+            "uncovered file '{}' co-changed {} time(s) with covered files [{}] (churn={})",
+            target_uri,
+            cb.cochange_count,
+            cb.cochanged_with.join(", "),
+            cb.churn
+        );
+        results.push(SarifResultEntry {
+            rule_id: "PRAXIS_VET_COCHANGE_BLINDSPOT".to_string(),
+            level: "warning",
+            fingerprint: fingerprint("PRAXIS_VET_COCHANGE_BLINDSPOT", &target_uri, 1, &msg),
+            message: msg,
+            uri: target_uri,
+            start_line: 1,
+            start_column: 1,
+        });
+    }
+
     for rid in &report.dormant_relations {
         ensure_rule(
             &mut rules,

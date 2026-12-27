@@ -30,7 +30,7 @@ use praxis::skill::{
     install_skills, list_skills_output, show_skill_output, verify_installed_skills,
 };
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
-use praxis::vet::{is_vettable_source_path, vet_program_pure, vet_to_json, vet_to_text};
+use praxis::vet::{is_vettable_source_path, vet_program_deep_pure, vet_to_json, vet_to_text};
 use praxis::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -204,10 +204,16 @@ fn collect_repo_source_files_iterative(root_dir: &Path) -> Result<BTreeSet<Strin
     Ok(out)
 }
 
-fn collect_git_churn_counts(root_dir: &Path, max_commits: usize) -> BTreeMap<String, usize> {
+fn collect_git_history_metrics(
+    root_dir: &Path,
+    churn_commits: usize,
+    cochange_commits: usize,
+) -> (BTreeMap<String, usize>, Vec<BTreeSet<String>>) {
     let mut churn = BTreeMap::new();
+    let mut commits: Vec<BTreeSet<String>> = Vec::new();
+    let max_commits = churn_commits.max(cochange_commits);
     if max_commits == 0 {
-        return churn;
+        return (churn, commits);
     }
     let top_out = match Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -215,10 +221,11 @@ fn collect_git_churn_counts(root_dir: &Path, max_commits: usize) -> BTreeMap<Str
         .output()
     {
         Ok(o) if o.status.success() => o,
-        _ => return churn,
+        _ => return (churn, commits),
     };
     let repo_root_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
-    let repo_root = fs::canonicalize(&repo_root_raw).unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
+    let repo_root =
+        fs::canonicalize(&repo_root_raw).unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
     let canon_root = fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
     let root_prefix = canon_root
         .strip_prefix(&repo_root)
@@ -233,15 +240,35 @@ fn collect_git_churn_counts(root_dir: &Path, max_commits: usize) -> BTreeMap<Str
 
     let n_arg = format!("-n{max_commits}");
     let log_out = match Command::new("git")
-        .args(["log", &n_arg, "--name-only", "--pretty=format:"])
+        .args([
+            "log",
+            &n_arg,
+            "--name-only",
+            "--pretty=format:---PRAXIS-COMMIT---",
+        ])
         .current_dir(&repo_root)
         .output()
     {
         Ok(o) if o.status.success() => o,
-        _ => return churn,
+        _ => return (churn, commits),
     };
+    let mut commit_idx: usize = 0;
+    let mut cur_set: BTreeSet<String> = BTreeSet::new();
+    let mut started = false;
     for raw_line in String::from_utf8_lossy(&log_out.stdout).lines() {
         let trimmed = raw_line.trim().replace('\\', "/");
+        if trimmed == "---PRAXIS-COMMIT---" {
+            if started {
+                if commit_idx < cochange_commits && !cur_set.is_empty() {
+                    commits.push(std::mem::take(&mut cur_set));
+                } else {
+                    cur_set.clear();
+                }
+                commit_idx += 1;
+            }
+            started = true;
+            continue;
+        }
         if trimmed.is_empty() {
             continue;
         }
@@ -253,9 +280,40 @@ fn collect_git_churn_counts(root_dir: &Path, max_commits: usize) -> BTreeMap<Str
         } else {
             trimmed
         };
-        *churn.entry(rel).or_insert(0) += 1;
+        if commit_idx < churn_commits {
+            *churn.entry(rel.clone()).or_insert(0) += 1;
+        }
+        if commit_idx < cochange_commits {
+            cur_set.insert(rel);
+        }
     }
-    churn
+    if started && commit_idx < cochange_commits && !cur_set.is_empty() {
+        commits.push(cur_set);
+    }
+    (churn, commits)
+}
+
+fn collect_vet_file_contents(
+    root_dir: &Path,
+    repo_sources: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for rel in repo_sources {
+        let lower = rel.to_ascii_lowercase();
+        if !lower.ends_with(".rs") && !lower.ends_with(".py") {
+            continue;
+        }
+        let p = root_dir.join(rel);
+        if let Ok(meta) = fs::metadata(&p) {
+            if meta.len() > 1_048_576 {
+                continue;
+            }
+        }
+        if let Ok(txt) = fs::read_to_string(&p) {
+            map.insert(rel.clone(), txt);
+        }
+    }
+    map
 }
 
 fn write_verdict_axioms_atomic(path: &Path, content: &str) -> Result<(), CliErr> {
@@ -940,6 +998,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut allow_env: Vec<String> = Vec::new();
     let mut root_opt: Option<PathBuf> = None;
     let mut git_commits: usize = 200;
+    let mut cochange_commits: usize = 200;
     let mut max_uncovered: usize = 20;
     let mut fail_on_blindspots = false;
     let mut witness_fail = false;
@@ -1071,6 +1130,15 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 git_commits = v
                     .parse::<usize>()
                     .map_err(|_| CliErr::Error(format!("invalid --git-commits '{v}'")))?;
+            }
+            "--cochange-commits" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--cochange-commits requires a non-negative integer".to_string())
+                })?;
+                cochange_commits = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --cochange-commits '{v}'")))?;
             }
             "--max-uncovered" => {
                 i += 1;
@@ -1463,7 +1531,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
         "vet" => {
             let vet_root = root_opt.as_deref().unwrap_or(base_dir);
             let repo_sources = collect_repo_source_files_iterative(vet_root)?;
-            let churn = collect_git_churn_counts(vet_root, git_commits);
+            let (churn, cochange_history) =
+                collect_git_history_metrics(vet_root, git_commits, cochange_commits);
+            let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
             let (obs_log, _) =
                 load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
             let mut tmp_opts = VerifyOptions::default();
@@ -1473,13 +1543,15 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 .iter()
                 .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
                 .collect();
-            let vrep = vet_program_pure(
+            let vrep = vet_program_deep_pure(
                 &prog,
                 &hist,
                 &repo_sources,
                 &scope_files_by_subject,
                 &churn,
                 obs_log.as_deref(),
+                &file_contents,
+                &cochange_history,
             );
             let rendered = if output_format == "sarif" {
                 vet_report_to_sarif(file, &vrep)
@@ -1497,8 +1569,10 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 }
                 println!("{rendered}");
                 return Err(CliErr::Error(format!(
-                    "vet gate failed (--fail-on-blindspots: {} uncovered source file(s), {} empty scope(s))",
+                    "vet gate failed (--fail-on-blindspots: {} uncovered source file(s), {} unscoped import(s), {} forbid violation(s), {} empty scope(s))",
                     vrep.uncovered_files.len(),
+                    vrep.unscoped_imports.len(),
+                    vrep.forbid_violations.len(),
                     vrep.empty_scope_subjects.len()
                 )));
             }
