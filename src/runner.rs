@@ -1,21 +1,33 @@
-//! Module 8 (`runner`): Thin Declarative Observation & Reproducible Replay Bridge.
+//! Module 8 (`runner`): Thin Declarative Observation, Automated Mutation Witnessing & Replay Bridge.
 //!
-//! Uses `praxis_kernel::obs` for cryptographic SHA-256 hash chaining and performs
-//! AnTT-style `write_temp -> read_back(parse_and_verify_obs_jsonl) -> atomic rename`
-//! on every log mutation so `.obs.jsonl` is guaranteed decoder-verified on disk.
+//! Uses `praxis_kernel::obs` for cryptographic SHA-256 hash chaining, `praxis_kernel::mutate`
+//! for pure deterministic 5-operator mutant generation, and performs AnTT-style:
+//! - `write_temp -> read_back(parse_and_verify_obs_jsonl) -> atomic rename` on every log mutation
+//! - Share-nothing isolated per-worker worktree copies + `BTreeMap` deterministic reduction (`--jobs N`)
+//! - Strict 5-state anti-inflation classification (`Killed`, `Survived`, `CompileError`, `Timeout`, `Unreadable`)
+//! - Non-avalanche `--all --in-part` batch observation
 
 pub use praxis_kernel::obs::{
     compute_record_hash, compute_scope_sha256, parse_and_verify_obs_jsonl, parse_record_json,
-    record_to_json, ObsChainError, ObservationRecord, GENESIS_HASH,
+    record_to_json, MutationWitnessMeta, ObsChainError, ObservationRecord, GENESIS_HASH,
 };
 
 use crate::history::sha256_hex;
 use crate::ir::{Outcome, Program, SubjectKind};
+use crate::mutate::{
+    generate_mutants_pure, AridStats, MutOperator, MutantCandidate, MutantOutcome, MutateConfig,
+};
 use crate::praxis::{expand_scope_files, lean_source_contains_sorry};
+use crate::PRAXIS_KERNEL_BUILD_ID;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerError {
@@ -42,6 +54,113 @@ pub struct ReplayReport {
     pub total_records: usize,
     pub chain_intact: bool,
     pub items: Vec<ReplayItem>,
+}
+
+/// Configuration for automated clean-compiling source-mutation witnessing (`--witness-mutate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutateWitnessOptions {
+    pub max_mutants: usize,
+    pub seed: u64,
+    pub jobs: usize,
+    pub timeout_s: u64,
+    pub build_cmd: Option<String>,
+    pub in_place_restore: bool,
+    pub arid_filter: bool,
+    pub operators: Vec<MutOperator>,
+    /// Internal ablation knob (`M3`): disables compile/timeout gating when true.
+    pub no_compile_gate: bool,
+}
+
+impl Default for MutateWitnessOptions {
+    fn default() -> Self {
+        Self {
+            max_mutants: 8,
+            seed: 0,
+            jobs: 1,
+            timeout_s: 30,
+            build_cmd: None,
+            in_place_restore: false,
+            arid_filter: true,
+            operators: MutOperator::all(),
+            no_compile_gate: false,
+        }
+    }
+}
+
+/// Per-mutant execution outcome (collected in worker threads and reduced deterministically via `BTreeMap`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutantEvalEntry {
+    pub index: usize,
+    pub id: String,
+    pub operator: MutOperator,
+    pub rel_path: String,
+    pub line: usize,
+    pub col: usize,
+    pub original: String,
+    pub replacement: String,
+    pub mutated_scope_sha256: String,
+    pub outcome: MutantOutcome,
+    pub exit_code: i32,
+    pub stdout_sha256: String,
+    pub stderr_sha256: String,
+    pub snippet: String,
+}
+
+/// Full report returned by `observe_subject_witness_mutate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationWitnessReport {
+    pub record: ObservationRecord,
+    pub arid_stats: AridStats,
+    pub evaluations: Vec<MutantEvalEntry>,
+}
+
+/// One subject's result inside a non-avalanche `--all --in-part` batch run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InPartEntry {
+    pub subject_id: String,
+    pub ok: bool,
+    pub outcome: Option<Outcome>,
+    pub record_hash: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Summary of `observe_all_in_part` (AnTT `in-part` non-avalanche execution).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InPartSummary {
+    pub total: usize,
+    pub green: usize,
+    pub red: usize,
+    pub unreadable_or_error: usize,
+    pub entries: Vec<InPartEntry>,
+}
+
+fn next_temp_dir(prefix: &str) -> PathBuf {
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("{prefix}_{}_{}_{}", std::process::id(), ts, n))
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// RAII guard for `--in-place-restore`: guarantees exact original file bytes are restored even on panic/early return.
+struct InPlaceRestoreGuard {
+    path: PathBuf,
+    original_bytes: Vec<u8>,
+}
+
+impl Drop for InPlaceRestoreGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.path, &self.original_bytes);
+    }
 }
 
 fn detect_git_rev(cwd: &Path) -> String {
@@ -98,6 +217,240 @@ fn execute_shell_cmd(cmd: &str, cwd: &Path) -> (i32, Outcome, String, String, St
             format!("spawn failed: {e}"),
         ),
     }
+}
+
+struct TimedExecResult {
+    exit_code: i32,
+    timed_out: bool,
+    spawn_failed: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Execute a shell command with a strict wall-clock timeout and deadlock-free file-backed stdio.
+fn execute_shell_cmd_timed(
+    cmd: &str,
+    cwd: &Path,
+    timeout_s: u64,
+    stdio_dir: &Path,
+    tag: &str,
+) -> TimedExecResult {
+    let _ = fs::create_dir_all(stdio_dir);
+    let out_path = stdio_dir.join(format!("{tag}.stdout"));
+    let err_path = stdio_dir.join(format!("{tag}.stderr"));
+
+    let out_file = match fs::File::create(&out_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return TimedExecResult {
+                exit_code: -1,
+                timed_out: false,
+                spawn_failed: true,
+                stdout: Vec::new(),
+                stderr: format!("cannot create stdout capture: {e}").into_bytes(),
+            };
+        }
+    };
+    let err_file = match fs::File::create(&err_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return TimedExecResult {
+                exit_code: -1,
+                timed_out: false,
+                spawn_failed: true,
+                stdout: Vec::new(),
+                stderr: format!("cannot create stderr capture: {e}").into_bytes(),
+            };
+        }
+    };
+
+    let effective_timeout = timeout_s.max(1);
+    let mut used_pg_timeout = false;
+
+    let mut child = {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            c.args(["/C", cmd]);
+            match c
+                .current_dir(cwd)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(out_file))
+                .stderr(Stdio::from(err_file))
+                .spawn()
+            {
+                Ok(ch) => ch,
+                Err(e) => {
+                    return TimedExecResult {
+                        exit_code: -1,
+                        timed_out: false,
+                        spawn_failed: true,
+                        stdout: Vec::new(),
+                        stderr: format!("spawn failed: {e}").into_bytes(),
+                    };
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // Prefer `timeout -k 1 <N>s sh -c <cmd>` so the command runs in its own process group
+            // and infinite-loop grandchild processes are terminated cleanly on timeout without unsafe code.
+            let mut pg = Command::new("timeout");
+            pg.arg("-k")
+                .arg("1")
+                .arg(format!("{effective_timeout}s"))
+                .arg("sh")
+                .arg("-c")
+                .arg(cmd);
+            match pg
+                .current_dir(cwd)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(out_file.try_clone().unwrap_or_else(|_| fs::File::create(&out_path).unwrap())))
+                .stderr(Stdio::from(err_file.try_clone().unwrap_or_else(|_| fs::File::create(&err_path).unwrap())))
+                .spawn()
+            {
+                Ok(ch) => {
+                    used_pg_timeout = true;
+                    ch
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let mut c = Command::new("sh");
+                    c.arg("-c").arg(cmd);
+                    match c
+                        .current_dir(cwd)
+                        .env("PYTHONDONTWRITEBYTECODE", "1")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::from(out_file))
+                        .stderr(Stdio::from(err_file))
+                        .spawn()
+                    {
+                        Ok(ch) => ch,
+                        Err(e2) => {
+                            return TimedExecResult {
+                                exit_code: -1,
+                                timed_out: false,
+                                spawn_failed: true,
+                                stdout: Vec::new(),
+                                stderr: format!("spawn failed: {e2}").into_bytes(),
+                            };
+                        }
+                    }
+                }
+                Err(e) => {
+                    return TimedExecResult {
+                        exit_code: -1,
+                        timed_out: false,
+                        spawn_failed: true,
+                        stdout: Vec::new(),
+                        stderr: format!("spawn failed: {e}").into_bytes(),
+                    };
+                }
+            }
+        }
+    };
+
+    let start_t = Instant::now();
+    let deadline = start_t + Duration::from_secs(effective_timeout + if used_pg_timeout { 2 } else { 0 });
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code().unwrap_or(-1);
+                if used_pg_timeout
+                    && (code == 124 || (code == 137 && start_t.elapsed() >= Duration::from_millis(effective_timeout * 1000 / 2)))
+                {
+                    timed_out = true;
+                    break 124;
+                }
+                break code;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break -1;
+            }
+        }
+    };
+
+    let stdout = fs::read(&out_path).unwrap_or_default();
+    let stderr = fs::read(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+
+    TimedExecResult {
+        exit_code,
+        timed_out,
+        spawn_failed: false,
+        stdout,
+        stderr,
+    }
+}
+
+/// Strictly iterative worktree copy (zero recursion) excluding `.git`, `target`, `node_modules`, `.scratch`.
+fn copy_worktree_iterative(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_root)
+        .map_err(|e| format!("cannot create isolated worktree '{}': {e}", dst_root.display()))?;
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src_root.to_path_buf(), dst_root.to_path_buf())];
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        let entries = fs::read_dir(&src_dir)
+            .map_err(|e| format!("cannot read dir '{}': {e}", src_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+            let fname = entry.file_name();
+            let fname_s = fname.to_string_lossy();
+            if matches!(
+                fname_s.as_ref(),
+                ".git" | "target" | "node_modules" | ".scratch" | "praxis.bundle" | "__pycache__"
+            ) || fname_s.contains(".tmp.")
+            {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst_dir.join(&fname);
+            let ftype = entry
+                .file_type()
+                .map_err(|e| format!("file_type error for '{}': {e}", src_path.display()))?;
+            if ftype.is_dir() {
+                fs::create_dir_all(&dst_path).map_err(|e| {
+                    format!("cannot create dir '{}': {e}", dst_path.display())
+                })?;
+                stack.push((src_path, dst_path));
+            } else if ftype.is_file() {
+                fs::copy(&src_path, &dst_path).map_err(|e| {
+                    format!(
+                        "cannot copy '{}' -> '{}': {e}",
+                        src_path.display(),
+                        dst_path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Heuristic compile/syntax-error detection when no explicit `--build-cmd` is supplied.
+fn stderr_looks_like_compile_error(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}");
+    combined.contains("error[E")
+        || combined.contains("could not compile `")
+        || combined.contains("error: aborting due to")
+        || combined.contains("error: expected ")
+        || combined.contains("SyntaxError:")
+        || combined.contains("IndentationError:")
+        || combined.contains("TabError:")
+        || combined.contains("ParseError:")
 }
 
 /// Write an `.obs.jsonl` file via `write_temp -> read_back(parse_and_verify_obs_jsonl) -> atomic rename`.
@@ -260,6 +613,8 @@ pub fn observe_subject(
         command_sha256,
         artifact_sha256,
         scope_sha256,
+        kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
+        mutation_witness: None,
         exit_code,
         outcome,
         stdout_sha256,
@@ -274,6 +629,71 @@ pub fn observe_subject(
     write_obs_log_atomic(log_path, &existing)?;
 
     Ok(rec)
+}
+
+/// Non-avalanche batch observation (`praxis observe --all --in-part`):
+/// runs every executable subject independently without aborting remaining subjects on a single failure.
+pub fn observe_all_in_part(
+    prog: &Program,
+    rev_override: Option<&str>,
+    base_dir: &Path,
+    cwd: &Path,
+    log_path: &Path,
+) -> Result<InPartSummary, RunnerError> {
+    if prog.relations.is_empty() {
+        return Err(RunnerError::Error(
+            "proposition must precede tool: refuse to run 'observe --all --in-part' with 0 declared relations".to_string(),
+        ));
+    }
+
+    let mut summary = InPartSummary {
+        total: 0,
+        green: 0,
+        red: 0,
+        unreadable_or_error: 0,
+        entries: Vec::new(),
+    };
+
+    for subj in &prog.subjects {
+        if subj
+            .run
+            .as_deref()
+            .map(|r| r.trim().is_empty())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        summary.total += 1;
+        match observe_subject(prog, &subj.id, None, rev_override, base_dir, cwd, log_path) {
+            Ok(rec) => {
+                match rec.outcome {
+                    Outcome::Green => summary.green += 1,
+                    Outcome::Red => summary.red += 1,
+                    Outcome::Unreadable => summary.unreadable_or_error += 1,
+                }
+                summary.entries.push(InPartEntry {
+                    subject_id: subj.id.clone(),
+                    ok: rec.outcome == Outcome::Green,
+                    outcome: Some(rec.outcome),
+                    record_hash: Some(rec.record_hash),
+                    error: None,
+                });
+            }
+            Err(RunnerError::Tamper(msg)) => return Err(RunnerError::Tamper(msg)),
+            Err(RunnerError::Error(msg)) => {
+                summary.unreadable_or_error += 1;
+                summary.entries.push(InPartEntry {
+                    subject_id: subj.id.clone(),
+                    ok: false,
+                    outcome: None,
+                    record_hash: None,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    Ok(summary)
 }
 
 /// Execute a symmetric anti-vacuous failure witness (`praxis observe --witness-fail [--fail-cmd ...]`).
@@ -399,6 +819,8 @@ pub fn observe_subject_witness_fail(
         command_sha256: sha256_hex(fail_cmd.as_bytes()),
         artifact_sha256,
         scope_sha256,
+        kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
+        mutation_witness: None,
         exit_code,
         outcome,
         stdout_sha256,
@@ -413,6 +835,524 @@ pub fn observe_subject_witness_fail(
     write_obs_log_atomic(log_path, &existing)?;
 
     Ok(rec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_single_mutant_in_dir(
+    idx: usize,
+    cand: &MutantCandidate,
+    mutated_scope_sha256: String,
+    work_base: &Path,
+    work_cwd: &Path,
+    run_cmd: &str,
+    opts: &MutateWitnessOptions,
+    stdio_dir: &Path,
+) -> MutantEvalEntry {
+    let target_path = work_base.join(&cand.rel_path);
+    let orig_bytes = fs::read(&target_path).unwrap_or_default();
+
+    // Ensure target file is always restored even on early return or panic.
+    let _restore = InPlaceRestoreGuard {
+        path: target_path.clone(),
+        original_bytes: orig_bytes,
+    };
+
+    if let Err(e) = fs::write(&target_path, &cand.mutated_bytes) {
+        return MutantEvalEntry {
+            index: idx,
+            id: cand.id.clone(),
+            operator: cand.operator,
+            rel_path: cand.rel_path.clone(),
+            line: cand.line,
+            col: cand.col,
+            original: cand.original.clone(),
+            replacement: cand.replacement.clone(),
+            mutated_scope_sha256,
+            outcome: MutantOutcome::Unreadable,
+            exit_code: -1,
+            stdout_sha256: sha256_hex(b""),
+            stderr_sha256: sha256_hex(e.to_string().as_bytes()),
+            snippet: format!("write mutant failed: {e}"),
+        };
+    }
+
+    // 1. Clean-compiling gate (skipped only when `--no-compile-gate` ablation flag is set).
+    if !opts.no_compile_gate {
+        if let Some(build_cmd) = opts.build_cmd.as_deref() {
+            let bres = execute_shell_cmd_timed(
+                build_cmd,
+                work_cwd,
+                opts.timeout_s,
+                stdio_dir,
+                &format!("m{idx}_build"),
+            );
+            if bres.timed_out {
+                return MutantEvalEntry {
+                    index: idx,
+                    id: cand.id.clone(),
+                    operator: cand.operator,
+                    rel_path: cand.rel_path.clone(),
+                    line: cand.line,
+                    col: cand.col,
+                    original: cand.original.clone(),
+                    replacement: cand.replacement.clone(),
+                    mutated_scope_sha256,
+                    outcome: MutantOutcome::Timeout,
+                    exit_code: 124,
+                    stdout_sha256: sha256_hex(&bres.stdout),
+                    stderr_sha256: sha256_hex(&bres.stderr),
+                    snippet: "build gate timed out".to_string(),
+                };
+            }
+            if bres.spawn_failed || matches!(bres.exit_code, 126 | 127 | 9009) {
+                return MutantEvalEntry {
+                    index: idx,
+                    id: cand.id.clone(),
+                    operator: cand.operator,
+                    rel_path: cand.rel_path.clone(),
+                    line: cand.line,
+                    col: cand.col,
+                    original: cand.original.clone(),
+                    replacement: cand.replacement.clone(),
+                    mutated_scope_sha256,
+                    outcome: MutantOutcome::Unreadable,
+                    exit_code: bres.exit_code,
+                    stdout_sha256: sha256_hex(&bres.stdout),
+                    stderr_sha256: sha256_hex(&bres.stderr),
+                    snippet: "build gate unreadable".to_string(),
+                };
+            }
+            if bres.exit_code != 0 {
+                let stderr_s = String::from_utf8_lossy(&bres.stderr);
+                return MutantEvalEntry {
+                    index: idx,
+                    id: cand.id.clone(),
+                    operator: cand.operator,
+                    rel_path: cand.rel_path.clone(),
+                    line: cand.line,
+                    col: cand.col,
+                    original: cand.original.clone(),
+                    replacement: cand.replacement.clone(),
+                    mutated_scope_sha256,
+                    outcome: MutantOutcome::CompileError,
+                    exit_code: bres.exit_code,
+                    stdout_sha256: sha256_hex(&bres.stdout),
+                    stderr_sha256: sha256_hex(&bres.stderr),
+                    snippet: stderr_s.lines().next().unwrap_or("compile error").chars().take(160).collect(),
+                };
+            }
+        } else if cand.rel_path.to_ascii_lowercase().ends_with(".py") {
+            let py_gate_cmd = format!(
+                "python3 -B -c \"import ast, sys; ast.parse(open(sys.argv[1], 'rb').read(), sys.argv[1])\" \"{}\"",
+                target_path.display().to_string().replace('"', "\\\"")
+            );
+            let pres = execute_shell_cmd_timed(
+                &py_gate_cmd,
+                work_cwd,
+                opts.timeout_s,
+                stdio_dir,
+                &format!("m{idx}_pycompile"),
+            );
+            if !pres.spawn_failed && !matches!(pres.exit_code, 126 | 127) && pres.exit_code != 0 {
+                let stderr_s = String::from_utf8_lossy(&pres.stderr);
+                return MutantEvalEntry {
+                    index: idx,
+                    id: cand.id.clone(),
+                    operator: cand.operator,
+                    rel_path: cand.rel_path.clone(),
+                    line: cand.line,
+                    col: cand.col,
+                    original: cand.original.clone(),
+                    replacement: cand.replacement.clone(),
+                    mutated_scope_sha256,
+                    outcome: MutantOutcome::CompileError,
+                    exit_code: pres.exit_code,
+                    stdout_sha256: sha256_hex(&pres.stdout),
+                    stderr_sha256: sha256_hex(&pres.stderr),
+                    snippet: stderr_s.lines().next().unwrap_or("py_compile syntax error").chars().take(160).collect(),
+                };
+            }
+        }
+    }
+
+    // 2. Execute the REAL `subject.run` command against the mutated file.
+    let rres = execute_shell_cmd_timed(
+        run_cmd,
+        work_cwd,
+        opts.timeout_s,
+        stdio_dir,
+        &format!("m{idx}_run"),
+    );
+    let stdout_sha256 = sha256_hex(&rres.stdout);
+    let stderr_sha256 = sha256_hex(&rres.stderr);
+    let stderr_s = String::from_utf8_lossy(&rres.stderr);
+    let stdout_s = String::from_utf8_lossy(&rres.stdout);
+    let snippet: String = stderr_s
+        .lines()
+        .next()
+        .or_else(|| stdout_s.lines().next())
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect();
+
+    let outcome = if rres.spawn_failed || matches!(rres.exit_code, 126 | 127 | 9009) {
+        MutantOutcome::Unreadable
+    } else if rres.timed_out {
+        if opts.no_compile_gate {
+            MutantOutcome::Killed
+        } else {
+            MutantOutcome::Timeout
+        }
+    } else if rres.exit_code == 0 {
+        MutantOutcome::Survived
+    } else if !opts.no_compile_gate
+        && opts.build_cmd.is_none()
+        && stderr_looks_like_compile_error(&stderr_s, &stdout_s)
+    {
+        MutantOutcome::CompileError
+    } else {
+        MutantOutcome::Killed
+    };
+
+    MutantEvalEntry {
+        index: idx,
+        id: cand.id.clone(),
+        operator: cand.operator,
+        rel_path: cand.rel_path.clone(),
+        line: cand.line,
+        col: cand.col,
+        original: cand.original.clone(),
+        replacement: cand.replacement.clone(),
+        mutated_scope_sha256,
+        outcome,
+        exit_code: rres.exit_code,
+        stdout_sha256,
+        stderr_sha256,
+        snippet,
+    }
+}
+
+/// Automated clean-compiling source-mutation witnessing (`praxis observe --witness-mutate`).
+///
+/// Mutates declared `subject.scope` files using `praxis_kernel::mutate::generate_mutants_pure`,
+/// evaluates candidates in isolated per-worker worktrees (`--jobs N`, share-nothing via
+/// `std::thread::scope`) or `--in-place-restore` (`jobs = 1` with RAII `Drop`), reduces
+/// deterministically via `BTreeMap<usize, MutantEvalEntry>` (guaranteeing byte-identical witness
+/// selection between `--jobs 1` and `--jobs N`), and appends an `Outcome::Red` witness record
+/// ONLY when >= 1 clean-compiling mutant is genuinely killed by `subject.run`.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_subject_witness_mutate(
+    prog: &Program,
+    subject_id: &str,
+    situation_id: Option<&str>,
+    rev_override: Option<&str>,
+    base_dir: &Path,
+    cwd: &Path,
+    log_path: &Path,
+    opts: &MutateWitnessOptions,
+) -> Result<MutationWitnessReport, RunnerError> {
+    if prog.relations.is_empty() {
+        return Err(RunnerError::Error(
+            "proposition must precede tool: refuse to run 'observe --witness-mutate' with 0 declared relations".to_string(),
+        ));
+    }
+
+    let subj = prog
+        .subject(subject_id)
+        .ok_or_else(|| RunnerError::Error(format!("unknown subject '{subject_id}'")))?;
+
+    if let Some(sid) = situation_id {
+        if prog.situation(sid).is_none() {
+            return Err(RunnerError::Error(format!("unknown situation '{sid}'")));
+        }
+    }
+
+    let run_cmd = subj
+        .run
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RunnerError::Error(format!(
+                "subject '{}' has no executable 'run' command for --witness-mutate",
+                subj.id
+            ))
+        })?;
+
+    if subj.scope.is_empty() {
+        return Err(RunnerError::Error(format!(
+            "subject '{}' declares no 'scope' files — --witness-mutate requires declared scoped source files",
+            subj.id
+        )));
+    }
+
+    let scope_files = expand_scope_files(base_dir, &subj.scope).map_err(RunnerError::Error)?;
+    let baseline_scope_sha256 = compute_scope_sha256(&scope_files);
+
+    let artifact_sha256 = match &subj.artifact {
+        Some(art) => {
+            let bytes = fs::read(base_dir.join(art)).map_err(|e| {
+                RunnerError::Error(format!("artifact '{art}' missing/unreadable: {e}"))
+            })?;
+            sha256_hex(&bytes)
+        }
+        None => String::new(),
+    };
+
+    // Baseline check: unmodified tree MUST pass `subject.run` (Green) before mutating!
+    let base_stdio_guard = TempDirGuard(next_temp_dir("praxis_mut_base"));
+    let base_res = execute_shell_cmd_timed(run_cmd, cwd, opts.timeout_s, &base_stdio_guard.0, "baseline");
+    if base_res.spawn_failed || base_res.timed_out || base_res.exit_code != 0 {
+        return Err(RunnerError::Error(format!(
+            "witness-mutate rejected for subject '{}': baseline unmodified run did not exit 0 (exit_code={}, timed_out={})",
+            subj.id, base_res.exit_code, base_res.timed_out
+        )));
+    }
+
+    // Pure zero-I/O deterministic mutant generation.
+    let mcfg = MutateConfig {
+        operators: if opts.operators.is_empty() {
+            MutOperator::all()
+        } else {
+            opts.operators.clone()
+        },
+        arid_filter: opts.arid_filter,
+        max_mutants: opts.max_mutants.max(1),
+        max_per_line: 2,
+        seed: opts.seed,
+    };
+    let (candidates, arid_stats) = generate_mutants_pure(&scope_files, &mcfg);
+    if candidates.is_empty() {
+        return Err(RunnerError::Error(format!(
+            "witness-mutate rejected for subject '{}': 0 candidate mutants generated across {} scoped file(s)",
+            subj.id,
+            scope_files.len()
+        )));
+    }
+
+    // Precompute deterministic `mutated_scope_sha256` for every candidate in memory.
+    let mut cand_scope_hashes: Vec<String> = Vec::with_capacity(candidates.len());
+    for cand in &candidates {
+        let mut modified = scope_files.clone();
+        modified.insert(cand.rel_path.clone(), cand.mutated_bytes.clone());
+        cand_scope_hashes.push(compute_scope_sha256(&modified));
+    }
+
+    let mut reduced: BTreeMap<usize, MutantEvalEntry> = BTreeMap::new();
+
+    if opts.in_place_restore {
+        // Explicit `--in-place-restore` mode: single-threaded with RAII Drop guard per candidate.
+        let stdio_guard = TempDirGuard(next_temp_dir("praxis_mut_inplace"));
+        for (idx, cand) in candidates.iter().enumerate() {
+            let entry = evaluate_single_mutant_in_dir(
+                idx,
+                cand,
+                cand_scope_hashes[idx].clone(),
+                base_dir,
+                cwd,
+                run_cmd,
+                opts,
+                &stdio_guard.0,
+            );
+            reduced.insert(idx, entry);
+        }
+    } else {
+        // Default: Share-nothing isolated per-worker worktree copies via `std::thread::scope`.
+        let effective_jobs = opts.jobs.max(1).min(candidates.len());
+        let canon_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+        let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let (copy_root, rel_base, rel_cwd) = if canon_cwd.starts_with(&canon_base) {
+            let rc = canon_cwd
+                .strip_prefix(&canon_base)
+                .unwrap_or_else(|_| Path::new(""))
+                .to_path_buf();
+            (canon_base.clone(), PathBuf::new(), rc)
+        } else if canon_base.starts_with(&canon_cwd) {
+            let rb = canon_base
+                .strip_prefix(&canon_cwd)
+                .unwrap_or_else(|_| Path::new(""))
+                .to_path_buf();
+            (canon_cwd.clone(), rb, PathBuf::new())
+        } else {
+            (canon_base.clone(), PathBuf::new(), PathBuf::new())
+        };
+
+        let worker_results: Vec<Result<Vec<MutantEvalEntry>, String>> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(effective_jobs);
+            for wid in 0..effective_jobs {
+                let candidates_ref = &candidates;
+                let hashes_ref = &cand_scope_hashes;
+                let copy_root_ref = &copy_root;
+                let rel_base_ref = &rel_base;
+                let rel_cwd_ref = &rel_cwd;
+                handles.push(scope.spawn(move || -> Result<Vec<MutantEvalEntry>, String> {
+                    let wt_guard = TempDirGuard(next_temp_dir(&format!("praxis_mut_w{wid}")));
+                    let wt_dir = wt_guard.0.join("worktree");
+                    let stdio_dir = wt_guard.0.join("stdio");
+                    copy_worktree_iterative(copy_root_ref, &wt_dir)?;
+                    let w_base = if rel_base_ref.as_os_str().is_empty() {
+                        wt_dir.clone()
+                    } else {
+                        wt_dir.join(rel_base_ref)
+                    };
+                    let w_cwd = if rel_cwd_ref.as_os_str().is_empty() {
+                        wt_dir.clone()
+                    } else {
+                        wt_dir.join(rel_cwd_ref)
+                    };
+                    let mut local = Vec::new();
+                    for idx in (wid..candidates_ref.len()).step_by(effective_jobs) {
+                        let entry = evaluate_single_mutant_in_dir(
+                            idx,
+                            &candidates_ref[idx],
+                            hashes_ref[idx].clone(),
+                            &w_base,
+                            &w_cwd,
+                            run_cmd,
+                            opts,
+                            &stdio_dir,
+                        );
+                        local.push(entry);
+                    }
+                    Ok(local)
+                }));
+            }
+            let mut all = Vec::with_capacity(handles.len());
+            for h in handles {
+                match h.join() {
+                    Ok(res) => all.push(res),
+                    Err(_) => all.push(Err("mutation worker thread panicked".to_string())),
+                }
+            }
+            all
+        });
+
+        for wres in worker_results {
+            let entries = wres.map_err(RunnerError::Error)?;
+            for e in entries {
+                reduced.insert(e.index, e);
+            }
+        }
+    }
+
+    // Deterministic `BTreeMap` reduction (guarantees `--jobs 1` == `--jobs N`).
+    let evaluations: Vec<MutantEvalEntry> = reduced.into_values().collect();
+    let tested = evaluations.len();
+    let killed = evaluations
+        .iter()
+        .filter(|e| e.outcome == MutantOutcome::Killed)
+        .count();
+    let survived = evaluations
+        .iter()
+        .filter(|e| e.outcome == MutantOutcome::Survived)
+        .count();
+    let compile_errors = evaluations
+        .iter()
+        .filter(|e| e.outcome == MutantOutcome::CompileError)
+        .count();
+    let timeouts = evaluations
+        .iter()
+        .filter(|e| e.outcome == MutantOutcome::Timeout)
+        .count();
+
+    let Some(first_kill) = evaluations
+        .iter()
+        .find(|e| e.outcome == MutantOutcome::Killed)
+    else {
+        return Err(RunnerError::Error(format!(
+            "witness-mutate rejected for subject '{}': 0/{} clean-compiling mutants killed (survived={}, compile_err={}, timeout={}) — vacuous or insensitive test suite cannot witness seen_red",
+            subj.id, tested, survived, compile_errors, timeouts
+        )));
+    };
+
+    let mut existing = if log_path.exists() {
+        read_and_verify_log(log_path)?
+    } else {
+        Vec::new()
+    };
+    let seq = existing.len();
+    let prev_hash = existing
+        .last()
+        .map(|r| r.record_hash.clone())
+        .unwrap_or_else(|| GENESIS_HASH.to_string());
+
+    let rev = rev_override
+        .map(|s| s.to_string())
+        .or_else(|| {
+            situation_id
+                .and_then(|sid| prog.situation(sid))
+                .and_then(|s| s.rev.clone())
+        })
+        .unwrap_or_else(|| detect_git_rev(cwd));
+
+    let timestamp_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mw = MutationWitnessMeta {
+        engine: "praxis-mut-v1".to_string(),
+        operator: first_kill.operator.as_str().to_string(),
+        target_file: first_kill.rel_path.clone(),
+        line: first_kill.line,
+        mutated_scope_sha256: first_kill.mutated_scope_sha256.clone(),
+        tested,
+        killed,
+        survived,
+        compile_errors,
+        timeouts,
+    };
+
+    let note = format!(
+        "witness-mutate: {} {} at {}:{} ({} -> {}), {}/{} killed (survived={}, compile_err={}, timeout={})",
+        mw.engine,
+        mw.operator,
+        mw.target_file,
+        mw.line,
+        first_kill.original,
+        first_kill.replacement,
+        mw.killed,
+        mw.tested,
+        mw.survived,
+        mw.compile_errors,
+        mw.timeouts
+    );
+
+    let mut rec = ObservationRecord {
+        seq,
+        timestamp_s,
+        subject_id: subj.id.clone(),
+        subject_kind: subj.kind.as_str().to_string(),
+        instrument: subj
+            .instrument
+            .clone()
+            .unwrap_or_else(|| "shell".to_string()),
+        situation_id: situation_id.unwrap_or("").to_string(),
+        rev,
+        command_sha256: sha256_hex(run_cmd.as_bytes()),
+        artifact_sha256,
+        scope_sha256: baseline_scope_sha256,
+        kernel_build_id: PRAXIS_KERNEL_BUILD_ID.to_string(),
+        mutation_witness: Some(mw),
+        exit_code: first_kill.exit_code,
+        outcome: Outcome::Red,
+        stdout_sha256: first_kill.stdout_sha256.clone(),
+        stderr_sha256: first_kill.stderr_sha256.clone(),
+        prev_hash,
+        record_hash: String::new(),
+        note,
+    };
+    rec.record_hash = compute_record_hash(&rec);
+
+    existing.push(rec.clone());
+    write_obs_log_atomic(log_path, &existing)?;
+
+    Ok(MutationWitnessReport {
+        record: rec,
+        arid_stats,
+        evaluations,
+    })
 }
 
 /// Verify tamper-evident JSONL observation log chain and check against current `.px` spec.
@@ -442,8 +1382,9 @@ pub fn replay_log(
             .as_deref()
             .map(|h| h == r.command_sha256)
             .unwrap_or(false);
-        let is_adhoc_witness =
-            cur_probe_fail_hash.is_none() && r.outcome == Outcome::Red && r.note.starts_with("witness-fail:");
+        let is_adhoc_witness = cur_probe_fail_hash.is_none()
+            && r.outcome == Outcome::Red
+            && r.note.starts_with("witness-fail:");
         let command_matches_spec =
             cur_cmd_hash == r.command_sha256 || is_probe_fail_rec || is_adhoc_witness;
 
@@ -455,36 +1396,112 @@ pub fn replay_log(
         };
         let artifact_matches_spec = cur_art_hash == r.artifact_sha256;
 
-        let cur_scope_hash = if subj.scope.is_empty() {
-            String::new()
+        let cur_scope_files = if subj.scope.is_empty() {
+            BTreeMap::new()
         } else {
-            expand_scope_files(base_dir, &subj.scope)
-                .map(|f| compute_scope_sha256(&f))
-                .unwrap_or_default()
+            expand_scope_files(base_dir, &subj.scope).unwrap_or_default()
         };
-        let scope_matches_spec = cur_scope_hash == r.scope_sha256
-            || (r.outcome == Outcome::Red
-                && cur_cmd_hash == r.command_sha256
-                && !subj.scope.is_empty());
+        let cur_scope_hash = compute_scope_sha256(&cur_scope_files);
+
+        let scope_matches_spec = if r.mutation_witness.is_some() {
+            !cur_scope_hash.is_empty() && cur_scope_hash == r.scope_sha256
+        } else {
+            cur_scope_hash == r.scope_sha256
+                || (r.outcome == Outcome::Red
+                    && cur_cmd_hash == r.command_sha256
+                    && !subj.scope.is_empty())
+        };
 
         let (replayed_outcome, outcome_matches) = if exec_verify {
-            let cmd = if is_probe_fail_rec {
-                subj.probe_fail.as_deref().unwrap_or("")
+            if let Some(mw) = &r.mutation_witness {
+                // Re-apply the recorded mutant in an isolated temp worktree and verify `subj.run` kills it.
+                let mut replayed = Outcome::Unreadable;
+                if let Some(op) = MutOperator::parse(&mw.operator) {
+                    let mcfg = MutateConfig {
+                        operators: vec![op],
+                        arid_filter: false,
+                        max_mutants: 0,
+                        max_per_line: 16,
+                        seed: 0,
+                    };
+                    let (cands, _) = generate_mutants_pure(&cur_scope_files, &mcfg);
+                    if let Some(cand) = cands.into_iter().find(|c| {
+                        if c.rel_path != mw.target_file || c.line != mw.line {
+                            return false;
+                        }
+                        let mut m = cur_scope_files.clone();
+                        m.insert(c.rel_path.clone(), c.mutated_bytes.clone());
+                        compute_scope_sha256(&m) == mw.mutated_scope_sha256
+                    }) {
+                        let wt_guard = TempDirGuard(next_temp_dir("praxis_replay_mut"));
+                        let wt_dir = wt_guard.0.join("worktree");
+                        let stdio_dir = wt_guard.0.join("stdio");
+                        let canon_base =
+                            fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+                        let canon_cwd =
+                            fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+                        let copy_root = if canon_cwd.starts_with(&canon_base) {
+                            canon_base.clone()
+                        } else {
+                            canon_cwd.clone()
+                        };
+                        if copy_worktree_iterative(&copy_root, &wt_dir).is_ok() {
+                            let w_base = if canon_base.starts_with(&copy_root) {
+                                wt_dir.join(
+                                    canon_base
+                                        .strip_prefix(&copy_root)
+                                        .unwrap_or_else(|_| Path::new("")),
+                                )
+                            } else {
+                                wt_dir.clone()
+                            };
+                            let w_cwd = if canon_cwd.starts_with(&copy_root) {
+                                wt_dir.join(
+                                    canon_cwd
+                                        .strip_prefix(&copy_root)
+                                        .unwrap_or_else(|_| Path::new("")),
+                                )
+                            } else {
+                                wt_dir.clone()
+                            };
+                            let entry = evaluate_single_mutant_in_dir(
+                                0,
+                                &cand,
+                                mw.mutated_scope_sha256.clone(),
+                                &w_base,
+                                &w_cwd,
+                                subj.run.as_deref().unwrap_or(""),
+                                &MutateWitnessOptions::default(),
+                                &stdio_dir,
+                            );
+                            replayed = match entry.outcome {
+                                MutantOutcome::Killed => Outcome::Red,
+                                MutantOutcome::Survived => Outcome::Green,
+                                _ => Outcome::Unreadable,
+                            };
+                        }
+                    }
+                }
+                (Some(replayed), Some(replayed == r.outcome))
             } else {
-                subj.run.as_deref().unwrap_or("")
-            };
-            let (_, out, _, _, _) = if cmd.trim().is_empty() {
-                (
-                    -1,
-                    Outcome::Unreadable,
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                )
-            } else {
-                execute_shell_cmd(cmd, cwd)
-            };
-            (Some(out), Some(out == r.outcome))
+                let cmd = if is_probe_fail_rec {
+                    subj.probe_fail.as_deref().unwrap_or("")
+                } else {
+                    subj.run.as_deref().unwrap_or("")
+                };
+                let (_, out, _, _, _) = if cmd.trim().is_empty() {
+                    (
+                        -1,
+                        Outcome::Unreadable,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    )
+                } else {
+                    execute_shell_cmd(cmd, cwd)
+                };
+                (Some(out), Some(out == r.outcome))
+            }
         } else {
             (None, None)
         };

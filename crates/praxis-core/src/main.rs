@@ -7,6 +7,8 @@
 //! `.obs.jsonl` hash chains + live `command_sha256` / `artifact_sha256` freshness,
 //! runs `praxis-kernel` verification, and emits deterministic `.verdict.axioms`.
 
+mod ref_oracle;
+
 use praxis_kernel::obs::parse_and_verify_obs_jsonl;
 use praxis_kernel::pin::{
     compute_pins_pure, compute_spec_pins_pure, parse_pins, verify_pins, ArtifactMap, PinDrift,
@@ -14,6 +16,8 @@ use praxis_kernel::pin::{
 };
 use praxis_kernel::praxis::{verify_praxis_pure, VerifyOptions};
 use praxis_kernel::trust::{format_verdict_axioms, verdict_axioms_to_json};
+use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
+use ref_oracle::{cross_check, EXIT_ORACLE_DISAGREEMENT};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -23,22 +27,32 @@ use std::process::{Command, ExitCode};
 enum CoreErr {
     Error(String),
     Tamper(String),
+    OracleDisagreement(String),
 }
 
 fn usage() -> &'static str {
     "praxis-core 0.5.0 — independent minimal re-checker (TCB = praxis-kernel only)\n\n\
      Usage:\n\
-       praxis-core <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--allow-spec-edit] [--out-axioms <file>] [--json]\n\n\
+       praxis-core <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--cross-check] [--allow-spec-edit] [--out-axioms <file>] [--json]\n\
+       praxis-core --version\n\n\
      Exit codes:\n\
        0  kernel_checked=true (check verdict.axioms / `clean` for TrustedAdmission status)\n\
        1  Parse, I/O, or kernel hard violation\n\
-       3  Tamper detected (pin drift, git-base spec drift, or .obs.jsonl hash-chain corruption)\n"
+       3  Tamper detected (pin drift, git-base spec drift, or .obs.jsonl hash-chain corruption)\n\
+       4  Cross-check soundness disagreement between praxis-kernel and independent ref_oracle\n"
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!(
+            "praxis-core 0.5.0 (kernel_build_id: {})",
+            PRAXIS_KERNEL_BUILD_ID
+        );
         return ExitCode::SUCCESS;
     }
     match run(&args) {
@@ -49,6 +63,10 @@ fn main() -> ExitCode {
         Err(CoreErr::Tamper(msg)) => {
             eprintln!("praxis-core tamper: {msg}");
             ExitCode::from(EXIT_SPEC_TAMPER)
+        }
+        Err(CoreErr::OracleDisagreement(msg)) => {
+            eprintln!("praxis-core cross-check disagreement: {msg}");
+            ExitCode::from(EXIT_ORACLE_DISAGREEMENT)
         }
         Err(CoreErr::Error(msg)) => {
             eprintln!("praxis-core error: {msg}");
@@ -387,6 +405,8 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
     let mut out_axioms: Option<PathBuf> = None;
     let mut require_obs_log = false;
     let mut require_seen_red = false;
+    let mut require_mutation_witness = false;
+    let mut do_cross_check = false;
     let mut allow_spec_edit = false;
     let mut as_json = false;
 
@@ -423,6 +443,8 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
             }
             "--require-obs-log" => require_obs_log = true,
             "--require-seen-red" => require_seen_red = true,
+            "--require-mutation-witness" => require_mutation_witness = true,
+            "--cross-check" => do_cross_check = true,
             "--allow-spec-edit" => allow_spec_edit = true,
             "--json" => as_json = true,
             other => return Err(CoreErr::Error(format!("unknown flag '{other}'"))),
@@ -519,6 +541,7 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
         obs_log,
         require_obs_log,
         require_seen_red,
+        require_mutation_witness,
         allow_spec_edit,
         git_anchor_bypass,
         pin_status,
@@ -527,6 +550,17 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
     };
 
     let report = verify_praxis_pure(&prog, &hist, &opts);
+    if do_cross_check {
+        let diffs = cross_check(&prog, &hist, &opts, &report);
+        if !diffs.is_empty() {
+            let lines: Vec<String> = diffs.iter().map(|d| format!("  - {d}")).collect();
+            return Err(CoreErr::OracleDisagreement(format!(
+                "{} soundness disagreement(s) between praxis-kernel and ref_oracle:\n{}",
+                lines.len(),
+                lines.join("\n")
+            )));
+        }
+    }
     let va = report.to_verdict_axioms();
     let va_text = format_verdict_axioms(&va);
 

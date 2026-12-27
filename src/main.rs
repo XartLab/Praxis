@@ -5,6 +5,7 @@ use praxis::eval::{eval_all, eval_use, sensitivity, CommitStatus, EvalStatus, Us
 use praxis::history::{NodeStatus, ResolvedHistory};
 use praxis::inquire::{inquire_adaptive, inquire_batch, BatchOutcome, PlanNode, Strategy};
 use praxis::ir::{escape_str, Value};
+use praxis::mutate::MutOperator;
 use praxis::pin::{
     compute_pins, compute_spec_pins_pure, read_pins_file, verify_pins, write_pins_file, PinDrift,
     EXIT_SPEC_TAMPER,
@@ -15,10 +16,12 @@ use praxis::praxis::{
 };
 use praxis::render::{render_handback, render_handback_verified};
 use praxis::runner::{
-    observe_subject, observe_subject_witness_fail, read_and_verify_log, record_to_json, replay_log,
-    RunnerError,
+    observe_all_in_part, observe_subject, observe_subject_witness_fail,
+    observe_subject_witness_mutate, read_and_verify_log, record_to_json, replay_log,
+    InPartSummary, MutateWitnessOptions, RunnerError,
 };
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
+use praxis::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -37,16 +40,18 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, seen_red gate, BFS taint, semantic diff, handback Net)\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated mutation witness, BFS taint, semantic diff, round-trip handback Net)\n\n\
      Usage:\n\
-       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
-       praxis handback <file.px> [--full] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
-       praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
+       praxis --version\n\
+       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
+       praxis handback <file.px> [--full] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
+       praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
        praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--json]\n\
        praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis pin <file.px> [--pins <file.pins>]\n\
-       praxis observe <file.px> --subject <id> [--witness-fail [--fail-cmd <cmd>]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --subject <id> [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --all [--in-part] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
        praxis replay <file.px> --log <file.jsonl> [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
        praxis eval <file.px> [--use <name>] [--json]\n\
        praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--json]\n\
@@ -62,6 +67,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print!("{}", usage_text());
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!(
+            "praxis 0.5.0 (kernel_build_id: {})",
+            PRAXIS_KERNEL_BUILD_ID
+        );
         return ExitCode::SUCCESS;
     }
     match run(&args) {
@@ -470,7 +482,12 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut strict_jargon = false;
     let mut require_obs_log = false;
     let mut require_seen_red = false;
+    let mut require_mutation_witness = false;
     let mut witness_fail = false;
+    let mut witness_mutate = false;
+    let mut observe_all = false;
+    let mut in_part = false;
+    let mut mut_opts = MutateWitnessOptions::default();
     let mut fail_cmd_opt: Option<String> = None;
     let mut git_base_opt: Option<String> = None;
     let mut target_file_opt: Option<String> = None;
@@ -548,6 +565,77 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         .clone(),
                 );
             }
+            "--max-mutants" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--max-mutants requires a positive integer".to_string()))?;
+                mut_opts.max_mutants = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --max-mutants '{v}'")))?;
+            }
+            "--seed" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--seed requires an unsigned integer".to_string()))?;
+                mut_opts.seed = v
+                    .parse::<u64>()
+                    .map_err(|_| CliErr::Error(format!("invalid --seed '{v}'")))?;
+            }
+            "--jobs" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--jobs requires a positive integer".to_string()))?;
+                mut_opts.jobs = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| CliErr::Error(format!("invalid --jobs '{v}' (must be >= 1)")))?;
+            }
+            "--mutant-timeout" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--mutant-timeout requires seconds (>= 1)".to_string()))?;
+                mut_opts.timeout_s = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| CliErr::Error(format!("invalid --mutant-timeout '{v}'")))?;
+            }
+            "--build-cmd" => {
+                i += 1;
+                mut_opts.build_cmd = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--build-cmd requires a shell command".to_string()))?
+                        .clone(),
+                );
+            }
+            "--ops" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--ops requires comma-separated ROR,LCR,AOR,BCR,CBR".to_string()))?;
+                let mut ops = Vec::new();
+                for part in raw.split(',') {
+                    if part.trim().is_empty() {
+                        continue;
+                    }
+                    let op = MutOperator::parse(part).ok_or_else(|| {
+                        CliErr::Error(format!(
+                            "unknown mutation operator '{}' (expected ROR,LCR,AOR,BCR,CBR)",
+                            part.trim()
+                        ))
+                    })?;
+                    ops.push(op);
+                }
+                if ops.is_empty() {
+                    return Err(CliErr::Error("--ops must list at least one operator".to_string()));
+                }
+                mut_opts.operators = ops;
+            }
             "--verdict-axioms" => {
                 i += 1;
                 verdict_axioms_out = Some(PathBuf::from(
@@ -599,7 +687,14 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             "--strict-jargon" => strict_jargon = true,
             "--require-obs-log" => require_obs_log = true,
             "--require-seen-red" => require_seen_red = true,
+            "--require-mutation-witness" => require_mutation_witness = true,
             "--witness-fail" => witness_fail = true,
+            "--witness-mutate" => witness_mutate = true,
+            "--in-place-restore" => mut_opts.in_place_restore = true,
+            "--no-arid" => mut_opts.arid_filter = false,
+            "--no-compile-gate" => mut_opts.no_compile_gate = true,
+            "--all" => observe_all = true,
+            "--in-part" => in_part = true,
             "--exec" => exec_verify = true,
             other => return Err(CliErr::Error(format!("unknown flag '{other}'"))),
         }
@@ -618,6 +713,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             obs_log,
             require_obs_log,
             require_seen_red,
+            require_mutation_witness,
             allow_spec_edit,
             git_anchor_bypass,
             pin_status,
@@ -807,11 +903,138 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 pins_override.as_deref(),
                 allow_spec_edit,
             )?;
-            let subj_id = subject_opt
-                .as_deref()
-                .ok_or_else(|| CliErr::Error("observe requires --subject <id>".to_string()))?;
+            if witness_fail && witness_mutate {
+                return Err(CliErr::Error(
+                    "--witness-fail and --witness-mutate are mutually exclusive".to_string(),
+                ));
+            }
             let cwd = cwd_opt.as_deref().unwrap_or(base_dir);
             let log_path = log_opt.unwrap_or_else(|| default_log_path(px_path));
+
+            if observe_all {
+                let summary: InPartSummary = observe_all_in_part(
+                    &prog,
+                    rev_opt.as_deref(),
+                    base_dir,
+                    cwd,
+                    &log_path,
+                )
+                .map_err(|e| match e {
+                    RunnerError::Tamper(s) => CliErr::Tamper(s),
+                    RunnerError::Error(s) => CliErr::Error(s),
+                })?;
+                if as_json {
+                    let items_j: Vec<String> = summary
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "{{\"subject_id\":\"{}\",\"ok\":{},\"outcome\":{},\"record_hash\":{},\"error\":{}}}",
+                                escape_str(&e.subject_id),
+                                e.ok,
+                                match e.outcome {
+                                    Some(o) => format!("\"{}\"", o.as_str()),
+                                    None => "null".to_string(),
+                                },
+                                match &e.record_hash {
+                                    Some(h) => format!("\"{}\"", escape_str(h)),
+                                    None => "null".to_string(),
+                                },
+                                match &e.error {
+                                    Some(err) => format!("\"{}\"", escape_str(err)),
+                                    None => "null".to_string(),
+                                }
+                            )
+                        })
+                        .collect();
+                    let out_json = format!(
+                        "{{\"mode\":\"{}\",\"total\":{},\"green\":{},\"red\":{},\"unreadable_or_error\":{},\"entries\":[{}]}}",
+                        if in_part { "in-part" } else { "all" },
+                        summary.total,
+                        summary.green,
+                        summary.red,
+                        summary.unreadable_or_error,
+                        items_j.join(",")
+                    );
+                    if !in_part && (summary.red > 0 || summary.unreadable_or_error > 0) {
+                        return Err(CliErr::Error(out_json));
+                    }
+                    return Ok(out_json);
+                }
+                let mut lines = vec![format!(
+                    "OBSERVE_ALL ({}): total={} green={} red={} unreadable_or_error={} log={}",
+                    if in_part { "in-part" } else { "strict" },
+                    summary.total,
+                    summary.green,
+                    summary.red,
+                    summary.unreadable_or_error,
+                    log_path.display()
+                )];
+                for e in &summary.entries {
+                    let status = match (e.outcome, &e.error) {
+                        (Some(o), _) => format!(
+                            "{} hash={}..",
+                            o.as_str(),
+                            e.record_hash
+                                .as_deref()
+                                .map(|h| &h[..h.len().min(12)])
+                                .unwrap_or("")
+                        ),
+                        (None, Some(err)) => format!("ERROR ({err})"),
+                        (None, None) => "ERROR".to_string(),
+                    };
+                    lines.push(format!("  - {}: {}", e.subject_id, status));
+                }
+                let out_txt = lines.join("\n");
+                if !in_part && (summary.red > 0 || summary.unreadable_or_error > 0) {
+                    return Err(CliErr::Error(out_txt));
+                }
+                return Ok(out_txt);
+            }
+
+            let subj_id = subject_opt.as_deref().ok_or_else(|| {
+                CliErr::Error("observe requires --subject <id> or --all".to_string())
+            })?;
+
+            if witness_mutate {
+                let mrep = observe_subject_witness_mutate(
+                    &prog,
+                    subj_id,
+                    situation_opt.as_deref(),
+                    rev_opt.as_deref(),
+                    base_dir,
+                    cwd,
+                    &log_path,
+                    &mut_opts,
+                )
+                .map_err(|e| match e {
+                    RunnerError::Tamper(s) => CliErr::Tamper(s),
+                    RunnerError::Error(s) => CliErr::Error(s),
+                })?;
+                if as_json {
+                    return Ok(record_to_json(&mrep.record));
+                }
+                let mw = mrep.record.mutation_witness.as_ref();
+                return Ok(format!(
+                    "WITNESS_MUTATE seq={} subject={} outcome={} exit_code={} rev={} hash={}.. op={} target={}:{} killed={}/{} survived={} compile_err={} timeout={} log={}",
+                    mrep.record.seq,
+                    mrep.record.subject_id,
+                    mrep.record.outcome.as_str(),
+                    mrep.record.exit_code,
+                    mrep.record.rev,
+                    &mrep.record.record_hash[..12],
+                    mw.map(|m| m.operator.as_str()).unwrap_or(""),
+                    mw.map(|m| m.target_file.as_str()).unwrap_or(""),
+                    mw.map(|m| m.line).unwrap_or(0),
+                    mw.map(|m| m.killed).unwrap_or(0),
+                    mw.map(|m| m.tested).unwrap_or(0),
+                    mw.map(|m| m.survived).unwrap_or(0),
+                    mw.map(|m| m.compile_errors).unwrap_or(0),
+                    mw.map(|m| m.timeouts).unwrap_or(0),
+                    log_path.display()
+                ));
+            }
+
             let rec = if witness_fail {
                 observe_subject_witness_fail(
                     &prog,

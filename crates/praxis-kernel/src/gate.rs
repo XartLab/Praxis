@@ -64,6 +64,7 @@ pub fn admit_program<'a>(
     let rel_ids: BTreeSet<&str> = prog.relations.iter().map(|r| r.id.as_str()).collect();
     let mut reverse_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut forward_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cycle_nodes: BTreeSet<String> = BTreeSet::new();
 
     for r in &prog.relations {
         forward_edges.entry(r.id.clone()).or_default();
@@ -71,6 +72,7 @@ pub fn admit_program<'a>(
         for dep in &r.depends {
             if dep == &r.id {
                 let cycle = vec![r.id.clone(), r.id.clone()];
+                cycle_nodes.insert(r.id.clone());
                 report.dependency_cycles.push(cycle);
                 report.errors.push(GateError {
                     code: "E_DEPENDENCY_CYCLE",
@@ -107,7 +109,6 @@ pub fn admit_program<'a>(
     let mut color: BTreeMap<String, u8> = BTreeMap::new();
     let mut path: Vec<String> = Vec::new();
     let mut frames: Vec<(String, usize)> = Vec::new();
-    let mut cycle_nodes: BTreeSet<String> = BTreeSet::new();
 
     for r in &prog.relations {
         if color.get(&r.id).copied().unwrap_or(0) != 0 {

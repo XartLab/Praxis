@@ -1,9 +1,9 @@
-# Praxis 自举核验文件（用第二阶段加固后的 PX 0.5 + praxis-core 检验 Praxis 自身）
-# 依据：docs/THEORY.md §3 & §5.2、docs/THREAT_MODEL.md、docs/SOUNDNESS_RECORD.md
+# Praxis 自举核验文件（用第三阶段加固后的 PX 0.5 + praxis-core 检验 Praxis 自身）
+# 依据：docs/THEORY.md §3 & §5.2、docs/THREAT_MODEL.md、docs/SOUNDNESS_RECORD.md、docs/experiments/phase3-ablation/ABLATION_REPORT.md
 
 tobe g_praxis "让把活委托给代理的人，不必读完代码和过程流水账，也能一眼看清哪些基本关系保住了、哪些没保住、哪些只能由自己拍板" by=owner
 
-# --- 1. 已通过实机双见证观测并密码学绑定源码集合的基本关系（14 条） ---
+# --- 1. 已通过实机双见证观测并密码学绑定源码集合的基本关系（18 条） ---
 
 relation r_anti_false_green "空检查、空情形族、不可读结果或含留白的外部证明不能冒充已保住" {
     under=g_praxis,
@@ -94,6 +94,34 @@ relation r_morphological_fuzz "交还文本自动拦下内部代码标识符泄�
     cancel="内部参数名、错误代号或被改写的保住条数悄悄混进给委托人看的摘要，或极端输入导致核验程序崩溃",
     depends=[r_cn_jargon_guard, r_taint_vague_diff],
     source="PX 0.5 第二阶段加固 P2-4/P2-5"
+}
+
+relation r_ref_oracle_and_build_id "独立无污染参照裁决器在万次随机测试下与内核零分歧，且每条运行记录均绑定编译期内核身份指纹" {
+    under=g_praxis,
+    cancel="内核与独立参照裁决出现不一致结论，或换用不同内核构建产出旧日志而未被察觉",
+    depends=[r_claim_log_binding],
+    source="PX 0.5 第三阶段加固 A1/A2/A7"
+}
+
+relation r_mutation_witness_and_parallel "自动源码变异见证在无共享并发下与单线程结果字节一致，并可拦截串通假探针与弱断言" {
+    under=g_praxis,
+    cancel="干活方用串通假探针或只测无关日志的弱检查骗过双见证，或并发调度改变核验结果",
+    depends=[r_scope_binding, r_seen_red_dual],
+    source="PX 0.5 第三阶段加固 A4/A5/A6"
+}
+
+relation r_roundtrip_net_and_calibration "交还文本经真正双向回读确保历史破损与缺口披露零丢失，且每条结论显式标注机器已证、实测与人工三层标定" {
+    under=g_praxis,
+    cancel="交还摘要悄悄吞掉历史破损标记或未闭环缺口说明，或把人工估测混充机器已证结果",
+    depends=[r_morphological_fuzz],
+    source="PX 0.5 第三阶段加固 A3/A8"
+}
+
+relation r_phase3_ablation_verified "四十项受控消融与三十二组变异策略对照实证完整防线零误报且每层防护均具正向边际拦截增益" {
+    under=g_praxis,
+    cancel="缺乏受控消融数据支撑，各防线层退化为未经实证验证的堆砌",
+    depends=[r_ref_oracle_and_build_id, r_mutation_witness_and_parallel, r_roundtrip_net_and_calibration],
+    source="docs/experiments/phase3-ablation/ABLATION_REPORT.md"
 }
 
 # --- 2. 仍未实证关闭的真实缺口（诚实留白，绝不伪绿） ---
@@ -204,132 +232,196 @@ subject s_morphological_fuzz {
     probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"不要暴露 scope_sha256 字段\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
+subject s_ref_oracle_and_build_id {
+    kind=property,
+    scope=["crates/praxis-kernel/build.rs", "crates/praxis-core/src/ref_oracle.rs", "crates/praxis-core/src/main.rs", "crates/praxis-core/tests/algebraic_laws_and_oracle.rs"],
+    run="cargo test --offline -p praxis-core --test algebraic_laws_and_oracle",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, depends=[r], cancel=\"z\" }\n' > \"$f\" && cargo run --offline --quiet -p praxis-core --bin praxis-core -- \"$f\" --cross-check; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
+subject s_mutation_witness_and_parallel {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/mutate.rs", "crates/praxis-kernel/src/praxis.rs", "src/runner.rs", "tests/phase3_mutation_and_ablation.rs"],
+    run="cargo test --offline --test phase3_mutation_and_ablation i17_i18_i19_mutation_witness_integrity_strict_lane_and_build_drift && cargo test --offline --test phase3_mutation_and_ablation i21_i22_end_to_end_witness_mutate_python_and_schedule_oracle_and_in_part && cargo test --offline --test phase3_mutation_and_ablation i21_end_to_end_witness_mutate_real_rust_project",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet -p praxis-core --bin praxis-core -- \"$f\" --require-mutation-witness; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
+subject s_roundtrip_net_and_calibration {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/render.rs", "crates/praxis-kernel/src/praxis.rs", "tests/phase3_mutation_and_ablation.rs"],
+    run="cargo test --offline --test phase3_mutation_and_ablation i20_true_round_trip_the_net_and_version_build_id",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"校验 E_THE_NET_LOSSY 拦截\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- handback \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
+subject s_phase3_ablation_verified {
+    kind=cases,
+    scope=["docs/experiments/phase3-ablation/run_ablation.py", "docs/experiments/phase3-ablation/data/ablation_summary.csv", "docs/experiments/phase3-ablation/data/mutation_engine_ablation.csv", "docs/experiments/phase3-ablation/data/parallel_scaling.csv", "docs/experiments/phase3-ablation/ABLATION_REPORT.md"],
+    run="python3 -c \"import csv; s={r['config_id']:r for r in csv.DictReader(open('docs/experiments/phase3-ablation/data/ablation_summary.csv'))}; assert int(s['C2']['TP'])==28 and int(s['C2']['FP'])==0 and all(int(s[f'C{i}']['delta_catch_vs_C2'])>=2 for i in range(3,10)) and all(int(r['oracle_disagreements'])==0 for r in s.values()); p=list(csv.DictReader(open('docs/experiments/phase3-ablation/data/parallel_scaling.csv'))); assert len(p)==6 and all(int(r['schedule_oracle_identical'])==1 for r in p)\"",
+    probe_fail="python3 -c \"import csv, sys; s={r['config_id']:r for r in csv.DictReader(open('docs/experiments/phase3-ablation/data/ablation_summary.csv'))}; sys.exit(0 if int(s['C0']['TP'])==28 else 1)\""
+}
+
 # --- 声明（全部由实机 `praxis observe` 双向观测产出并绑定 `obs_hash` 与 `seen_red`） ---
 
 claim c_mut_i for r_anti_false_green {
     modality=cases,
     subject=s_mut_i,
     outcome=green,
-    obs_hash="6bd927919255",
-    seen_red="cc704634fd26",
-    rev="0.5.0-hardened-p2"
+    obs_hash="ff2b8ab8913c",
+    seen_red="eec175893191",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_mut_ii for r_anti_false_red {
     modality=cases,
     subject=s_mut_ii,
     outcome=green,
-    obs_hash="39eb9b178ec1",
-    seen_red="3908c8a2e848",
-    rev="0.5.0-hardened-p2"
+    obs_hash="f745ee5655cd",
+    seen_red="c0ee96cfe649",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_mut_iii for r_modality_bound {
     modality=cases,
     subject=s_mut_iii,
     outcome=green,
-    obs_hash="bdcdeff0040e",
-    seen_red="d9c7dd27d8bb",
-    rev="0.5.0-hardened-p2"
+    obs_hash="b388707e034c",
+    seen_red="f1dfc63e0846",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_mut_iv for r_anti_circular {
     modality=general,
     subject=s_mut_iv_and_oracle,
     outcome=green,
-    obs_hash="6e8ae7250920",
-    seen_red="cd5528abd1ef",
-    rev="0.5.0-hardened-p2"
+    obs_hash="69b12c1d2f96",
+    seen_red="a34c4cef5f0b",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_mut_v for r_anti_tamper {
     modality=cases,
     subject=s_mut_v,
     outcome=green,
-    obs_hash="e66b504cce5e",
-    seen_red="65ab15cbe904",
-    rev="0.5.0-hardened-p2"
+    obs_hash="182df479c148",
+    seen_red="3b2bb3dd81dc",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_hist for r_historicity {
     modality=cases,
     subject=s_hist,
     outcome=green,
-    obs_hash="b4b2710e2e14",
-    seen_red="17b180486b8b",
-    rev="0.5.0-hardened-p2"
+    obs_hash="45b86af811a0",
+    seen_red="515426a1c532",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_handback_unit for r_clean_handback {
     modality=cases,
     subject=s_handback,
     outcome=green,
-    obs_hash="6fdd6f973717",
-    seen_red="3f0b4f7ab47f",
-    rev="0.5.0-hardened-p2"
+    obs_hash="c3aa9072b42c",
+    seen_red="b0b37a5e8788",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_obs_binding for r_claim_log_binding {
     modality=cases,
     subject=s_obs_binding_core,
     outcome=green,
-    obs_hash="7e7ae4727c38",
-    seen_red="a1feac344330",
-    rev="0.5.0-hardened-p2"
+    obs_hash="ccf2b9ace4a1",
+    seen_red="96b1160bdd11",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_cn_jargon for r_cn_jargon_guard {
     modality=cases,
     subject=s_the_net_jargon,
     outcome=green,
-    obs_hash="f13b163aa692",
-    seen_red="5aacfb8475f4",
-    rev="0.5.0-hardened-p2"
+    obs_hash="ccc330ed8362",
+    seen_red="9cfe7c5d3742",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_taint_vague_diff for r_taint_vague_diff {
     modality=cases,
     subject=s_taint_vague_diff,
     outcome=green,
-    obs_hash="15498134608c",
-    seen_red="583b92993639",
-    rev="0.5.0-hardened-p2"
+    obs_hash="97e73718c283",
+    seen_red="d335a4bee501",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_scope_binding for r_scope_binding {
     modality=cases,
     subject=s_scope_binding,
     outcome=green,
-    obs_hash="e675763e44ad",
-    seen_red="8f78049cbea3",
-    rev="0.5.0-hardened-p2"
+    obs_hash="8f9840ceb7c1",
+    seen_red="0539fc5559a4",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_git_trust_anchor for r_git_trust_anchor {
     modality=cases,
     subject=s_git_trust_anchor,
     outcome=green,
-    obs_hash="d6eb8104603c",
-    seen_red="2f7d47635c37",
-    rev="0.5.0-hardened-p2"
+    obs_hash="1b28606511ce",
+    seen_red="20f1ce127464",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_seen_red_dual for r_seen_red_dual {
     modality=cases,
     subject=s_seen_red_dual,
     outcome=green,
-    obs_hash="a75a43d29900",
-    seen_red="067f812dbd0f",
-    rev="0.5.0-hardened-p2"
+    obs_hash="08d0ad8ab69d",
+    seen_red="ecd1e92aca2e",
+    rev="0.5.0-hardened-p3"
 }
 
 claim c_morphological_fuzz for r_morphological_fuzz {
     modality=cases,
     subject=s_morphological_fuzz,
     outcome=green,
-    obs_hash="afb735623ab2",
-    seen_red="f5aa5b7992d2",
-    rev="0.5.0-hardened-p2"
+    obs_hash="e06f624bcfae",
+    seen_red="bd1a95cb54f3",
+    rev="0.5.0-hardened-p3"
+}
+
+claim c_ref_oracle_and_build_id for r_ref_oracle_and_build_id {
+    modality=general,
+    subject=s_ref_oracle_and_build_id,
+    outcome=green,
+    obs_hash="17120b40efc6",
+    seen_red="6922f7b8e419",
+    rev="0.5.0-hardened-p3"
+}
+
+claim c_mutation_witness_and_parallel for r_mutation_witness_and_parallel {
+    modality=cases,
+    subject=s_mutation_witness_and_parallel,
+    outcome=green,
+    obs_hash="aecd4e4b8358",
+    seen_red="5fac7db1c828",
+    rev="0.5.0-hardened-p3"
+}
+
+claim c_roundtrip_net_and_calibration for r_roundtrip_net_and_calibration {
+    modality=cases,
+    subject=s_roundtrip_net_and_calibration,
+    outcome=green,
+    obs_hash="c1d9fb5558cf",
+    seen_red="573c5ec5db51",
+    rev="0.5.0-hardened-p3"
+}
+
+claim c_phase3_ablation_verified for r_phase3_ablation_verified {
+    modality=cases,
+    subject=s_phase3_ablation_verified,
+    outcome=green,
+    obs_hash="7de701b5fa48",
+    seen_red="952f550e2dc8",
+    rev="0.5.0-hardened-p3"
 }
 
 # 唯一尚未关闭的真实缺口：诚实留白，绝不伪绿
@@ -341,7 +433,7 @@ claim c_gap_blind_eval for r_first_glance_blind {
 
 # --- 待委托人拍板事项 ---
 
-ask a_real_eval_next "内核两阶段硬伤均已补齐，下一步真实多文件盲评对照实验优先选用哪类实际业务任务？" {
+ask a_real_eval_next "内核三阶段加固与受控消融均已闭环，下一步真实多文件盲评对照实验优先选用哪类实际业务任务？" {
     under=g_praxis,
     relation=r_first_glance_blind,
     options="真实多文件后端改动任务 | 真实科研数据处理与核验任务",

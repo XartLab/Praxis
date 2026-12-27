@@ -13,6 +13,21 @@ use std::collections::BTreeMap;
 pub const GENESIS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// Cryptographically hashed provenance for an automated source-mutation `seen_red` witness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationWitnessMeta {
+    pub engine: String,
+    pub operator: String,
+    pub target_file: String,
+    pub line: usize,
+    pub mutated_scope_sha256: String,
+    pub tested: usize,
+    pub killed: usize,
+    pub survived: usize,
+    pub compile_errors: usize,
+    pub timeouts: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservationRecord {
     pub seq: usize,
@@ -25,6 +40,10 @@ pub struct ObservationRecord {
     pub command_sha256: String,
     pub artifact_sha256: String,
     pub scope_sha256: String,
+    /// Optional compile-time `PRAXIS_KERNEL_BUILD_ID` of the binary that recorded this observation.
+    pub kernel_build_id: String,
+    /// Optional automated clean-compiling source-mutation witness metadata (`--witness-mutate`).
+    pub mutation_witness: Option<MutationWitnessMeta>,
     pub exit_code: i32,
     pub outcome: Outcome,
     pub stdout_sha256: String,
@@ -63,7 +82,7 @@ pub fn compute_scope_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
 }
 
 /// Canonical SHA-256 hash of an observation record over all tamper-sensitive fields.
-/// 100% byte-compatible with Phase 1 `.obs.jsonl` records when `scope_sha256` is empty.
+/// 100% byte-compatible with Phase 1/2 `.obs.jsonl` records when optional fields are absent.
 pub fn compute_record_hash(r: &ObservationRecord) -> String {
     let mut canon = format!(
         "obs|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -86,19 +105,59 @@ pub fn compute_record_hash(r: &ObservationRecord) -> String {
         canon.push_str("|scope=");
         canon.push_str(&r.scope_sha256);
     }
+    if !r.kernel_build_id.is_empty() {
+        canon.push_str("|kbid=");
+        canon.push_str(&r.kernel_build_id);
+    }
+    if let Some(mw) = &r.mutation_witness {
+        canon.push_str(&format!(
+            "|mw={}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            mw.engine,
+            mw.operator,
+            mw.target_file,
+            mw.line,
+            mw.mutated_scope_sha256,
+            mw.tested,
+            mw.killed,
+            mw.survived,
+            mw.compile_errors,
+            mw.timeouts
+        ));
+    }
     sha256_hex(canon.as_bytes())
 }
 
 /// Deterministic flat-JSON serialization of one observation record.
-/// Omits `"scope_sha256"` when empty to preserve byte-identical legacy `.obs.jsonl` output.
+/// Omits optional Phase 2/3 fields when absent to preserve byte-identical legacy `.obs.jsonl` output.
 pub fn record_to_json(r: &ObservationRecord) -> String {
     let scope_part = if r.scope_sha256.is_empty() {
         String::new()
     } else {
         format!(",\"scope_sha256\":\"{}\"", escape_str(&r.scope_sha256))
     };
+    let kbid_part = if r.kernel_build_id.is_empty() {
+        String::new()
+    } else {
+        format!(",\"kernel_build_id\":\"{}\"", escape_str(&r.kernel_build_id))
+    };
+    let mw_part = match &r.mutation_witness {
+        None => String::new(),
+        Some(mw) => format!(
+            ",\"mut_engine\":\"{}\",\"mut_op\":\"{}\",\"mut_file\":\"{}\",\"mut_line\":{},\"mut_scope_sha256\":\"{}\",\"mut_tested\":{},\"mut_killed\":{},\"mut_survived\":{},\"mut_compile_err\":{},\"mut_timeout\":{}",
+            escape_str(&mw.engine),
+            escape_str(&mw.operator),
+            escape_str(&mw.target_file),
+            mw.line,
+            escape_str(&mw.mutated_scope_sha256),
+            mw.tested,
+            mw.killed,
+            mw.survived,
+            mw.compile_errors,
+            mw.timeouts
+        ),
+    };
     format!(
-        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
+        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{}{}{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
         r.seq,
         r.timestamp_s,
         escape_str(&r.subject_id),
@@ -109,6 +168,8 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
         escape_str(&r.command_sha256),
         escape_str(&r.artifact_sha256),
         scope_part,
+        kbid_part,
+        mw_part,
         r.exit_code,
         r.outcome.as_str(),
         escape_str(&r.stdout_sha256),
@@ -290,6 +351,39 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         .ok_or_else(|| format!("invalid outcome '{outcome_s}'"))?;
 
     let scope_sha256 = map.get("scope_sha256").cloned().unwrap_or_default();
+    let kernel_build_id = map.get("kernel_build_id").cloned().unwrap_or_default();
+
+    let mut_keys = [
+        "mut_engine",
+        "mut_op",
+        "mut_file",
+        "mut_line",
+        "mut_scope_sha256",
+        "mut_tested",
+        "mut_killed",
+        "mut_survived",
+        "mut_compile_err",
+        "mut_timeout",
+    ];
+    let has_any_mut = mut_keys.iter().any(|k| map.contains_key(*k));
+    let mutation_witness = if has_any_mut {
+        Some(MutationWitnessMeta {
+            engine: get("mut_engine")?,
+            operator: get("mut_op")?,
+            target_file: get("mut_file")?,
+            line: get("mut_line")?.parse().map_err(|_| "bad mut_line")?,
+            mutated_scope_sha256: get("mut_scope_sha256")?,
+            tested: get("mut_tested")?.parse().map_err(|_| "bad mut_tested")?,
+            killed: get("mut_killed")?.parse().map_err(|_| "bad mut_killed")?,
+            survived: get("mut_survived")?.parse().map_err(|_| "bad mut_survived")?,
+            compile_errors: get("mut_compile_err")?
+                .parse()
+                .map_err(|_| "bad mut_compile_err")?,
+            timeouts: get("mut_timeout")?.parse().map_err(|_| "bad mut_timeout")?,
+        })
+    } else {
+        None
+    };
 
     Ok(ObservationRecord {
         seq: get("seq")?.parse().map_err(|_| "bad seq")?,
@@ -302,6 +396,8 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         command_sha256: get("command_sha256")?,
         artifact_sha256: get("artifact_sha256")?,
         scope_sha256,
+        kernel_build_id,
+        mutation_witness,
         exit_code: get("exit_code")?.parse().map_err(|_| "bad exit_code")?,
         outcome,
         stdout_sha256: get("stdout_sha256")?,

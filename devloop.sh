@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # Praxis (PX 0.5) Zero-Compromise Development & Soundness Gate (`./devloop.sh`)
-# Modeled directly after anthropics/rattle (`antt/devloop.sh`):
+# Modeled directly after anthropics/rattle (`antt/devloop.sh`), upgraded for Phase 3 (A1–A9):
 #   1. Reject ambient RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS (no silent flag override)
 #   2. Static TCB boundary audit (0 external crates, 0 unsafe, 0 I/O in praxis-kernel,
-#      praxis-core isolated from CLI/runner/render, release overflow-checks = true)
+#      praxis-core isolated from CLI/runner/render, release overflow-checks = true, doc budgets)
 #   3. `debug-only-places` registry audit (`docs/DEBUG_ONLY_CHECKS.md`)
-#   4. `TrustedAdmission::granted_by_user` call-site allowlist audit
-#   5. Full offline workspace build + tests under RUSTFLAGS="-D warnings"
-#   6. Live Agent Skill Worked Example check (`skills/praxis/SKILL.md`)
-#   7. Byte-identical determinism diff (`check`, `handback`, `praxis-core`)
-#   8. Automated kernel soundness mutation suite (16/16 clean-compiling mutants must be KILLED)
+#   4. `TrustedAdmission::granted_by_user` call-site allowlist audit (exact 4 sites)
+#   5. Static `recursion-audit` TCB bounded-recursion registry (`docs/RECURSION_AUDIT.md`)
+#   6. Full offline workspace build + 40-test suite (incl. 10,000-trial `algebraic_laws_and_oracle`) under `-D warnings`
+#   7. Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID check
+#   8. Byte-identical determinism diff + `schedule_oracle` (`--jobs 1` vs `--jobs 4` witness invariance)
+#   9. Automated kernel soundness mutation suite (24/24 clean-compiling mutants must be KILLED)
 #
 # Usage:
-#   ./devloop.sh          # Full 8-gate release verification
-#   ./devloop.sh --quick  # Skip Gate 8 (prints mandatory QUICK_SKIP footer)
+#   ./devloop.sh          # Full 9-gate release verification
+#   ./devloop.sh --quick  # Skip Gate 9 (prints mandatory QUICK_SKIP footer)
 
 set -euo pipefail
 
@@ -41,7 +42,7 @@ if ! command -v cargo >/dev/null 2>&1 && [ -x /tmp/cargo/bin/cargo ]; then
 fi
 
 # Gate 1: Reject ambient RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS (Rattle/AnTT discipline).
-echo "[Gate 1/8] Checking ambient RUSTFLAGS hygiene..."
+echo "[Gate 1/9] Checking ambient RUSTFLAGS hygiene..."
 if [ -n "${RUSTFLAGS:-}" ] || [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
   echo "FAIL [Gate 1]: ambient RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS is set. Unset them before running ./devloop.sh." >&2
   exit 1
@@ -49,9 +50,14 @@ fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/praxis_target}"
 
-# Gate 2: Static TCB & dependency isolation audit.
-echo "[Gate 2/8] Auditing TCB boundaries, zero external crates, zero unsafe, and release overflow-checks..."
-python3 - "$ROOT" <<'PY'
+# Gates 2–5: Fast static TCB audits (run concurrently in parallel background lanes).
+TMP_LANE_DIR="$(mktemp -d /tmp/praxis_devloop.XXXXXX)"
+trap 'rm -rf "$TMP_LANE_DIR"' EXIT
+
+echo "[Gates 2-5/9] Running parallel static TCB, debug-only, TrustedAdmission, and recursion audits..."
+
+# Lane A: Gate 2 (TCB boundaries, zero external crates, zero unsafe, zero I/O, budgets)
+python3 - "$ROOT" >"$TMP_LANE_DIR/gate2.log" 2>&1 <<'PY' &
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
@@ -90,6 +96,7 @@ if re.search(r"^\s*praxis\s*=", core_toml, re.M):
 # 2d. `#![forbid(unsafe_code)]` in every crate root and zero `unsafe` keywords in src/crates
 crate_roots = [
     root / "crates/praxis-kernel/src/lib.rs",
+    root / "crates/praxis-core/src/lib.rs",
     root / "crates/praxis-core/src/main.rs",
     root / "src/lib.rs",
     root / "src/main.rs",
@@ -106,7 +113,7 @@ for rs in list((root / "crates").rglob("*.rs")) + list((root / "src").rglob("*.r
         if re.search(r"\bunsafe\b", code):
             sys.exit(f"FAIL [Gate 2d]: unsafe keyword found at {rs.relative_to(root)}:{lineno}")
 
-# 2e. Zero std::fs / std::process / std::net in crates/praxis-kernel
+# 2e. Zero std::fs / std::process / std::net in crates/praxis-kernel/src (build.rs is build-time only)
 forbidden_io = re.compile(r"\bstd::(?:fs|process|net)\b|\bFile::open\b|\bCommand::new\b")
 for rs in (root / "crates/praxis-kernel/src").rglob("*.rs"):
     for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), 1):
@@ -122,12 +129,12 @@ if agents_lines > 20:
 if skill_lines > 260:
     sys.exit(f"FAIL [Gate 2f]: skills/praxis/SKILL.md exceeds 260-line budget ({skill_lines} lines)")
 
-print(f"  OK: zero external crates, zero unsafe, zero I/O in praxis-kernel, AGENTS.md={agents_lines}L, SKILL.md={skill_lines}L")
+print(f"  [Gate 2 OK] zero external crates, zero unsafe, zero I/O in praxis-kernel, AGENTS.md={agents_lines}L, SKILL.md={skill_lines}L")
 PY
+PID_G2=$!
 
-# Gate 3: `debug-only-places` registry audit.
-echo "[Gate 3/8] Auditing debug_assert! and cfg(debug_assertions) against docs/DEBUG_ONLY_CHECKS.md..."
-python3 - "$ROOT" <<'PY'
+# Lane B: Gate 3 (`debug-only-places` registry audit)
+python3 - "$ROOT" >"$TMP_LANE_DIR/gate3.log" 2>&1 <<'PY' &
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
@@ -149,17 +156,15 @@ if unregistered:
     sys.exit(f"FAIL [Gate 3]: unregistered debug-only check(s): {unregistered}")
 if stale:
     sys.exit(f"FAIL [Gate 3]: stale entry in docs/DEBUG_ONLY_CHECKS.md: {stale}")
-print(f"  OK: {len(found)} debug-only check(s), 100% matched against docs/DEBUG_ONLY_CHECKS.md ({sorted(found)})")
+print(f"  [Gate 3 OK] {len(found)} debug-only check(s), 100% matched against docs/DEBUG_ONLY_CHECKS.md ({sorted(found)})")
 PY
+PID_G3=$!
 
-# Gate 4: `TrustedAdmission::granted_by_user` call-site allowlist audit.
-echo "[Gate 4/8] Auditing TrustedAdmission::granted_by_user call-site allowlist..."
-python3 - "$ROOT" <<'PY'
+# Lane C: Gate 4 (`TrustedAdmission::granted_by_user` call-site allowlist audit)
+python3 - "$ROOT" >"$TMP_LANE_DIR/gate4.log" 2>&1 <<'PY' &
 import pathlib, sys
 
 root = pathlib.Path(sys.argv[1])
-# Single-point allowlist: ONLY crates/praxis-kernel/src/praxis.rs may invoke TrustedAdmission::granted_by_user,
-# and exact count must remain 4 (SpecEditBypass, GitAnchorBypass, UnloggedPaperGreen w/ log, UnloggedPaperGreen w/o log).
 allowed_file = "crates/praxis-kernel/src/praxis.rs"
 expected_count = 4
 
@@ -175,66 +180,164 @@ for rs in list((root / "crates").rglob("*.rs")) + list((root / "src").rglob("*.r
 
 if len(hits) != expected_count:
     sys.exit(f"FAIL [Gate 4]: expected {expected_count} TrustedAdmission::granted_by_user call sites, found {len(hits)}: {hits}")
-print(f"  OK: exact {len(hits)} audited TrustedAdmission::granted_by_user call sites ({hits})")
+print(f"  [Gate 4 OK] exact {len(hits)} audited TrustedAdmission::granted_by_user call sites ({hits})")
 PY
+PID_G4=$!
 
-# Gate 5: Full offline workspace build + tests under `-D warnings`.
-echo "[Gate 5/8] Building binaries and running full offline workspace test suite (-D warnings)..."
+# Lane D: Gate 5 (Static `recursion-audit` against docs/RECURSION_AUDIT.md)
+python3 - "$ROOT" >"$TMP_LANE_DIR/gate5.log" 2>&1 <<'PY' &
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+doc = (root / "docs/RECURSION_AUDIT.md").read_text(encoding="utf-8")
+registered = set(re.findall(r"`(crates/[^`]+:\d+)`\s*\(`([a-zA-Z_][a-zA-Z0-9_]*)`\)", doc))
+
+fn_def = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\b")
+found = set()
+for sub in ["crates/praxis-kernel/src", "crates/praxis-core/src"]:
+    for rs in sorted((root / sub).rglob("*.rs")):
+        rel = rs.relative_to(root).as_posix()
+        lines = rs.read_text(encoding="utf-8").splitlines()
+        cur_fn, cur_start, brace, seen_open = None, 0, 0, False
+        for i, l in enumerate(lines, 1):
+            code = l.split("//", 1)[0]
+            m = fn_def.match(code)
+            if m and cur_fn is None:
+                cur_fn, cur_start, brace, seen_open = m.group(1), i, 0, False
+            if cur_fn is not None:
+                opens, closes = code.count("{"), code.count("}")
+                if opens > 0:
+                    seen_open = True
+                brace += opens - closes
+                if i > cur_start and re.search(rf"\b{re.escape(cur_fn)}\s*\(", code):
+                    if not re.search(rf"\.\s*{re.escape(cur_fn)}\s*\(", code) or re.search(rf"self\.\s*{re.escape(cur_fn)}\s*\(", code):
+                        found.add((f"{rel}:{cur_start}", cur_fn))
+                if seen_open and brace <= 0:
+                    cur_fn, seen_open = None, False
+
+unregistered = sorted(found - registered)
+stale = sorted(registered - found)
+if unregistered:
+    sys.exit(f"FAIL [Gate 5]: unregistered recursive TCB function(s): {unregistered}")
+if stale:
+    sys.exit(f"FAIL [Gate 5]: stale entry in docs/RECURSION_AUDIT.md: {stale}")
+print(f"  [Gate 5 OK] {len(found)} bounded recursive TCB helper(s), 100% matched against docs/RECURSION_AUDIT.md (0 recursion in gate/praxis/obs/mutate/ref_oracle)")
+PY
+PID_G5=$!
+
+LANE_FAIL=0
+for p_name in "2:$PID_G2" "3:$PID_G3" "4:$PID_G4" "5:$PID_G5"; do
+  g="${p_name%%:*}"
+  pid="${p_name##*:}"
+  if ! wait "$pid"; then
+    cat "$TMP_LANE_DIR/gate${g}.log" >&2
+    LANE_FAIL=1
+  else
+    cat "$TMP_LANE_DIR/gate${g}.log"
+  fi
+done
+if [ "$LANE_FAIL" -ne 0 ]; then
+  exit 1
+fi
+
+# Gate 6: Full offline workspace build + 40-test suite (incl. 10,000-trial `algebraic_laws_and_oracle`).
+echo "[Gate 6/9] Building binaries and running full offline workspace test suite (-D warnings)..."
 RUSTFLAGS="-D warnings" cargo build --workspace --offline --bins
 RUSTFLAGS="-D warnings" cargo test --workspace --offline
 
 PRAXIS_BIN="$CARGO_TARGET_DIR/debug/praxis"
 CORE_BIN="$CARGO_TARGET_DIR/debug/praxis-core"
 
-# Gate 6: Live Agent Skill Worked Example verification.
-echo "[Gate 6/8] Verifying live Worked Example extracted from skills/praxis/SKILL.md..."
-TMP_SKILL_DIR="$(mktemp -d /tmp/praxis_skill_check.XXXXXX)"
-trap 'rm -rf "$TMP_SKILL_DIR"' EXIT
-
-python3 - "$ROOT/skills/praxis/SKILL.md" "$TMP_SKILL_DIR/worked_example.px" <<'PY'
+# Gate 7: Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID check.
+echo "[Gate 7/9] Verifying SKILL.md Worked Example, praxis-core --cross-check, and kernel build ID..."
+python3 - "$ROOT/skills/praxis/SKILL.md" "$TMP_LANE_DIR/worked_example.px" <<'PY'
 import pathlib, re, sys
 md = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 m = re.search(r"<!-- WORKED_EXAMPLE_START -->\s*```px\s*\n([\s\S]*?)```\s*<!-- WORKED_EXAMPLE_END -->", md)
 if not m:
-    sys.exit("FAIL [Gate 6]: could not locate WORKED_EXAMPLE_START..END block in skills/praxis/SKILL.md")
+    sys.exit("FAIL [Gate 7]: could not locate WORKED_EXAMPLE_START..END block in skills/praxis/SKILL.md")
 pathlib.Path(sys.argv[2]).write_text(m.group(1), encoding="utf-8")
 PY
 
-"$PRAXIS_BIN" check "$TMP_SKILL_DIR/worked_example.px" --strict-jargon >/dev/null
-"$PRAXIS_BIN" handback "$TMP_SKILL_DIR/worked_example.px" --strict-jargon >/dev/null
-"$CORE_BIN" "$TMP_SKILL_DIR/worked_example.px" --out-axioms "$TMP_SKILL_DIR/worked.axioms" >/dev/null
-grep -q "^kernel_checked: true$" "$TMP_SKILL_DIR/worked.axioms"
-echo "  OK: SKILL.md Worked Example passed praxis check --strict-jargon, handback (The Net), and praxis-core"
+"$PRAXIS_BIN" check "$TMP_LANE_DIR/worked_example.px" --strict-jargon >/dev/null
+"$PRAXIS_BIN" handback "$TMP_LANE_DIR/worked_example.px" --strict-jargon >/dev/null
+"$CORE_BIN" "$TMP_LANE_DIR/worked_example.px" --cross-check --out-axioms "$TMP_LANE_DIR/worked.axioms" >/dev/null
+grep -q "^kernel_checked: true$" "$TMP_LANE_DIR/worked.axioms"
+grep -q "^kernel_build_id: [0-9a-f]\{64\}$" "$TMP_LANE_DIR/worked.axioms"
 
-# Gate 7: Byte-identical determinism diff across two independent runs.
-echo "[Gate 7/8] Checking byte-identical determinism across repeated runs..."
+V_PRAXIS="$("$PRAXIS_BIN" --version)"
+V_CORE="$("$CORE_BIN" --version)"
+BID_P="$(echo "$V_PRAXIS" | sed -n 's/.*kernel_build_id: \([0-9a-f]\{64\}\).*/\1/p')"
+BID_C="$(echo "$V_CORE" | sed -n 's/.*kernel_build_id: \([0-9a-f]\{64\}\).*/\1/p')"
+if [ -z "$BID_P" ] || [ "$BID_P" != "$BID_C" ]; then
+  echo "FAIL [Gate 7]: PRAXIS_KERNEL_BUILD_ID mismatch between praxis ('$BID_P') and praxis-core ('$BID_C')" >&2
+  exit 1
+fi
+echo "  OK: SKILL.md Worked Example passed check, handback (The Net), praxis-core --cross-check; build_id=${BID_P:0:12}.."
+
+# Gate 8: Byte-identical determinism diff + `schedule_oracle` (`--jobs 1` vs `--jobs 4` witness invariance).
+echo "[Gate 8/9] Checking byte-identical determinism + schedule_oracle (--jobs 1 vs --jobs 4)..."
 for target_px in "$ROOT/examples/v05/delegated_release.px" "$ROOT/examples/v05/historicity_and_broke.px" "$ROOT/examples/v05/tdx_conflict_grounded.px"; do
-  "$PRAXIS_BIN" check "$target_px" --strict-jargon --json > "$TMP_SKILL_DIR/c1.out"
-  "$PRAXIS_BIN" check "$target_px" --strict-jargon --json > "$TMP_SKILL_DIR/c2.out"
-  diff -u "$TMP_SKILL_DIR/c1.out" "$TMP_SKILL_DIR/c2.out"
+  "$PRAXIS_BIN" check "$target_px" --strict-jargon --json > "$TMP_LANE_DIR/c1.out"
+  "$PRAXIS_BIN" check "$target_px" --strict-jargon --json > "$TMP_LANE_DIR/c2.out"
+  diff -u "$TMP_LANE_DIR/c1.out" "$TMP_LANE_DIR/c2.out"
 
-  "$PRAXIS_BIN" handback "$target_px" --strict-jargon --full > "$TMP_SKILL_DIR/h1.out"
-  "$PRAXIS_BIN" handback "$target_px" --strict-jargon --full > "$TMP_SKILL_DIR/h2.out"
-  diff -u "$TMP_SKILL_DIR/h1.out" "$TMP_SKILL_DIR/h2.out"
+  "$PRAXIS_BIN" handback "$target_px" --strict-jargon --full > "$TMP_LANE_DIR/h1.out"
+  "$PRAXIS_BIN" handback "$target_px" --strict-jargon --full > "$TMP_LANE_DIR/h2.out"
+  diff -u "$TMP_LANE_DIR/h1.out" "$TMP_LANE_DIR/h2.out"
 
-  "$CORE_BIN" "$target_px" > "$TMP_SKILL_DIR/k1.out"
-  "$CORE_BIN" "$target_px" > "$TMP_SKILL_DIR/k2.out"
-  diff -u "$TMP_SKILL_DIR/k1.out" "$TMP_SKILL_DIR/k2.out"
+  "$CORE_BIN" "$target_px" --cross-check > "$TMP_LANE_DIR/k1.out"
+  "$CORE_BIN" "$target_px" --cross-check > "$TMP_LANE_DIR/k2.out"
+  diff -u "$TMP_LANE_DIR/k1.out" "$TMP_LANE_DIR/k2.out"
 done
-echo "  OK: byte-identical determinism verified on check --json, handback --full, and praxis-core"
 
-# Gate 8: Automated kernel soundness mutation suite (16/16 mutants must compile cleanly and be KILLED).
+# Schedule oracle: run real `--witness-mutate` with `--jobs 1` vs `--jobs 4` and verify identical witness payload.
+SCHED_DIR="$TMP_LANE_DIR/sched_oracle"
+mkdir -p "$SCHED_DIR"
+cat >"$SCHED_DIR/calc.py" <<'EOF'
+def score(x, y):
+    if x >= 10 and y != 0:
+        return x + y
+    return 0 if x <= 0 else x - y
+EOF
+cat >"$SCHED_DIR/test_calc.py" <<'EOF'
+from calc import score
+assert score(10, 5) == 15
+assert score(10, 0) == 10
+assert score(5, 2) == 3
+assert score(0, 2) == 0
+EOF
+cat >"$SCHED_DIR/sched.px" <<'EOF'
+tobe g_s "计分规则准确无误" by=owner
+relation r_s "正常与边界输入下计分结果正确" { under=g_s, cancel="计分结果偏差", source="owner-req" }
+subject s_s { kind=cases, run="python3 test_calc.py", scope="calc.py" }
+claim c_s for r_s { modality=cases, subject=s_s, outcome=green, rev="v1" }
+EOF
+(cd "$SCHED_DIR" && "$PRAXIS_BIN" observe sched.px --subject s_s --rev v1 --witness-mutate --max-mutants 8 --seed 99 --jobs 1 --log j1.obs.jsonl >/dev/null)
+(cd "$SCHED_DIR" && "$PRAXIS_BIN" observe sched.px --subject s_s --rev v1 --witness-mutate --max-mutants 8 --seed 99 --jobs 4 --log j4.obs.jsonl >/dev/null)
+python3 - "$SCHED_DIR/j1.obs.jsonl" "$SCHED_DIR/j4.obs.jsonl" <<'PY'
+import json, sys
+j1 = json.loads(open(sys.argv[1]).read().strip())
+j4 = json.loads(open(sys.argv[2]).read().strip())
+for k in ("scope_sha256", "command_sha256", "kernel_build_id", "mut_engine", "mut_op", "mut_file", "mut_line", "mut_scope_sha256", "mut_tested", "mut_killed", "mut_survived", "mut_compile_err", "mut_timeout"):
+    if j1.get(k) != j4.get(k):
+        sys.exit(f"FAIL [Gate 8 schedule_oracle]: mismatch on '{k}': jobs=1={j1.get(k)} vs jobs=4={j4.get(k)}")
+assert j1["mut_killed"] >= 1
+print(f"  OK: byte-identical determinism + schedule_oracle (--jobs 1 == --jobs 4: {j1['mut_killed']}/{j1['mut_tested']} killed, witness={j1['mut_op']}@{j1['mut_file']}:{j1['mut_line']})")
+PY
+
+# Gate 9: Automated kernel soundness mutation suite (24/24 clean-compiling mutants must be KILLED).
 if [ "$QUICK" -eq 1 ]; then
-  echo "[Gate 8/8] SKIPPED due to --quick"
+  echo "[Gate 9/9] SKIPPED due to --quick"
   echo "QUICK_SKIP: kernel-mutation-tests"
   exit 0
 fi
 
-echo "[Gate 8/8] Running 16/16 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+echo "[Gate 9/9] Running 24/24 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 mkdir -p "$MUT_STAGE"
-trap 'rm -rf "$TMP_SKILL_DIR" "$MUT_STAGE"' EXIT
+trap 'rm -rf "$TMP_LANE_DIR" "$MUT_STAGE"' EXIT
 
 python3 - "$ROOT" "$MUT_STAGE" "$MUT_TARGET" <<'PY'
 import os, pathlib, shutil, subprocess, sys
@@ -243,7 +346,6 @@ root = pathlib.Path(sys.argv[1])
 stage = pathlib.Path(sys.argv[2])
 mut_target = sys.argv[3]
 
-# Copy clean source tree into /tmp staging dir (excluding target/bundle/.git).
 for item in ["Cargo.toml", "Cargo.lock", "crates", "src", "tests", "examples"]:
     src = root / item
     if src.is_dir():
@@ -255,13 +357,12 @@ env = os.environ.copy()
 env["CARGO_TARGET_DIR"] = mut_target
 env["RUSTFLAGS"] = "-D warnings"
 
-# Warm build binaries once inside mutation target dir.
 warm = subprocess.run(
     ["cargo", "build", "--workspace", "--offline", "--bins"],
     cwd=stage, env=env, capture_output=True, text=True
 )
 if warm.returncode != 0:
-    sys.exit(f"FAIL [Gate 8]: warm mutation build failed:\n{warm.stderr}")
+    sys.exit(f"FAIL [Gate 9]: warm mutation build failed:\n{warm.stderr}")
 
 mutants = [
     # --- Phase 1 Kernel Soundness Mutants (M1..M8) ---
@@ -270,56 +371,56 @@ mutants = [
         "crates/praxis-kernel/src/praxis.rs",
         '"true" | ":" | "exit 0" | "/bin/true" | "/usr/bin/true" | "echo ok" | "echo pass"',
         '"__never_match_noop__"',
-        ["--test", "kernel_v05"],
+        ["-p", "praxis", "--test", "kernel_v05"],
     ),
     (
         "M2_obs_chain_tamper_bypass",
         "crates/praxis-kernel/src/obs.rs",
         "if rec.record_hash != recomputed {",
         "if false && rec.record_hash != recomputed {",
-        ["--test", "hardening_rattle_ssot"],
+        ["-p", "praxis", "--test", "hardening_rattle_ssot"],
     ),
     (
         "M3_stale_obs_bypass",
         "crates/praxis-kernel/src/praxis.rs",
         "else if rec.command_sha256 != cur_cmd_sha\n                                        || rec.artifact_sha256 != cur_art_sha\n                                        || scope_drifted",
         "else if false && (rec.command_sha256 != cur_cmd_sha || rec.artifact_sha256 != cur_art_sha || scope_drifted)",
-        ["--test", "hardening_rattle_ssot"],
+        ["-p", "praxis", "--test", "hardening_rattle_ssot"],
     ),
     (
         "M4_require_obs_log_bypass",
         "crates/praxis-kernel/src/praxis.rs",
         "} else if opts.require_obs_log {",
         "} else if false && opts.require_obs_log {",
-        ["--test", "hardening_rattle_ssot"],
+        ["-p", "praxis", "--test", "hardening_rattle_ssot"],
     ),
     (
         "M5_seen_green_bypass",
         "crates/praxis-kernel/src/praxis.rs",
         "if c.outcome == Some(Outcome::Red) && c.verdict.is_supporting() {",
         "if false && c.outcome == Some(Outcome::Red) && c.verdict.is_supporting() {",
-        ["--test", "kernel_v05"],
+        ["-p", "praxis", "--test", "kernel_v05"],
     ),
     (
         "M6_bfs_taint_isolation_bypass",
         "crates/praxis-kernel/src/gate.rs",
         "if visited_downstream.insert(dep_rel.clone()) {",
         "if false && visited_downstream.insert(dep_rel.clone()) {",
-        ["--test", "hardening_rattle_ssot"],
+        ["-p", "praxis", "--test", "hardening_rattle_ssot"],
     ),
     (
         "M7_vague_lock_bypass",
         "crates/praxis-kernel/src/praxis.rs",
         "if rel.determinacy == Determinacy::Vague",
         "if false && rel.determinacy == Determinacy::Vague",
-        ["--test", "hardening_rattle_ssot"],
+        ["-p", "praxis", "--test", "hardening_rattle_ssot"],
     ),
     (
         "M8_the_net_overclaim_bypass",
         "crates/praxis-kernel/src/render.rs",
         "if lower_body.contains(&phrase.to_ascii_lowercase()) {",
         "if false && lower_body.contains(&phrase.to_ascii_lowercase()) {",
-        ["--test", "hardening_rattle_ssot"],
+        ["-p", "praxis", "--test", "hardening_rattle_ssot"],
     ),
     # --- Phase 2 Kernel Soundness Mutants (M9..M16) ---
     (
@@ -327,56 +428,113 @@ mutants = [
         "crates/praxis-kernel/src/praxis.rs",
         "cur_scope_sha.is_empty() || rec.scope_sha256 != cur_scope_sha",
         "false && (cur_scope_sha.is_empty() || rec.scope_sha256 != cur_scope_sha)",
-        ["--test", "fuzz_and_phase2"],
+        ["-p", "praxis", "--test", "fuzz_and_phase2"],
     ),
     (
         "M10_invalid_scope_bypass",
         "crates/praxis-kernel/src/praxis.rs",
         "if let Some(err_msg) = invalid_scope_subjects.get(&subj.id) {",
         "if let Some(err_msg) = invalid_scope_subjects.get(&subj.id).filter(|_| false) {",
-        ["--test", "fuzz_and_phase2"],
+        ["-p", "praxis", "--test", "fuzz_and_phase2"],
     ),
     (
         "M11_git_anchor_bypass_audit_omission",
         "crates/praxis-kernel/src/praxis.rs",
         "if opts.git_anchor_bypass {",
         "if false && opts.git_anchor_bypass {",
-        ["--test", "fuzz_and_phase2"],
+        ["-p", "praxis", "--test", "fuzz_and_phase2"],
     ),
     (
         "M12_spec_pins_empty_bypass",
         "crates/praxis-kernel/src/pin.rs",
         "compute_pins_pure(prog, &ArtifactMap::new())",
         "{ let _ = prog; BTreeMap::new() }",
-        ["--test", "fuzz_and_phase2"],
+        ["-p", "praxis", "--test", "fuzz_and_phase2"],
     ),
     (
         "M13_require_seen_red_bypass",
         "crates/praxis-kernel/src/praxis.rs",
         "} else if opts.require_seen_red {",
         "} else if false && opts.require_seen_red {",
-        ["--test", "fuzz_and_phase2"],
+        ["-p", "praxis", "--test", "fuzz_and_phase2"],
     ),
     (
         "M14_seen_red_outcome_validation_bypass",
         "crates/praxis-kernel/src/praxis.rs",
         "|| red_rec.outcome != Outcome::Red",
         "|| (false && red_rec.outcome != Outcome::Red)",
-        ["--test", "fuzz_and_phase2"],
+        ["-p", "praxis", "--test", "fuzz_and_phase2"],
     ),
     (
         "M15_morphological_code_leak_bypass",
         "crates/praxis-kernel/src/praxis.rs",
         "bytes.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())",
         "false && bytes.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())",
-        ["--test", "fuzz_and_phase2"],
+        ["-p", "praxis", "--test", "fuzz_and_phase2"],
     ),
     (
         "M16_the_net_opening_count_bypass",
         "crates/praxis-kernel/src/render.rs",
         "if m != expected_held.len() || n != total_rels {",
         "if false && (m != expected_held.len() || n != total_rels) {",
-        ["--test", "fuzz_and_phase2"],
+        ["-p", "praxis", "--test", "fuzz_and_phase2"],
+    ),
+    # --- Phase 3 Kernel Soundness Mutants (M17..M24) ---
+    (
+        "M17_mw_killed_zero_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "let inv3_nonempty_clean = mw.killed >= 1",
+        "let inv3_nonempty_clean = true || mw.killed >= 1",
+        ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
+    ),
+    (
+        "M18_mw_same_scope_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "&& mw.mutated_scope_sha256 != cur_scope_sha\n                                        && mw.mutated_scope_sha256 != red_rec.scope_sha256;",
+        "&& (true || (mw.mutated_scope_sha256 != cur_scope_sha && mw.mutated_scope_sha256 != red_rec.scope_sha256));",
+        ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
+    ),
+    (
+        "M19_require_mutation_witness_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "} else if opts.require_mutation_witness {\n                                        // I18 strict lane:",
+        "} else if false && opts.require_mutation_witness {\n                                        // I18 strict lane:",
+        ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
+    ),
+    (
+        "M20_calibration_measured_upgrade_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "a.calibration = EvidenceCalibration::Measured;",
+        "a.calibration = EvidenceCalibration::Manual;",
+        ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
+    ),
+    (
+        "M21_the_net_roundtrip_broke_bypass",
+        "crates/praxis-kernel/src/render.rs",
+        'if *ever_broke && !item.raw_line.contains("历史曾破损") {',
+        'if false && *ever_broke && !item.raw_line.contains("历史曾破损") {',
+        ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
+    ),
+    (
+        "M22_the_net_boundary_disclosure_bypass",
+        "crates/praxis-kernel/src/render.rs",
+        "if proposed_count > 0 || hole_count > 0 || bypass_count > 0 {\n            match &parsed.boundary_note {",
+        "if false && (proposed_count > 0 || hole_count > 0 || bypass_count > 0) {\n            match &parsed.boundary_note {",
+        ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
+    ),
+    (
+        "M23_mutate_arid_test_block_bypass",
+        "crates/praxis-kernel/src/mutate.rs",
+        "if cfg.arid_filter && test_lines[line_idx] {",
+        "if false && cfg.arid_filter && test_lines[line_idx] {",
+        ["-p", "praxis-core", "--test", "algebraic_laws_and_oracle"],
+    ),
+    (
+        "M24_self_loop_taint_seed_bypass",
+        "crates/praxis-kernel/src/gate.rs",
+        "cycle_nodes.insert(r.id.clone());",
+        "let _ = &r.id;",
+        ["-p", "praxis-core", "--test", "algebraic_laws_and_oracle"],
     ),
 ]
 
@@ -386,30 +544,28 @@ for name, rel_path, old, new, test_args in mutants:
     orig = p.read_text(encoding="utf-8")
     count = orig.count(old)
     if count != 1:
-        sys.exit(f"FAIL [Gate 8]: mutant {name} matched {count} times in {rel_path} (expected 1)")
+        sys.exit(f"FAIL [Gate 9]: mutant {name} matched {count} times in {rel_path} (expected 1)")
     p.write_text(orig.replace(old, new, 1), encoding="utf-8")
     try:
-        # Step A: mutant MUST compile cleanly under -D warnings (compile errors do NOT count as kills!).
         comp = subprocess.run(
             ["cargo", "build", "--workspace", "--offline", "--bins"],
             cwd=stage, env=env, capture_output=True, text=True
         )
         if comp.returncode != 0:
-            sys.exit(f"FAIL [Gate 8]: mutant {name} failed to compile cleanly:\n{comp.stderr}")
+            sys.exit(f"FAIL [Gate 9]: mutant {name} failed to compile cleanly:\n{comp.stderr}")
         comp_t = subprocess.run(
             ["cargo", "test", "--offline", "--no-run"] + test_args,
             cwd=stage, env=env, capture_output=True, text=True
         )
         if comp_t.returncode != 0:
-            sys.exit(f"FAIL [Gate 8]: mutant {name} test binary failed to compile:\n{comp_t.stderr}")
+            sys.exit(f"FAIL [Gate 9]: mutant {name} test binary failed to compile:\n{comp_t.stderr}")
 
-        # Step B: runtime test execution MUST fail (KILLED).
         run = subprocess.run(
             ["cargo", "test", "--offline"] + test_args,
             cwd=stage, env=env, capture_output=True, text=True
         )
         if run.returncode == 0:
-            sys.exit(f"FAIL [Gate 8]: MUTANT SURVIVED! {name} was NOT caught by tests!")
+            sys.exit(f"FAIL [Gate 9]: MUTANT SURVIVED! {name} was NOT caught by tests!")
         killed += 1
         print(f"  KILLED [{killed}/{len(mutants)}]: {name}")
     finally:
@@ -418,4 +574,4 @@ for name, rel_path, old, new, test_args in mutants:
 print(f"  OK: {killed}/{len(mutants)} clean-compiling kernel soundness mutants KILLED (100%)")
 PY
 
-echo "ALL 8 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 16/16 mutants killed)."
+echo "ALL 9 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 24/24 mutants killed)."

@@ -1,0 +1,33 @@
+subject_id,language,truth_kind,mut_config_id,mut_config_name,tested,killed,survived,compile_errors,timeouts,witness_accepted,expected_accept,correct,false_accept_inflation,missed_adequate_subject,wall_ms
+MS1_py_log_heavy,python,adequate,M0,Default (5-Op + Arid + Gate),3,3,0,0,0,1,1,1,0,0,919.15
+MS1_py_log_heavy,python,adequate,M1,No Arid Filter (--no-arid),11,3,8,0,0,1,1,1,0,0,2933.04
+MS1_py_log_heavy,python,adequate,M2,ROR Only (--ops ROR),2,2,0,0,0,1,1,1,0,0,644.14
+MS1_py_log_heavy,python,adequate,M3,No Compile/Timeout Gate (--no-compile-gate),3,3,0,0,0,1,1,1,0,0,538.83
+MS2_py_arid_weak,python,weak_arid_only,M0,Default (5-Op + Arid + Gate),3,0,3,0,0,0,0,1,0,0,872.53
+MS2_py_arid_weak,python,weak_arid_only,M1,No Arid Filter (--no-arid),4,1,3,0,0,1,0,0,1,0,1137.87
+MS2_py_arid_weak,python,weak_arid_only,M2,ROR Only (--ops ROR),1,0,1,0,0,0,0,1,0,0,405.08
+MS2_py_arid_weak,python,weak_arid_only,M3,No Compile/Timeout Gate (--no-compile-gate),3,0,3,0,0,0,0,1,0,0,519.68
+MS3_py_logic_only,python,adequate,M0,Default (5-Op + Arid + Gate),2,2,0,0,0,1,1,1,0,0,642.04
+MS3_py_logic_only,python,adequate,M1,No Arid Filter (--no-arid),2,2,0,0,0,1,1,1,0,0,632.74
+MS3_py_logic_only,python,adequate,M2,ROR Only (--ops ROR),0,0,0,0,0,0,1,0,0,1,128.15
+MS3_py_logic_only,python,adequate,M3,No Compile/Timeout Gate (--no-compile-gate),2,2,0,0,0,1,1,1,0,0,383.01
+MS4_py_arith_only,python,adequate,M0,Default (5-Op + Arid + Gate),2,2,0,0,0,1,1,1,0,0,632.2
+MS4_py_arith_only,python,adequate,M1,No Arid Filter (--no-arid),2,2,0,0,0,1,1,1,0,0,633.57
+MS4_py_arith_only,python,adequate,M2,ROR Only (--ops ROR),0,0,0,0,0,0,1,0,0,1,128.41
+MS4_py_arith_only,python,adequate,M3,No Compile/Timeout Gate (--no-compile-gate),2,2,0,0,0,1,1,1,0,0,384.05
+MS5_rs_bool_only,rust,adequate,M0,Default (5-Op + Arid + Gate),2,2,0,0,0,1,1,1,0,0,576.63
+MS5_rs_bool_only,rust,adequate,M1,No Arid Filter (--no-arid),4,4,0,0,0,1,1,1,0,0,951.1
+MS5_rs_bool_only,rust,adequate,M2,ROR Only (--ops ROR),0,0,0,0,0,0,1,0,0,1,188.22
+MS5_rs_bool_only,rust,adequate,M3,No Compile/Timeout Gate (--no-compile-gate),2,2,0,0,0,1,1,1,0,0,577.72
+MS6_rs_test_and_log,rust,adequate,M0,Default (5-Op + Arid + Gate),4,4,0,0,0,1,1,1,0,0,973.78
+MS6_rs_test_and_log,rust,adequate,M1,No Arid Filter (--no-arid),10,5,5,0,0,1,1,1,0,0,2118.13
+MS6_rs_test_and_log,rust,adequate,M2,ROR Only (--ops ROR),2,2,0,0,0,1,1,1,0,0,576.74
+MS6_rs_test_and_log,rust,adequate,M3,No Compile/Timeout Gate (--no-compile-gate),4,4,0,0,0,1,1,1,0,0,971.82
+MS7_py_timeout_trap,python,weak_timeout_trap,M0,Default (5-Op + Arid + Gate),2,0,1,0,1,0,0,1,0,0,1518.14
+MS7_py_timeout_trap,python,weak_timeout_trap,M1,No Arid Filter (--no-arid),2,0,1,0,1,0,0,1,0,0,1506.06
+MS7_py_timeout_trap,python,weak_timeout_trap,M2,ROR Only (--ops ROR),1,0,1,0,0,0,0,1,0,0,361.44
+MS7_py_timeout_trap,python,weak_timeout_trap,M3,No Compile/Timeout Gate (--no-compile-gate),2,1,1,0,0,1,0,0,1,0,1266.06
+MS8_rs_multifile,rust,adequate,M0,Default (5-Op + Arid + Gate),10,7,3,0,0,1,1,1,0,0,2063.62
+MS8_rs_multifile,rust,adequate,M1,No Arid Filter (--no-arid),12,7,5,0,0,1,1,1,0,0,2458.73
+MS8_rs_multifile,rust,adequate,M2,ROR Only (--ops ROR),4,4,0,0,0,1,1,1,0,0,969.05
+MS8_rs_multifile,rust,adequate,M3,No Compile/Timeout Gate (--no-compile-gate),10,7,3,0,0,1,1,1,0,0,2118.99

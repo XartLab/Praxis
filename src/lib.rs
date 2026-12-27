@@ -12,10 +12,12 @@ pub use praxis_kernel::gate;
 pub use praxis_kernel::history;
 pub use praxis_kernel::inquire;
 pub use praxis_kernel::ir;
+pub use praxis_kernel::mutate;
 pub use praxis_kernel::obs;
 pub use praxis_kernel::parser;
 pub use praxis_kernel::render;
 pub use praxis_kernel::trust;
+pub use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 
 pub mod pin;
 pub mod praxis;

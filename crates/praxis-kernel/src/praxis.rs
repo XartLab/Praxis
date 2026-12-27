@@ -23,8 +23,10 @@ use crate::ir::{
 use crate::obs::{compute_scope_sha256, ObservationRecord};
 use crate::pin::ArtifactMap;
 use crate::trust::{
-    AdmissionKind, AssumptionGroup, NumberedAssumption, TrustedAdmission, VerdictAxioms,
+    AdmissionKind, AssumptionGroup, EvidenceCalibration, NumberedAssumption, TrustedAdmission,
+    VerdictAxioms,
 };
+use crate::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Pure in-memory verification inputs (zero filesystem or process I/O inside `praxis-kernel`).
@@ -44,6 +46,9 @@ pub struct VerifyOptions {
     pub require_obs_log: bool,
     /// If true, every executable subject's `outcome=green` claim MUST bind a valid `seen_red` witness.
     pub require_seen_red: bool,
+    /// If true, every executable subject's `outcome=green` claim MUST bind an automated clean-compiling
+    /// source-mutation witness (`mutation_witness` in `.obs.jsonl`), blocking colluding manual `probe_fail`.
+    pub require_mutation_witness: bool,
     /// If true, pin verification was bypassed via `--allow-spec-edit` (records `TrustedAdmission` -> `clean = false`).
     pub allow_spec_edit: bool,
     /// If true, `--git-base <rev>` drift was bypassed via `--allow-spec-edit` (records `GitAnchorBypass` -> `clean = false`).
@@ -243,6 +248,7 @@ impl PraxisReport {
     pub fn to_verdict_axioms(&self) -> VerdictAxioms {
         VerdictAxioms {
             kernel_version: "0.5.0",
+            kernel_build_id: PRAXIS_KERNEL_BUILD_ID,
             kernel_checked: self.kernel_checked,
             clean: self.clean,
             pin_status: if self.pin_status.is_empty() {
@@ -770,6 +776,7 @@ pub fn verify_praxis_pure(
             entity: "pins".to_string(),
             summary: "spec/artifact pin lock bypassed via --allow-spec-edit".to_string(),
             evidence_basis: "explicit user CLI flag".to_string(),
+            calibration: EvidenceCalibration::Manual,
             affected_relations: prog.relations.iter().map(|r| r.id.clone()).collect(),
             breakable_by: "silent edits to pinned relations, commands, or verifier artifacts".to_string(),
             agent_exploitable: true,
@@ -794,6 +801,7 @@ pub fn verify_praxis_pure(
             entity: "git-base".to_string(),
             summary: "read-only Git base spec anchor bypassed via --allow-spec-edit".to_string(),
             evidence_basis: "explicit user CLI flag over git-base drift".to_string(),
+            calibration: EvidenceCalibration::Manual,
             affected_relations: prog.relations.iter().map(|r| r.id.clone()).collect(),
             breakable_by: "unauthorized edits to pinned spec compared against Git base ref".to_string(),
             agent_exploitable: true,
@@ -842,6 +850,7 @@ pub fn verify_praxis_pure(
             entity: a.term.clone(),
             summary: format!("jargon term '{}' explicitly exempted", a.term),
             evidence_basis: a.because.clone(),
+            calibration: EvidenceCalibration::Manual,
             affected_relations: Vec::new(),
             breakable_by: "human reader unfamiliar with exempted term".to_string(),
             agent_exploitable: false,
@@ -917,6 +926,7 @@ pub fn verify_praxis_pure(
                 entity: sit.id.clone(),
                 summary: format!("situation phrase \"{}\" matches its setup/rev", sit.description),
                 evidence_basis: "declarative situation specification".to_string(),
+                calibration: EvidenceCalibration::Manual,
                 affected_relations: Vec::new(),
                 breakable_by: "mislabelled situation setup or mismatched revision".to_string(),
                 agent_exploitable: true,
@@ -948,6 +958,7 @@ pub fn verify_praxis_pure(
                 entity: s.id.clone(),
                 summary: format!("command `{cmd}` faithfully tests the intended relation"),
                 evidence_basis: "SHA-256 command fingerprint + exit code".to_string(),
+                calibration: EvidenceCalibration::Manual,
                 affected_relations: affected.clone(),
                 breakable_by: "weak or vacuous test script that exits 0 without checking the property".to_string(),
                 agent_exploitable: true,
@@ -982,6 +993,7 @@ pub fn verify_praxis_pure(
                     s.kind.as_str()
                 ),
                 evidence_basis: "declared subject kind + pin lock".to_string(),
+                calibration: EvidenceCalibration::Manual,
                 affected_relations: affected,
                 breakable_by: "misdeclaring a toy script as kind=proof or kind=property".to_string(),
                 agent_exploitable: true,
@@ -1137,6 +1149,7 @@ pub fn verify_praxis_pure(
                     .detail
                     .clone()
                     .unwrap_or_else(|| "no evidence yet".to_string()),
+                calibration: EvidenceCalibration::Manual,
                 affected_relations: vec![c.relation.clone()],
                 breakable_by: "untested practical failure in the unverified gap".to_string(),
                 agent_exploitable: false,
@@ -1412,6 +1425,28 @@ pub fn verify_praxis_pure(
                                         claim_ok = false;
                                     } else {
                                         log_verified_claim_ids.insert(c.id.clone());
+                                        if !rec.kernel_build_id.is_empty()
+                                            && rec.kernel_build_id != PRAXIS_KERNEL_BUILD_ID
+                                        {
+                                            numbered_assumptions.push(NumberedAssumption {
+                                                id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+                                                group: AssumptionGroup::ArtifactOrCommand,
+                                                category: "KERNEL_BUILD_DRIFT",
+                                                entity: c.id.clone(),
+                                                summary: format!(
+                                                    "claim '{}' log record #{} was produced by kernel build {}.. (current build {}..)",
+                                                    c.id,
+                                                    rec.seq,
+                                                    &rec.kernel_build_id[..rec.kernel_build_id.len().min(12)],
+                                                    &PRAXIS_KERNEL_BUILD_ID[..PRAXIS_KERNEL_BUILD_ID.len().min(12)]
+                                                ),
+                                                evidence_basis: "compile-time PRAXIS_KERNEL_BUILD_ID comparison".to_string(),
+                                                calibration: EvidenceCalibration::MachineChecked,
+                                                affected_relations: vec![c.relation.clone()],
+                                                breakable_by: "semantic drift between older observer binary and current verifier kernel".to_string(),
+                                                agent_exploitable: true,
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -1463,6 +1498,28 @@ pub fn verify_praxis_pure(
                                     claim_ok = false;
                                 } else {
                                     log_verified_claim_ids.insert(c.id.clone());
+                                    if !rec.kernel_build_id.is_empty()
+                                        && rec.kernel_build_id != PRAXIS_KERNEL_BUILD_ID
+                                    {
+                                        numbered_assumptions.push(NumberedAssumption {
+                                            id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+                                            group: AssumptionGroup::ArtifactOrCommand,
+                                            category: "KERNEL_BUILD_DRIFT",
+                                            entity: c.id.clone(),
+                                            summary: format!(
+                                                "claim '{}' log record #{} was produced by kernel build {}.. (current build {}..)",
+                                                c.id,
+                                                rec.seq,
+                                                &rec.kernel_build_id[..rec.kernel_build_id.len().min(12)],
+                                                &PRAXIS_KERNEL_BUILD_ID[..PRAXIS_KERNEL_BUILD_ID.len().min(12)]
+                                            ),
+                                            evidence_basis: "compile-time PRAXIS_KERNEL_BUILD_ID comparison".to_string(),
+                                            calibration: EvidenceCalibration::MachineChecked,
+                                            affected_relations: vec![c.relation.clone()],
+                                            breakable_by: "semantic drift between older observer binary and current verifier kernel".to_string(),
+                                            agent_exploitable: true,
+                                        });
+                                    }
                                 }
                             }
                             None => {
@@ -1499,6 +1556,7 @@ pub fn verify_praxis_pure(
                                             c.id
                                         ),
                                         evidence_basis: "hand-authored claim only (no obs_log binding)".to_string(),
+                                        calibration: EvidenceCalibration::Manual,
                                         affected_relations: vec![c.relation.clone()],
                                         breakable_by: "agent hand-writing outcome=green without running the subject".to_string(),
                                         agent_exploitable: true,
@@ -1537,6 +1595,7 @@ pub fn verify_praxis_pure(
                                 c.id
                             ),
                             evidence_basis: "hand-authored claim only".to_string(),
+                            calibration: EvidenceCalibration::Manual,
                             affected_relations: vec![c.relation.clone()],
                             breakable_by: "agent hand-writing outcome=green without executing praxis observe".to_string(),
                             agent_exploitable: true,
@@ -1545,7 +1604,7 @@ pub fn verify_praxis_pure(
                 }
             }
 
-            // P2-3: Symmetric anti-vacuous test gate (`seen_red` witness for executable `outcome=green` claims).
+            // P2-3 + I17/I18: Symmetric anti-vacuous test gate (`seen_red` + automated clean-compiling `mutation_witness`).
             if c.verdict.is_supporting()
                 && c.outcome == Some(Outcome::Green)
                 && subj.run.as_deref().map(|r| !is_noop_command(r)).unwrap_or(false)
@@ -1582,69 +1641,203 @@ pub fn verify_praxis_pure(
                                 claim_ok = false;
                             }
                             Some(red_rec) => {
-                                let probe_fail_sha = subj
-                                    .probe_fail
-                                    .as_deref()
-                                    .map(|p| sha256_hex(p.as_bytes()));
-                                let cmd_matches_probe = probe_fail_sha
-                                    .as_deref()
-                                    .map(|h| red_rec.command_sha256 == h)
-                                    .unwrap_or(false);
-                                let cmd_matches_run = red_rec.command_sha256 == cur_cmd_sha;
-                                let is_adhoc_witness = probe_fail_sha.is_none()
-                                    && red_rec.note.starts_with("witness-fail:");
+                                if let Some(mw) = &red_rec.mutation_witness {
+                                    // I17: 6-invariant verification for automated clean-compiling source-mutation witness.
+                                    let inv1_subj_red = red_rec.subject_id == subj.id
+                                        && red_rec.outcome == Outcome::Red;
+                                    let inv2_real_cmd = red_rec.command_sha256 == cur_cmd_sha;
+                                    let sum_classified = mw
+                                        .killed
+                                        .saturating_add(mw.survived)
+                                        .saturating_add(mw.compile_errors)
+                                        .saturating_add(mw.timeouts);
+                                    let inv3_nonempty_clean = mw.killed >= 1
+                                        && mw.tested >= mw.killed
+                                        && sum_classified <= mw.tested;
+                                    let inv4_mut_diff = mw.mutated_scope_sha256.len() == 64
+                                        && mw
+                                            .mutated_scope_sha256
+                                            .bytes()
+                                            .all(|b| b.is_ascii_hexdigit())
+                                        && mw.mutated_scope_sha256 != cur_scope_sha
+                                        && mw.mutated_scope_sha256 != red_rec.scope_sha256;
+                                    let inv5_live_scope_fresh = !cur_scope_sha.is_empty()
+                                        && red_rec.scope_sha256 == cur_scope_sha
+                                        && red_rec.artifact_sha256 == cur_art_sha;
+                                    let target_in_scope = opts
+                                        .scope_snapshots
+                                        .get(&subj.id)
+                                        .map(|m| m.contains_key(&mw.target_file))
+                                        .unwrap_or(false);
+                                    let inv6_meta_valid = !mw.engine.trim().is_empty()
+                                        && !mw.operator.trim().is_empty()
+                                        && !mw.target_file.trim().is_empty()
+                                        && mw.line >= 1
+                                        && target_in_scope;
 
-                                let valid_cmd =
-                                    cmd_matches_probe || cmd_matches_run || is_adhoc_witness;
-                                // If bound to a declared `probe_fail` or ad-hoc `--witness-fail` on current tree,
-                                // require scope/artifact freshness so edited code requires re-witnessing.
-                                let fresh_for_probe = if cmd_matches_probe || is_adhoc_witness {
-                                    let scope_ok = if subj.scope.is_empty() {
-                                        red_rec.scope_sha256.is_empty()
+                                    if !(inv1_subj_red
+                                        && inv2_real_cmd
+                                        && inv3_nonempty_clean
+                                        && inv4_mut_diff
+                                        && inv5_live_scope_fresh
+                                        && inv6_meta_valid)
+                                    {
+                                        hard_violations.push(HardViolation {
+                                            code: "E_INVALID_MUTATION_WITNESS",
+                                            line: c.line,
+                                            entity: c.id.clone(),
+                                            message: format!(
+                                                "claim '{}' seen_red='{}' failed automated mutation witness invariants (subj_red={}, real_cmd={}, clean_kill={}, mut_diff={}, scope_fresh={}, meta_in_scope={})",
+                                                c.id,
+                                                red_prefix,
+                                                inv1_subj_red,
+                                                inv2_real_cmd,
+                                                inv3_nonempty_clean,
+                                                inv4_mut_diff,
+                                                inv5_live_scope_fresh,
+                                                inv6_meta_valid
+                                            ),
+                                        });
+                                        claim_ok = false;
                                     } else {
-                                        !cur_scope_sha.is_empty()
-                                            && red_rec.scope_sha256 == cur_scope_sha
-                                    };
-                                    scope_ok && red_rec.artifact_sha256 == cur_art_sha
-                                } else {
-                                    // TDD red-then-green on `subj.run`: prior broken code had a different scope hash.
-                                    red_rec.artifact_sha256 == cur_art_sha || !subj.scope.is_empty()
-                                };
-
-                                if red_rec.subject_id != subj.id
-                                    || red_rec.outcome != Outcome::Red
-                                    || !valid_cmd
-                                    || !fresh_for_probe
-                                {
-                                    hard_violations.push(HardViolation {
-                                        code: "E_NO_SEEN_RED",
-                                        line: c.line,
-                                        entity: c.id.clone(),
-                                        message: format!(
-                                            "claim '{}' seen_red='{}' is invalid or stale for subject '{}' (log record #{}: subject={}, outcome={})",
-                                            c.id,
-                                            red_prefix,
-                                            subj.id,
-                                            red_rec.seq,
-                                            red_rec.subject_id,
-                                            red_rec.outcome.as_str()
-                                        ),
-                                    });
-                                    claim_ok = false;
-                                } else {
-                                    for a in &mut numbered_assumptions {
-                                        if a.category == "SHELL_CORRESPONDENCE"
-                                            && a.entity == subj.id
-                                        {
-                                            a.evidence_basis = "SHA-256 command fingerprint + exit code + verified seen_red dual witness".to_string();
+                                        for a in &mut numbered_assumptions {
+                                            if a.category == "SHELL_CORRESPONDENCE"
+                                                && a.entity == subj.id
+                                            {
+                                                a.calibration = EvidenceCalibration::Measured;
+                                                a.evidence_basis = format!(
+                                                    "SHA-256 command fingerprint + exit code + automated mutation witness ({} {} at {}:{}, {}/{} killed)",
+                                                    mw.engine,
+                                                    mw.operator,
+                                                    mw.target_file,
+                                                    mw.line,
+                                                    mw.killed,
+                                                    mw.tested
+                                                );
+                                            }
                                         }
+                                        if !red_rec.kernel_build_id.is_empty()
+                                            && red_rec.kernel_build_id != PRAXIS_KERNEL_BUILD_ID
+                                        {
+                                            numbered_assumptions.push(NumberedAssumption {
+                                                id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+                                                group: AssumptionGroup::ArtifactOrCommand,
+                                                category: "KERNEL_BUILD_DRIFT",
+                                                entity: c.id.clone(),
+                                                summary: format!(
+                                                    "claim '{}' mutation witness record #{} was produced by kernel build {}.. (current build {}..)",
+                                                    c.id,
+                                                    red_rec.seq,
+                                                    &red_rec.kernel_build_id[..red_rec.kernel_build_id.len().min(12)],
+                                                    &PRAXIS_KERNEL_BUILD_ID[..PRAXIS_KERNEL_BUILD_ID.len().min(12)]
+                                                ),
+                                                evidence_basis: "compile-time PRAXIS_KERNEL_BUILD_ID comparison".to_string(),
+                                                calibration: EvidenceCalibration::MachineChecked,
+                                                affected_relations: vec![c.relation.clone()],
+                                                breakable_by: "semantic drift between older observer binary and current verifier kernel".to_string(),
+                                                agent_exploitable: true,
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    // Manual probe_fail, ad-hoc witness-fail, or TDD seen_red (no automated mutation witness).
+                                    let probe_fail_sha = subj
+                                        .probe_fail
+                                        .as_deref()
+                                        .map(|p| sha256_hex(p.as_bytes()));
+                                    let cmd_matches_probe = probe_fail_sha
+                                        .as_deref()
+                                        .map(|h| red_rec.command_sha256 == h)
+                                        .unwrap_or(false);
+                                    let cmd_matches_run = red_rec.command_sha256 == cur_cmd_sha;
+                                    let is_adhoc_witness = probe_fail_sha.is_none()
+                                        && red_rec.note.starts_with("witness-fail:");
+
+                                    let valid_cmd =
+                                        cmd_matches_probe || cmd_matches_run || is_adhoc_witness;
+                                    // If bound to a declared `probe_fail` or ad-hoc `--witness-fail` on current tree,
+                                    // require scope/artifact freshness so edited code requires re-witnessing.
+                                    let fresh_for_probe = if cmd_matches_probe || is_adhoc_witness {
+                                        let scope_ok = if subj.scope.is_empty() {
+                                            red_rec.scope_sha256.is_empty()
+                                        } else {
+                                            !cur_scope_sha.is_empty()
+                                                && red_rec.scope_sha256 == cur_scope_sha
+                                        };
+                                        scope_ok && red_rec.artifact_sha256 == cur_art_sha
+                                    } else {
+                                        // TDD red-then-green on `subj.run`: prior broken code had a different scope hash.
+                                        red_rec.artifact_sha256 == cur_art_sha
+                                            || !subj.scope.is_empty()
+                                    };
+
+                                    if red_rec.subject_id != subj.id
+                                        || red_rec.outcome != Outcome::Red
+                                        || !valid_cmd
+                                        || !fresh_for_probe
+                                    {
+                                        hard_violations.push(HardViolation {
+                                            code: "E_NO_SEEN_RED",
+                                            line: c.line,
+                                            entity: c.id.clone(),
+                                            message: format!(
+                                                "claim '{}' seen_red='{}' is invalid or stale for subject '{}' (log record #{}: subject={}, outcome={})",
+                                                c.id,
+                                                red_prefix,
+                                                subj.id,
+                                                red_rec.seq,
+                                                red_rec.subject_id,
+                                                red_rec.outcome.as_str()
+                                            ),
+                                        });
+                                        claim_ok = false;
+                                    } else if opts.require_mutation_witness {
+                                        // I18 strict lane: manual probe_fail / ad-hoc red cannot satisfy --require-mutation-witness.
+                                        hard_violations.push(HardViolation {
+                                            code: "E_NO_MUTATION_WITNESS",
+                                            line: c.line,
+                                            entity: c.id.clone(),
+                                            message: format!(
+                                                "claim '{}' on subject '{}' cites manual seen_red='{}' without an automated clean-compiling mutation witness (--require-mutation-witness enforced)",
+                                                c.id, subj.id, red_prefix
+                                            ),
+                                        });
+                                        claim_ok = false;
+                                    } else {
+                                        for a in &mut numbered_assumptions {
+                                            if a.category == "SHELL_CORRESPONDENCE"
+                                                && a.entity == subj.id
+                                            {
+                                                a.evidence_basis = "SHA-256 command fingerprint + exit code + verified seen_red dual witness".to_string();
+                                            }
+                                        }
+                                        // Non-strict mode still flags manual seen_red as agent-exploitable (colluding probe_fail).
+                                        numbered_assumptions.push(NumberedAssumption {
+                                            id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+                                            group: AssumptionGroup::ArtifactOrCommand,
+                                            category: "COLLUDING_PROBE_UNCHECKED",
+                                            entity: c.id.clone(),
+                                            summary: format!(
+                                                "claim '{}' on subject '{}' relies on manual seen_red witness without automated source mutation",
+                                                c.id, subj.id
+                                            ),
+                                            evidence_basis: "manual probe_fail or TDD seen_red record (no mutation_witness)".to_string(),
+                                            calibration: EvidenceCalibration::Manual,
+                                            affected_relations: vec![c.relation.clone()],
+                                            breakable_by: "agent authoring a colluding probe_fail script while keeping subject.run vacuous".to_string(),
+                                            agent_exploitable: true,
+                                        });
                                     }
                                 }
                             }
                         }
                     } else {
                         hard_violations.push(HardViolation {
-                            code: "E_NO_SEEN_RED",
+                            code: if opts.require_mutation_witness {
+                                "E_NO_MUTATION_WITNESS"
+                            } else {
+                                "E_NO_SEEN_RED"
+                            },
                             line: c.line,
                             entity: c.id.clone(),
                             message: format!(
@@ -1654,6 +1847,17 @@ pub fn verify_praxis_pure(
                         });
                         claim_ok = false;
                     }
+                } else if opts.require_mutation_witness {
+                    hard_violations.push(HardViolation {
+                        code: "E_NO_MUTATION_WITNESS",
+                        line: c.line,
+                        entity: c.id.clone(),
+                        message: format!(
+                            "anti-collusion gate: green claim '{}' on executable subject '{}' requires an automated clean-compiling mutation witness (--require-mutation-witness enforced)",
+                            c.id, subj.id
+                        ),
+                    });
+                    claim_ok = false;
                 } else if opts.require_seen_red {
                     hard_violations.push(HardViolation {
                         code: "E_NO_SEEN_RED",
@@ -1676,6 +1880,7 @@ pub fn verify_praxis_pure(
                             c.id, subj.id
                         ),
                         evidence_basis: "green observation only (test sensitivity to faults unproved)".to_string(),
+                        calibration: EvidenceCalibration::Manual,
                         affected_relations: vec![c.relation.clone()],
                         breakable_by: "vacuous or tautological test that always exits 0 even when code is broken".to_string(),
                         agent_exploitable: true,
@@ -1940,6 +2145,7 @@ pub fn verify_praxis_pure(
                 entity: rel.id.clone(),
                 summary: format!("relation '{}' was proposed without human source attribution", rel.id),
                 evidence_basis: "verifier proposal awaiting human confirmation".to_string(),
+                calibration: EvidenceCalibration::Manual,
                 affected_relations: vec![rel.id.clone()],
                 breakable_by: "relation misses or misstates the human's actual requirement".to_string(),
                 agent_exploitable: true,
@@ -2125,6 +2331,7 @@ pub fn verify_praxis_pure(
                 evidence_basis: distinguishing_scenario
                     .clone()
                     .unwrap_or_else(|| "awaiting human clarification".to_string()),
+                calibration: EvidenceCalibration::Manual,
                 affected_relations: vec![rel.id.clone()],
                 breakable_by: "agent guessing a resolution for an ambiguous specification".to_string(),
                 agent_exploitable: true,
@@ -2221,6 +2428,7 @@ pub fn verify_praxis_pure(
                 entity: t.id.clone(),
                 summary: format!("tobe '{}' has not been confirmed by human practical commit", t.id),
                 evidence_basis: "no active commit event".to_string(),
+                calibration: EvidenceCalibration::Manual,
                 affected_relations: under_rels,
                 breakable_by: "treating held evidence as equivalent to real-world completion".to_string(),
                 agent_exploitable: false,

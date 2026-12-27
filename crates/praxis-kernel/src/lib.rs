@@ -13,12 +13,17 @@ pub mod gate;
 pub mod history;
 pub mod inquire;
 pub mod ir;
+pub mod mutate;
 pub mod obs;
 pub mod parser;
 pub mod pin;
 pub mod praxis;
 pub mod render;
 pub mod trust;
+
+/// Compile-time deterministic SHA-256 fingerprint over all `crates/praxis-kernel/src/*.rs` sources.
+/// Analogous to AnTT's ELF `NT_GNU_BUILD_ID` identity binding.
+pub const PRAXIS_KERNEL_BUILD_ID: &str = env!("PRAXIS_KERNEL_BUILD_ID");
 
 use crate::history::ResolvedHistory;
 use crate::ir::Program;

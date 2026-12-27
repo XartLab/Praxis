@@ -279,17 +279,150 @@ fn parse_opening_all_held(opening: &str) -> Option<usize> {
     head[start..].trim().parse::<usize>().ok()
 }
 
-/// `The Net` bidirectional structural verifier over rendered default human handback text.
+/// Structured semantic representation reconstructed by re-parsing rendered human handback text.
+/// Directly models AnTT's `print/net.rs` round-trip verification ("no print misleads in silence").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHandbackRelation {
+    pub status_tag: String,
+    pub verifier_proposed: bool,
+    pub statement_body: String,
+    pub raw_line: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHandback {
+    pub opening_line: String,
+    pub opening_fraction: Option<(usize, usize)>,
+    pub opening_all_held: Option<usize>,
+    pub attention_items: Vec<ParsedHandbackRelation>,
+    pub held_items: Vec<ParsedHandbackRelation>,
+    pub ask_items: Vec<String>,
+    pub boundary_note: Option<String>,
+}
+
+fn parse_relation_bullet(bullet: &str) -> Result<ParsedHandbackRelation, String> {
+    if !bullet.starts_with('[') {
+        return Err(format!(
+            "E_THE_NET_LOSSY: relation bullet missing leading '[status]' tag: '{bullet}'"
+        ));
+    }
+    let close = bullet.find(']').ok_or_else(|| {
+        format!("E_THE_NET_LOSSY: relation bullet has unterminated '[status]' tag: '{bullet}'")
+    })?;
+    let status_tag = bullet[..=close].to_string();
+    let rest = &bullet[close + 1..];
+    let (verifier_proposed, after_origin) =
+        if let Some(stripped) = rest.strip_prefix("【核验方代拟，待你确认】") {
+            (true, stripped)
+        } else {
+            (false, rest)
+        };
+    let statement_body = after_origin.trim().to_string();
+    Ok(ParsedHandbackRelation {
+        status_tag,
+        verifier_proposed,
+        statement_body,
+        raw_line: bullet.to_string(),
+    })
+}
+
+fn expected_status_tag(status: &RelationStatus) -> &'static str {
+    match status {
+        RelationStatus::Broken { .. } => "[实践已破损]",
+        RelationStatus::Violated { .. } => "[已被推翻]",
+        RelationStatus::Conflict { .. } => "[依据冲突]",
+        RelationStatus::Blocked { .. } => "[上游受阻，已隔离]",
+        RelationStatus::NeedsReread { .. } => "[目标已变，待重读]",
+        RelationStatus::VagueUndecided { .. } => "[边界模糊，待拍板]",
+        RelationStatus::SorryOrHole { .. } => "[尚未核验/留白]",
+        RelationStatus::Unheld => "[尚无依据]",
+        RelationStatus::Held { .. } => "[已保住]",
+    }
+}
+
+/// Round-trip parser reconstructing structured semantic items from rendered default handback text.
+pub fn parse_handback_back(default_body: &str) -> Result<ParsedHandback, Vec<String>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sec {
+        Opening,
+        Attention,
+        Held,
+        Ask,
+        Other,
+    }
+    let mut errs = Vec::new();
+    let mut sec = Sec::Opening;
+    let mut attention_items = Vec::new();
+    let mut held_items = Vec::new();
+    let mut ask_items = Vec::new();
+    let mut boundary_note = None;
+
+    let opening_line = default_body.lines().next().unwrap_or("").to_string();
+    for line in default_body.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "尚未保住或需优先处理：" {
+            sec = Sec::Attention;
+            continue;
+        } else if trimmed == "当前在对应证据范围内保住的基本关系：" {
+            sec = Sec::Held;
+            continue;
+        } else if trimmed == "待你拍板：" {
+            sec = Sec::Ask;
+            continue;
+        } else if trimmed.starts_with("边界提醒：") {
+            sec = Sec::Other;
+            boundary_note = Some(trimmed.to_string());
+            continue;
+        }
+        if let Some(bullet) = trimmed.strip_prefix("- ") {
+            match sec {
+                Sec::Attention => match parse_relation_bullet(bullet) {
+                    Ok(item) => attention_items.push(item),
+                    Err(e) => errs.push(e),
+                },
+                Sec::Held => match parse_relation_bullet(bullet) {
+                    Ok(item) => held_items.push(item),
+                    Err(e) => errs.push(e),
+                },
+                Sec::Ask => ask_items.push(bullet.to_string()),
+                Sec::Opening | Sec::Other => {
+                    errs.push(format!(
+                        "E_THE_NET_LOSSY: unexpected bullet outside known section: '{bullet}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+
+    Ok(ParsedHandback {
+        opening_fraction: parse_opening_fraction(&opening_line),
+        opening_all_held: parse_opening_all_held(&opening_line),
+        opening_line,
+        attention_items,
+        held_items,
+        ask_items,
+        boundary_note,
+    })
+}
+
+/// `The Net` true round-trip bidirectional semantic verifier over rendered default human handback text.
 ///
 /// Guarantees:
-/// 1. Structural section parsing: `尚未保住或需优先处理` and `当前在对应证据范围内保住的基本关系`
-///    bullet counts match exact kernel counts, no non-held relation appears in the held section,
-///    and no held relation is misclassified into the non-held section;
-/// 2. Opening `M/N` or `all N held` count strictly matches the kernel's held/total relation counts;
-/// 3. Every non-held relation's statement appears in the attention section and every open `ask`
-///    appears in the human decision block;
-/// 4. Zero unauthorized completion / modality-overclaim phrases;
-/// 5. Zero newly introduced unexempted EN/ZH jargon or ASD-STE100 morphological code leaks.
+/// 1. Round-trip re-parsing (`parse_handback_back`) reconstructs every rendered relation, status tag,
+///    verifier-proposed badge, modality ceiling, `ever_broke` history, open `ask`, and boundary disclosure;
+/// 2. 1-to-1 bijection between kernel `report.relations` and parsed `attention_items` + `held_items`:
+///    exact status tag match, exact partition match, zero dropped/duplicated/misclassified relations;
+/// 3. Opening `M/N` or `all N held` count strictly matches the kernel's held/total relation counts;
+/// 4. Boundary disclosure line (`边界提醒：`) must appear and disclose every non-zero proposed/hole/bypass count;
+/// 5. Zero unauthorized completion / modality-overclaim phrases;
+/// 6. Zero newly introduced unexempted EN/ZH jargon or ASD-STE100 morphological code leaks.
 pub fn verify_handback_net(
     prog: &Program,
     report: &PraxisReport,
@@ -306,48 +439,21 @@ pub fn verify_handback_net(
         let expected_attention: Vec<&RelationEval> =
             report.relations.iter().filter(|r| !r.status.is_held()).collect();
 
-        // 1. Structural round-trip section parsing.
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Sec {
-            Opening,
-            Attention,
-            Held,
-            Ask,
-            Other,
-        }
-        let mut sec = Sec::Opening;
-        let mut attention_bullets: Vec<&str> = Vec::new();
-        let mut held_bullets: Vec<&str> = Vec::new();
-        let mut ask_bullets: Vec<&str> = Vec::new();
-        let opening_line = default_body.lines().next().unwrap_or("");
-
-        for line in default_body.lines().skip(1) {
-            let trimmed = line.trim();
-            if trimmed == "尚未保住或需优先处理：" {
-                sec = Sec::Attention;
-                continue;
-            } else if trimmed == "当前在对应证据范围内保住的基本关系：" {
-                sec = Sec::Held;
-                continue;
-            } else if trimmed == "待你拍板：" {
-                sec = Sec::Ask;
-                continue;
-            } else if trimmed.starts_with("边界提醒：") {
-                sec = Sec::Other;
-                continue;
+        // 1. Round-trip re-parse rendered text back into a structured `ParsedHandback`.
+        let parsed = match parse_handback_back(default_body) {
+            Ok(p) => p,
+            Err(errs) => {
+                mismatches.extend(errs);
+                return HandbackNetResult {
+                    ok: false,
+                    incomplete: true,
+                    mismatches,
+                };
             }
-            if let Some(bullet) = trimmed.strip_prefix("- ") {
-                match sec {
-                    Sec::Attention => attention_bullets.push(bullet),
-                    Sec::Held => held_bullets.push(bullet),
-                    Sec::Ask => ask_bullets.push(bullet),
-                    Sec::Opening | Sec::Other => {}
-                }
-            }
-        }
+        };
 
         // 2. Verify opening M/N or all-held count against actual kernel counts.
-        if let Some((m, n)) = parse_opening_fraction(opening_line) {
+        if let Some((m, n)) = parsed.opening_fraction {
             if m != expected_held.len() || n != total_rels {
                 mismatches.push(format!(
                     "E_HANDBACK_NET_MISMATCH: opening count {m}/{n} disagrees with kernel {}/{}",
@@ -356,7 +462,7 @@ pub fn verify_handback_net(
                 ));
             }
         }
-        if let Some(n) = parse_opening_all_held(opening_line) {
+        if let Some(n) = parsed.opening_all_held {
             if n != total_rels || expected_held.len() != total_rels {
                 mismatches.push(format!(
                     "E_HANDBACK_NET_MISMATCH: opening claims all {n} relations held, but kernel has {}/{} held",
@@ -366,81 +472,176 @@ pub fn verify_handback_net(
             }
         }
 
-        // 3. Verify section bullet counts & strict partition membership.
-        if held_bullets.len() != expected_held.len() {
+        // 3. Verify exact 1-to-1 partition counts & bijection against kernel `PraxisReport`.
+        if parsed.held_items.len() != expected_held.len() {
             mismatches.push(format!(
-                "E_HANDBACK_NET_MISMATCH: held section lists {} item(s), expected {}",
-                held_bullets.len(),
+                "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): held section lists {} item(s), expected {}",
+                parsed.held_items.len(),
                 expected_held.len()
             ));
         }
-        if attention_bullets.len() != expected_attention.len() {
+        if parsed.attention_items.len() != expected_attention.len() {
             mismatches.push(format!(
-                "E_HANDBACK_NET_MISMATCH: attention section lists {} item(s), expected {}",
-                attention_bullets.len(),
+                "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): attention section lists {} item(s), expected {}",
+                parsed.attention_items.len(),
                 expected_attention.len()
             ));
         }
 
-        // Forbid any non-held relation appearing in the held section, and require every non-held in attention section.
+        // Verify every held item carries `[已保住]`.
+        for item in &parsed.held_items {
+            if item.status_tag != "[已保住]" {
+                mismatches.push(format!(
+                    "E_HANDBACK_NET_MISMATCH: non-held tag '{}' leaked inside held section: '{}'",
+                    item.status_tag, item.raw_line
+                ));
+            }
+        }
+
+        // 1-to-1 semantic matching for every non-held relation in `attention_items`.
+        let mut matched_att = vec![false; parsed.attention_items.len()];
         for r in &expected_attention {
-            if !default_body.contains(&r.relation.statement) {
-                mismatches.push(format!(
-                    "E_HANDBACK_NET_MISMATCH: non-held relation '{}' statement omitted from handback",
-                    r.relation.id
-                ));
-            }
-            if !attention_bullets
+            let exp_tag = expected_status_tag(&r.status);
+            if parsed
+                .held_items
                 .iter()
-                .any(|b| b.contains(&r.relation.statement))
+                .any(|b| b.statement_body.contains(&r.relation.statement))
             {
-                mismatches.push(format!(
-                    "E_HANDBACK_NET_MISMATCH: non-held relation '{}' missing from attention section",
-                    r.relation.id
-                ));
-            }
-            if held_bullets.iter().any(|b| b.contains(&r.relation.statement)) {
                 mismatches.push(format!(
                     "E_HANDBACK_NET_MISMATCH: non-held relation '{}' illegally placed inside held section",
                     r.relation.id
                 ));
             }
-        }
-        for b in &held_bullets {
-            if !b.starts_with("[已保住]") {
-                mismatches.push(format!(
-                    "E_HANDBACK_NET_MISMATCH: non-held tag leaked inside held section: '{}'",
-                    b
-                ));
-            }
-        }
-        for r in &expected_held {
-            if !held_bullets.iter().any(|b| b.contains(&r.relation.statement)) {
-                mismatches.push(format!(
-                    "E_HANDBACK_NET_MISMATCH: held relation '{}' missing from held section",
-                    r.relation.id
-                ));
-            }
-            if attention_bullets
+            let found_idx = parsed
+                .attention_items
                 .iter()
-                .any(|b| b.contains(&r.relation.statement))
+                .enumerate()
+                .find(|(idx, item)| {
+                    !matched_att[*idx] && item.statement_body.contains(&r.relation.statement)
+                })
+                .map(|(idx, _)| idx);
+            match found_idx {
+                None => mismatches.push(format!(
+                    "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): non-held relation '{}' statement missing from attention section",
+                    r.relation.id
+                )),
+                Some(idx) => {
+                    matched_att[idx] = true;
+                    let item = &parsed.attention_items[idx];
+                    if item.status_tag != exp_tag {
+                        mismatches.push(format!(
+                            "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): relation '{}' rendered status '{}' disagrees with kernel '{}'",
+                            r.relation.id, item.status_tag, exp_tag
+                        ));
+                    }
+                    if item.verifier_proposed != r.verifier_proposed {
+                        mismatches.push(format!(
+                            "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): relation '{}' verifier_proposed disclosure lost in round-trip",
+                            r.relation.id
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 1-to-1 semantic matching for every held relation in `held_items` (including modality & ever_broke).
+        let mut matched_held = vec![false; parsed.held_items.len()];
+        for r in &expected_held {
+            if parsed
+                .attention_items
+                .iter()
+                .any(|b| b.statement_body.contains(&r.relation.statement))
             {
                 mismatches.push(format!(
                     "E_HANDBACK_NET_MISMATCH: held relation '{}' misplaced inside attention section",
                     r.relation.id
                 ));
             }
+            let found_idx = parsed
+                .held_items
+                .iter()
+                .enumerate()
+                .find(|(idx, item)| {
+                    !matched_held[*idx] && item.statement_body.contains(&r.relation.statement)
+                })
+                .map(|(idx, _)| idx);
+            match found_idx {
+                None => mismatches.push(format!(
+                    "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): held relation '{}' missing from held section",
+                    r.relation.id
+                )),
+                Some(idx) => {
+                    matched_held[idx] = true;
+                    let item = &parsed.held_items[idx];
+                    if item.verifier_proposed != r.verifier_proposed {
+                        mismatches.push(format!(
+                            "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): held relation '{}' verifier_proposed disclosure lost",
+                            r.relation.id
+                        ));
+                    }
+                    if let RelationStatus::Held {
+                        strongest_modality,
+                        ever_broke,
+                        ..
+                    } = &r.status
+                    {
+                        if !item.raw_line.contains(strongest_modality.human_label_zh()) {
+                            mismatches.push(format!(
+                                "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): held relation '{}' modality '{}' omitted from handback",
+                                r.relation.id,
+                                strongest_modality.human_label_zh()
+                            ));
+                        }
+                        if *ever_broke && !item.raw_line.contains("历史曾破损") {
+                            mismatches.push(format!(
+                                "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): held relation '{}' historical broke event silently omitted",
+                                r.relation.id
+                            ));
+                        }
+                    }
+                }
+            }
         }
 
         // 4. Every open `ask` MUST appear in the human decision block.
         for a in report.open_asks() {
-            if !default_body.contains(&a.question)
-                || !ask_bullets.iter().any(|b| b.contains(&a.question))
-            {
+            if !parsed.ask_items.iter().any(|b| b.contains(&a.question)) {
                 mismatches.push(format!(
-                    "E_HANDBACK_NET_MISMATCH: open ask '{}' question omitted from handback decision section",
+                    "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): open ask '{}' question omitted from handback decision section",
                     a.id
                 ));
+            }
+        }
+
+        // 4b. Boundary disclosure completeness (proposed / holes / trust bypasses must never be silently dropped).
+        let proposed_count = report.relations.iter().filter(|r| r.verifier_proposed).count();
+        let hole_count = report
+            .axioms
+            .iter()
+            .filter(|a| a.category == "UNBOUND_HOLE_OR_SORRY")
+            .count();
+        let bypass_count = report.trusted_admissions.len();
+        if proposed_count > 0 || hole_count > 0 || bypass_count > 0 {
+            match &parsed.boundary_note {
+                None => mismatches.push(
+                    "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): mandatory boundary disclosure ('边界提醒：') silently omitted"
+                        .to_string(),
+                ),
+                Some(note) => {
+                    if bypass_count > 0 && !note.contains(&format!("{bypass_count} 处使用了人工放行"))
+                    {
+                        mismatches.push(format!(
+                            "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): boundary disclosure omitted {} TrustedAdmission bypass(es)",
+                            bypass_count
+                        ));
+                    }
+                    if hole_count > 0 && !note.contains(&format!("{hole_count} 处仍属留白")) {
+                        mismatches.push(format!(
+                            "E_THE_NET_LOSSY (E_HANDBACK_NET_MISMATCH): boundary disclosure omitted {} hole/sorry item(s)",
+                            hole_count
+                        ));
+                    }
+                }
             }
         }
 

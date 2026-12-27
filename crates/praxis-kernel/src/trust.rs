@@ -91,6 +91,27 @@ impl AssumptionGroup {
     }
 }
 
+/// Calibration grade of an exogenous assumption (modeled on `rattle/x86-model/CLAIM.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EvidenceCalibration {
+    /// Verified mechanically by the zero-I/O kernel or cryptographic hash check.
+    MachineChecked,
+    /// Calibrated empirically via test execution, sampling, or clean-compiling mutation witnessing.
+    Measured,
+    /// Relies on manual human review or unverified external correspondence.
+    Manual,
+}
+
+impl EvidenceCalibration {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MachineChecked => "machine-checked",
+            Self::Measured => "measured",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// One numbered exogenous assumption in the `verdict.axioms` ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumberedAssumption {
@@ -100,6 +121,7 @@ pub struct NumberedAssumption {
     pub entity: String,
     pub summary: String,
     pub evidence_basis: String,
+    pub calibration: EvidenceCalibration,
     pub affected_relations: Vec<String>,
     pub breakable_by: String,
     /// `true` renders a `†` marker: an autonomous agent could exploit this assumption to produce a false green.
@@ -120,6 +142,7 @@ impl NumberedAssumption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerdictAxioms {
     pub kernel_version: &'static str,
+    pub kernel_build_id: &'static str,
     pub kernel_checked: bool,
     pub clean: bool,
     pub pin_status: String,
@@ -134,6 +157,7 @@ pub fn format_verdict_axioms(va: &VerdictAxioms) -> String {
     let mut lines = Vec::new();
     lines.push("# praxis-verdict-axioms v1".to_string());
     lines.push(format!("kernel_version: {}", va.kernel_version));
+    lines.push(format!("kernel_build_id: {}", va.kernel_build_id));
     lines.push(format!("kernel_checked: {}", va.kernel_checked));
     lines.push(format!("clean: {}", va.clean));
     lines.push(format!("pin_status: {}", va.pin_status));
@@ -179,9 +203,10 @@ pub fn format_verdict_axioms(va: &VerdictAxioms) -> String {
                 a.affected_relations.join(",")
             };
             lines.push(format!(
-                "- {} [{}] entity={} | summary={} | basis={} | affected=[{}] | breakable_by={}",
+                "- {} [{}|{}] entity={} | summary={} | basis={} | affected=[{}] | breakable_by={}",
                 a.display_id(),
                 a.category,
+                a.calibration.as_str(),
                 a.entity,
                 a.summary,
                 a.evidence_basis,
@@ -219,10 +244,11 @@ pub fn verdict_axioms_to_json(va: &VerdictAxioms) -> String {
                 .map(|r| format!("\"{}\"", escape_str(r)))
                 .collect();
             format!(
-                "{{\"id\":\"{}\",\"display_id\":\"{}\",\"category\":\"{}\",\"entity\":\"{}\",\"summary\":\"{}\",\"evidence_basis\":\"{}\",\"affected_relations\":[{}],\"breakable_by\":\"{}\",\"agent_exploitable\":{}}}",
+                "{{\"id\":\"{}\",\"display_id\":\"{}\",\"category\":\"{}\",\"calibration\":\"{}\",\"entity\":\"{}\",\"summary\":\"{}\",\"evidence_basis\":\"{}\",\"affected_relations\":[{}],\"breakable_by\":\"{}\",\"agent_exploitable\":{}}}",
                 escape_str(&a.id),
                 escape_str(&a.display_id()),
                 escape_str(a.category),
+                escape_str(a.calibration.as_str()),
                 escape_str(&a.entity),
                 escape_str(&a.summary),
                 escape_str(&a.evidence_basis),
@@ -238,8 +264,9 @@ pub fn verdict_axioms_to_json(va: &VerdictAxioms) -> String {
         format!(",\"git_base_status\":\"{}\"", escape_str(&va.git_base_status))
     };
     format!(
-        "{{\"kernel_version\":\"{}\",\"kernel_checked\":{},\"clean\":{},\"pin_status\":\"{}\"{},\"obs_log_status\":\"{}\",\"trusted_admissions\":[{}],\"assumptions\":[{}]}}",
+        "{{\"kernel_version\":\"{}\",\"kernel_build_id\":\"{}\",\"kernel_checked\":{},\"clean\":{},\"pin_status\":\"{}\"{},\"obs_log_status\":\"{}\",\"trusted_admissions\":[{}],\"assumptions\":[{}]}}",
         escape_str(va.kernel_version),
+        escape_str(va.kernel_build_id),
         va.kernel_checked,
         va.clean,
         escape_str(&va.pin_status),
