@@ -12,6 +12,7 @@
 //! Used by both `praxis-core --cross-check` (exit code 4 on any disagreement) and
 //! the 10,000-trial randomized differential property test suite.
 
+use praxis_kernel::anchor::{compute_anchored_scope_sha256, parse_anchor_spec};
 use praxis_kernel::eval::{eval_use, EvalStatus};
 use praxis_kernel::history::{sha256_hex, ResolvedHistory};
 use praxis_kernel::ir::{
@@ -472,6 +473,23 @@ pub fn cross_check(
                 bad_scope_subj.insert(s.id.as_str());
             }
         }
+        if !s.anchors.is_empty() {
+            let mut malformed = false;
+            for raw_a in &s.anchors {
+                if parse_anchor_spec(raw_a).is_err() {
+                    violation_codes.insert("E_ANCHOR_MALFORMED");
+                    malformed = true;
+                    break;
+                }
+            }
+            if !malformed {
+                if let Some(files) = opts.scope_snapshots.get(&s.id) {
+                    if let Err(err) = compute_anchored_scope_sha256(&s.anchors, files) {
+                        violation_codes.insert(err.code);
+                    }
+                }
+            }
+        }
     }
 
     // 5. Independent retraction resolution over `prog.events`.
@@ -582,6 +600,19 @@ pub fn cross_check(
                     violation_codes.insert("E_INVALID_SCOPE");
                     ok = false;
                 }
+                if !subj.anchors.is_empty() {
+                    let bad_a = subj.anchors.iter().any(|a| parse_anchor_spec(a).is_err())
+                        || opts
+                            .scope_snapshots
+                            .get(&subj.id)
+                            .map(|files| {
+                                compute_anchored_scope_sha256(&subj.anchors, files).is_err()
+                            })
+                            .unwrap_or(false);
+                    if bad_a {
+                        ok = false;
+                    }
+                }
                 if lean_sorry_subj.contains(subj.id.as_str()) && c.modality == Modality::Necessary {
                     violation_codes.insert("E_LEAN_SORRY");
                     ok = false;
@@ -599,20 +630,24 @@ pub fn cross_check(
                 .and_then(|a| opts.artifacts.get(a))
                 .map(|b| sha256_hex(b))
                 .unwrap_or_default();
-            let cur_scope_sha = if subj.scope.is_empty() {
+            let has_scope_or_anchors = !subj.scope.is_empty() || !subj.anchors.is_empty();
+            let cur_scope_sha = if !has_scope_or_anchors {
                 String::new()
+            } else if let Some(files) = opts.scope_snapshots.get(&subj.id).filter(|m| !m.is_empty())
+            {
+                if !subj.anchors.is_empty() {
+                    compute_anchored_scope_sha256(&subj.anchors, files).unwrap_or_default()
+                } else {
+                    compute_scope_sha256(files)
+                }
             } else {
-                opts.scope_snapshots
-                    .get(&subj.id)
-                    .filter(|m| !m.is_empty())
-                    .map(compute_scope_sha256)
-                    .unwrap_or_default()
+                String::new()
             };
 
             if c.verdict.is_supporting() {
                 if let Some(claimed_out) = c.outcome {
                     let scope_drifted = |rec_scope: &str| -> bool {
-                        if subj.scope.is_empty() {
+                        if !has_scope_or_anchors {
                             !rec_scope.is_empty()
                         } else {
                             cur_scope_sha.is_empty() || rec_scope != cur_scope_sha

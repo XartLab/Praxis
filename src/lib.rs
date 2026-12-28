@@ -6,6 +6,7 @@
 //! with all existing tests) and provides thin filesystem/process adapters in `pin`, `praxis`,
 //! and `runner`.
 
+pub use praxis_kernel::anchor;
 pub use praxis_kernel::diff;
 pub use praxis_kernel::eval;
 pub use praxis_kernel::explain;
@@ -16,17 +17,22 @@ pub use praxis_kernel::ir;
 pub use praxis_kernel::module;
 pub use praxis_kernel::mutate;
 pub use praxis_kernel::obs;
+pub use praxis_kernel::onboard;
 pub use praxis_kernel::parser;
 pub use praxis_kernel::render;
+pub use praxis_kernel::review;
 pub use praxis_kernel::sarif;
+pub use praxis_kernel::sync;
 pub use praxis_kernel::trust;
 pub use praxis_kernel::vet;
 pub use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 
 pub mod accel;
 pub mod doctor;
+pub mod hook;
 pub mod pin;
 pub mod praxis;
+pub mod repo_cache;
 pub mod runner;
 pub mod scaffold;
 pub mod skill;

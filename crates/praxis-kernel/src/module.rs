@@ -277,6 +277,7 @@ pub fn load_linked_pure(
     let mut seen_decisions: BTreeMap<String, String> = BTreeMap::new();
     let mut seen_forbids: BTreeMap<String, String> = BTreeMap::new();
     let mut seen_glossaries: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_changes: BTreeMap<String, String> = BTreeMap::new();
     let mut seen_import_paths: BTreeSet<String> = BTreeSet::new();
 
     let mut timeline_offset: usize = 0;
@@ -375,6 +376,10 @@ pub fn load_linked_pure(
         for f in p.forbids {
             register_unique_id(&mut seen_forbids, "forbids", &f.id, mod_key)?;
             merged.forbids.push(f);
+        }
+        for ch in p.changes {
+            register_unique_id(&mut seen_changes, "change", &ch.id, mod_key)?;
+            merged.changes.push(ch);
         }
         if let Some(deps) = normalized_deps.get(mod_key) {
             for dep in deps {

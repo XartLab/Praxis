@@ -51,6 +51,7 @@ pub fn online_softmax_f32(logits: &[f32]) -> Vec<f32> {
     if logits.is_empty() {
         return Vec::new();
     }
+    // @px-label:start online_softmax_core
     let mut m = f32::NEG_INFINITY;
     let mut d = 0.0_f32;
     for &x in logits {
@@ -63,6 +64,7 @@ pub fn online_softmax_f32(logits: &[f32]) -> Vec<f32> {
         m = m_new;
     }
     logits.iter().map(|&x| (x - m).exp() / d).collect()
+    // @px-label:end online_softmax_core
 }
 
 /// Naive unshifted softmax in `f32`: deliberately overflows to `inf`/`NaN` for logits > 88.7.

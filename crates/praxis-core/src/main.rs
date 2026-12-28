@@ -288,17 +288,36 @@ fn load_artifacts_and_scopes_from_disk(
                 }
             }
         }
-        if !s.scope.is_empty()
+        let has_scope_or_anchors = !s.scope.is_empty() || !s.anchors.is_empty();
+        if has_scope_or_anchors
             && !scope_snapshots.contains_key(&s.id)
             && !scope_errors.contains_key(&s.id)
         {
-            match expand_scope_files(base_dir, &s.scope) {
-                Ok(files) => {
-                    scope_snapshots.insert(s.id.clone(), files);
+            let mut combined: ArtifactMap = ArtifactMap::new();
+            let mut had_scope_err = false;
+            if !s.scope.is_empty() {
+                match expand_scope_files(base_dir, &s.scope) {
+                    Ok(files) => {
+                        combined = files;
+                    }
+                    Err(e) => {
+                        scope_errors.insert(s.id.clone(), e);
+                        had_scope_err = true;
+                    }
                 }
-                Err(e) => {
-                    scope_errors.insert(s.id.clone(), e);
+            }
+            if !had_scope_err && !s.anchors.is_empty() {
+                for rel in praxis_kernel::anchor::anchor_referenced_files(&s.anchors) {
+                    if !combined.contains_key(&rel) {
+                        let p = base_dir.join(&rel);
+                        if let Ok(bytes) = fs::read(&p) {
+                            combined.insert(rel, bytes);
+                        }
+                    }
                 }
+            }
+            if !had_scope_err {
+                scope_snapshots.insert(s.id.clone(), combined);
             }
         }
     }

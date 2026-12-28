@@ -102,13 +102,14 @@ ask a_currency "多币种折算应按交易当日汇率还是月末统一汇率�
 | 目标 | 命令 / 原语 | 参考位置 |
 |---|---|---|
 | 技能自检、展示与受管安装 | `praxis skill list` / `praxis skill show <name>` / `praxis skill verify` | `src/skill.rs` |
-| 离线仓级盲点与契约体检 | `praxis vet f.px [--root .] [--git-commits 200] [--fail-on-blindspots] [--json]` | `tests/phase4_antt_depth.rs` |
-| 改代码前查受控契约与下游影响 | `praxis contract f.px --file <rel_path> [--json]` | `praxis.px` |
-| 洁净环境 + 增量 diff 变异目击 | `praxis observe f.px --subject s --slot without-holes --clean-env --witness-mutate [--diff-base HEAD~1] [--survivor-report s.json] [--jobs 4]` | `tests/phase4_antt_depth.rs` |
+| 离线仓级盲点与契约体检 | `praxis vet f.px [--root .] [--git-commits 200] [--no-cache] [--fail-on-blindspots] [--json]` | `tests/phase4_antt_depth.rs` |
+| 改代码前查受控契约与下游影响 | `praxis contract f.px --file <rel_path> [--json]`（含 `anchors` 与 `rejected_alternatives`） | `praxis.px` |
+| 洁净环境观测 + 零漂移声明同步 | `praxis observe f.px --subject s --slot without-holes --clean-env [--witness-mutate] --sync-claims` | `tests/phase7_ael_p0_usability.rs` |
+| 存量仓热点入驻 / 统一 PR 审阅 / 钩子 | `praxis onboard` / `praxis review f.px --base HEAD --format html` / `praxis hook install --target all` | `tests/phase7_ael_p0_usability.rs` |
 | 严槽全门禁核验 + 净室双复核 | `praxis-core f.px --git-base HEAD --slot without-holes --require-obs-log --require-clean-env --require-mutation-witness --min-kill-ratio 80 --cross-check` | `references/recipes.md` |
-| 往返双射交还文本 / 语义演进比对 | `praxis handback f.px --strict-jargon` / `praxis diff --base HEAD f.px --fail-on breaking` | `examples/v05/delegated_release.px` |
+| 往返双射交还文本 / 语义演进比对 | `praxis handback f.px --strict-jargon` / `praxis diff --base HEAD f.px --fail-on breaking`（含 `SignatureCompat`） | `examples/v05/delegated_release.px` |
 
-## 5. 常见报错码一对一速查（36 项全表见 `references/errors.md`）
+## 5. 常见报错码一对一速查（54 项全表见 `references/errors.md`）
 
 | 报错码 | 根因 | 最小修复 |
 |---|---|---|
@@ -119,6 +120,8 @@ ask a_currency "多币种折算应按交易当日汇率还是月末统一汇率�
 | `E_OBSERVER_MUTATED_SCOPE` | 观测命令执行期间修改了 `scope` 内源码（退出码 `3`） | 排查并移除测试脚本对源码目录的写副作用后重测 |
 | `E_NO_MUTATION_WITNESS` / `E_INVALID_MUTATION_WITNESS` | 缺失自动变异见证，或 `killed==0` / 变异体哈希未变动/过期 | 补强断言并对 `scope` 重跑 `--witness-mutate` |
 | `E_INVALID_SCOPE` / `E_STALE_OBSERVATION` | `scope` 越界/空匹配，或观测后改动了 `run`/`artifact`/`scope` | 修正 `scope` 并重跑观测更新 `obs_hash` 与 `seen_red` |
+| `E_ANCHOR_MALFORMED` / `E_ANCHOR_NOT_FOUND` / `E_ANCHOR_UNCLOSED` | `subject.anchors` 格式非法、目标标签/符号缺失或 `@px-label` 未闭合 | 修正锚点选择器或补齐成对 `@px-label:start/end` 标记 |
+| `E_SYNC_CLAIMS_PIN_DRIFT` | `--sync-claims` 写回后只读重算发现受锁定 `.pins` 漂移并已中止 | 检查声明块语法，严禁借回写修改受锁定规格体 |
 | `E_MODALITY_OVERCLAIM` / `E_DEPENDENCY_CYCLE` / `E_THE_NET_LOSSY` | 模态越界、`depends` 成环或交还回读失配/代码泄漏 | 降回合法模态、打破依赖环、修复交还文本与业务措辞 |
 
 ## 6. 防投机红线（不可违背）
@@ -130,6 +133,6 @@ ask a_currency "多币种折算应按交易当日汇率还是月末统一汇率�
 
 ## 7. 按节检索索引（Where to read more）
 
-- `skills/praxis/references/errors.md` & `skills/praxis/references/recipes.md`：全部 36 个 `E_*` 错误码、红队反模式目录与 4 个机检可运行配方
+- `skills/praxis/references/errors.md` & `skills/praxis/references/recipes.md`：全部 54 个 `E_*` 错误码、红队反模式目录与 4 个机检可运行配方
 - `skills/praxis-review/SKILL.md` / `skills/praxis-kernel-dev/SKILL.md` / `skills/praxis-init/SKILL.md`：独立审查、内核开发与外部仓库接入专责技能
 - `docs/SOUNDNESS_RECORD.md` & `docs/THREAT_MODEL.md`：`I1`–`I29` 不变量台账、变异杀伤矩阵、校准等级与 `†` 外生假设

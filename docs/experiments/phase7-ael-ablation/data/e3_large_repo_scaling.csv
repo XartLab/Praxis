@@ -1,0 +1,6 @@
+repo_files,scanned_files,cold_ms,warm_median_ms,one_edit_ms,nocache_median_ms,warm_speedup_x,byte_parity,edit_invalidation_parity
+50,50,12.97,12.14,11.46,12.79,1.05,1,1
+200,200,21.03,24.53,26.17,26.21,1.07,1,1
+500,500,36.09,31.13,31.52,34.25,1.1,1,1
+1000,1000,71.23,52.46,58.85,56.29,1.07,1,1
+2000,2000,115.76,93.27,106.68,108.03,1.16,1,1

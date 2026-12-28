@@ -65,3 +65,8 @@
 | `E_NONDETERMINISTIC_RUN` | `praxis` / `ref_oracle` | `subject` 声明 `deterministic_runs >= 2`，但重复执行次数不足或多次执行的输出摘要/误差不一致 | 固定随机种子并消除非确定性归约顺序，使用 `praxis observe --repeat <N>` 复测通过 |
 | `E_ACCEL_VERIFY_MISMATCH` | `accel` | 外部或并行加速引擎提交的候选提案经 `praxis-kernel` 回验后与内核权威判定不一致（`advice/` 不可信提案被拒） | 排查或弃用该加速插件，以 `praxis-kernel` 权威判定为准并保留复现日志 |
 | `E_STEP_LIMIT_EXCEEDED` | `eval` / `inquire` / `vet` / `praxis` / `ref_oracle` | 确定性步数预算（`--step-limit`）耗尽，防止组合爆炸或恶意深层图导致校验挂起 | 拆分过大有限世界或依赖图，或在核查规模合理后提高 `--step-limit` 上限 |
+| `E_ANCHOR_MALFORMED` | `anchor` / `praxis` / `ref_oracle` | `subject.anchors` 锚点格式不合法（缺少 `<rel_path>::<selector>`、含路径越界 `..`、空标签名或不支持的符号类型） | 改为合法锚点语法，如 `src/lib.rs::@px-label:core` 或 `src/lib.rs::fn compute` |
+| `E_ANCHOR_NOT_FOUND` | `anchor` / `praxis` / `ref_oracle` | `subject.anchors` 指向的源码文件缺失，或在目标文件中未找到对应的 `@px-label` 区间或符号定义 | 检查文件相对路径、标签名或函数/类型名称是否已重命名或删除，并同步更新契约 |
+| `E_ANCHOR_UNCLOSED` | `anchor` / `praxis` / `ref_oracle` | 源码中出现未闭合或重复配对的 `@px-label:start <name>` / `@px-label:end <name>` 标记 | 补齐成对闭合的 `@px-label:start` 与 `@px-label:end` 注释标记并移除重复标签 |
+| `E_SYNC_CLAIMS_PIN_DRIFT` | `sync` / `runner` | `praxis observe --sync-claims` 写回声明哈希后的只读重解析检测到任意 1 比特锁定规格（`.pins`）漂移，事务已自动中止 | 检查 `.px` 声明语法格式是否异常；严禁通过 `--sync-claims` 修改受锁定规格体 |
+

@@ -1,0 +1,10 @@
+metric,value,unit
+kernel_loc,20558,LOC
+core_loc,2145,LOC
+host_cli_loc,9982,LOC
+tests_loc,8531,LOC
+external_crates,0,count
+self_repo_vet_ms,9790.75,ms
+self_repo_review_ms,9638.4,ms
+self_repo_onboard_ms,1308.98,ms
+self_repo_exit_codes,"vet=0,review=0,onboard=0",rc

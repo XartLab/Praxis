@@ -12,6 +12,7 @@
 //!       automatic minimal distinguishing scenario via `inquire`)
 //! - P6/M3: Bilingual EN+ZH jargon firewall
 
+use crate::anchor::{compute_anchored_scope_sha256, parse_anchor_spec, AnchorError};
 use crate::eval::{eval_use, EvalStatus, UseEval};
 use crate::gate::{admit_program, downstream_dependents, GateReport};
 use crate::history::{sha256_hex, ResolvedHistory};
@@ -376,6 +377,14 @@ fn kill_ratio_meets_min(mw: &MutationWitnessMeta, min_pct: u8) -> bool {
 
 fn record_is_zero_tests(rec: &ObservationRecord) -> bool {
     !rec.vacuous_reason.is_empty()
+}
+
+fn anchor_resolution_ok(res: &Result<String, AnchorError>) -> bool {
+    res.is_ok()
+}
+
+fn anchored_scope_matches(expected: &str, observed: &str) -> bool {
+    !expected.is_empty() && expected == observed
 }
 
 fn device_requirement_satisfied(required: Option<DeviceTarget>, rec: &ObservationRecord) -> bool {
@@ -1428,6 +1437,70 @@ pub fn verify_praxis_pure(
         }
     }
 
+    let mut invalid_anchor_subjects: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    for s in &prog.subjects {
+        if s.anchors.is_empty() {
+            continue;
+        }
+        let mut bad: Option<(&'static str, String)> = None;
+        for raw_a in &s.anchors {
+            if let Err(err) = parse_anchor_spec(raw_a) {
+                bad = Some((err.code, err.to_string()));
+                break;
+            }
+        }
+        if bad.is_none() {
+            if let Some(files) = opts.scope_snapshots.get(&s.id) {
+                let res = compute_anchored_scope_sha256(&s.anchors, files);
+                if !anchor_resolution_ok(&res) {
+                    if let Err(err) = res {
+                        bad = Some((err.code, err.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some((code, msg)) = bad {
+            hard_violations.push(HardViolation {
+                code,
+                line: s.line,
+                entity: s.id.clone(),
+                message: format!("subject '{}': {}", s.id, msg),
+            });
+            invalid_anchor_subjects.insert(s.id.clone(), (code, msg));
+        }
+    }
+
+    for ch in &prog.changes {
+        axioms.push(AxiomEntry {
+            category: "CHANGE_WINDOW",
+            entity: ch.id.clone(),
+            detail: format!(
+                "audited multi-PR change window allows=[{}] expires={} by={} — {}",
+                ch.allows.join(", "),
+                ch.expires,
+                ch.by.as_deref().unwrap_or("unspecified"),
+                ch.reason
+            ),
+        });
+        numbered_assumptions.push(NumberedAssumption {
+            id: ac.next_id(AssumptionGroup::HumanBoundary),
+            group: AssumptionGroup::HumanBoundary,
+            category: "CHANGE_WINDOW",
+            entity: ch.id.clone(),
+            summary: format!(
+                "temporary change window '{}' permits edits to [{}] until {}",
+                ch.id,
+                ch.allows.join(", "),
+                ch.expires
+            ),
+            evidence_basis: "pinned `change` window declaration".to_string(),
+            calibration: EvidenceCalibration::Manual,
+            affected_relations: ch.allows.clone(),
+            breakable_by: "stale or unclosed change window left open past expiration".to_string(),
+            agent_exploitable: false,
+        });
+    }
+
     // Active (non-retracted) claims index for seen-green baseline lookups.
     let active_claims: Vec<&Claim> = prog
         .claims
@@ -1702,6 +1775,9 @@ pub fn verify_praxis_pure(
                     });
                     claim_ok = false;
                 }
+                if invalid_anchor_subjects.contains_key(&subj.id) {
+                    claim_ok = false;
+                }
                 if lean_sorry_subjects.contains(&subj.id) && c.modality == Modality::Necessary {
                     hard_violations.push(HardViolation {
                         code: "E_LEAN_SORRY",
@@ -1748,21 +1824,27 @@ pub fn verify_praxis_pure(
                     .unwrap_or_default(),
                 None => String::new(),
             };
-            let cur_scope_sha = if subj.scope.is_empty() {
+            let has_scope_or_anchors = !subj.scope.is_empty() || !subj.anchors.is_empty();
+            let cur_scope_sha = if !has_scope_or_anchors {
                 String::new()
+            } else if let Some(files) = opts.scope_snapshots.get(&subj.id).filter(|m| !m.is_empty())
+            {
+                if !subj.anchors.is_empty() {
+                    compute_anchored_scope_sha256(&subj.anchors, files).unwrap_or_default()
+                } else {
+                    compute_scope_sha256(files)
+                }
             } else {
-                opts.scope_snapshots
-                    .get(&subj.id)
-                    .filter(|m| !m.is_empty())
-                    .map(compute_scope_sha256)
-                    .unwrap_or_default()
+                String::new()
             };
 
             if c.verdict.is_supporting() {
                 if let Some(claimed_outcome) = c.outcome {
                     let check_scope_drifted = |rec: &ObservationRecord| -> bool {
-                        if subj.scope.is_empty() {
+                        if !has_scope_or_anchors {
                             !rec.scope_sha256.is_empty()
+                        } else if !subj.anchors.is_empty() {
+                            !anchored_scope_matches(&cur_scope_sha, &rec.scope_sha256)
                         } else {
                             cur_scope_sha.is_empty() || rec.scope_sha256 != cur_scope_sha
                         }
@@ -3316,13 +3398,16 @@ pub struct ContractRelation {
     pub honest_tier: String,
     pub subject_ids: Vec<String>,
     pub downstream_relations: Vec<String>,
+    pub rejected_alternatives: Vec<String>,
 }
 
-/// Pre-edit contract report showing all subjects, relations, blast radius, and commands covering a file.
+/// Pre-edit contract report showing all subjects, anchors, forbids, relations, blast radius, and commands covering a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractReport {
     pub target_file: String,
     pub matched_subjects: Vec<String>,
+    pub bound_anchors: Vec<(String, String)>,
+    pub forbid_rules: Vec<(String, String)>,
     pub relations: Vec<ContractRelation>,
     pub run_commands: Vec<(String, String)>,
 }
@@ -3338,8 +3423,9 @@ fn normalize_contract_path(p: &str) -> String {
 /// Pure zero-I/O pre-edit contract query (`praxis contract <file.px> --file <path>`).
 ///
 /// Matches `target_file` against each subject's expanded `scope` file list (`subject_files`),
-/// declared `artifact`, or literal `scope` entries, then returns every governed relation,
-/// its transitive downstream `depends` blast radius, and exact observation commands.
+/// declared `artifact`, literal `scope` entries, or `anchors` file paths, plus matching
+/// architectural `forbids` rules, then returns every governed relation, its rejected
+/// alternatives, its transitive downstream `depends` blast radius, and exact observation commands.
 pub fn contract_for_file(
     prog: &Program,
     report: &PraxisReport,
@@ -3349,16 +3435,28 @@ pub fn contract_for_file(
     let norm_target = normalize_contract_path(target_file);
     let mut matched_subjects = Vec::new();
     let mut matched_set = BTreeSet::new();
+    let mut bound_anchors = Vec::new();
     let mut run_commands = Vec::new();
 
     for s in &prog.subjects {
         let mut hit = false;
-        if let Some(files) = subject_files.get(&s.id) {
-            if files
-                .iter()
-                .any(|f| normalize_contract_path(f) == norm_target)
-            {
-                hit = true;
+        let mut s_anchors = Vec::new();
+        for a in &s.anchors {
+            if let Ok(spec) = crate::anchor::parse_anchor_spec(a) {
+                if normalize_contract_path(&spec.rel_path) == norm_target {
+                    hit = true;
+                    s_anchors.push((s.id.clone(), a.clone()));
+                }
+            }
+        }
+        if !hit {
+            if let Some(files) = subject_files.get(&s.id) {
+                if files
+                    .iter()
+                    .any(|f| normalize_contract_path(f) == norm_target)
+                {
+                    hit = true;
+                }
             }
         }
         if !hit {
@@ -3378,9 +3476,29 @@ pub fn contract_for_file(
         }
         if hit && matched_set.insert(s.id.clone()) {
             matched_subjects.push(s.id.clone());
+            bound_anchors.extend(s_anchors);
             if let Some(cmd) = &s.run {
                 run_commands.push((s.id.clone(), cmd.clone()));
             }
+        }
+    }
+
+    let mut forbid_rules = Vec::new();
+    for fr in &prog.forbids {
+        if fr
+            .from
+            .iter()
+            .any(|pat| crate::vet::path_matches_rule_pattern(&norm_target, pat))
+        {
+            forbid_rules.push((
+                fr.id.clone(),
+                format!(
+                    "{} -/> {} ({})",
+                    fr.from.join(", "),
+                    fr.to.join(", "),
+                    fr.reason
+                ),
+            ));
         }
     }
 
@@ -3415,6 +3533,7 @@ pub fn contract_for_file(
                 honest_tier: re.honest_tier.as_str().to_string(),
                 subject_ids: rel_subjects,
                 downstream_relations: downstream,
+                rejected_alternatives: re.relation.rejected_alternatives.clone(),
             });
         }
     }
@@ -3422,6 +3541,8 @@ pub fn contract_for_file(
     ContractReport {
         target_file: norm_target,
         matched_subjects,
+        bound_anchors,
+        forbid_rules,
         relations,
         run_commands,
     }
@@ -3430,15 +3551,32 @@ pub fn contract_for_file(
 pub fn contract_to_text(rep: &ContractReport) -> String {
     let mut lines = Vec::new();
     lines.push(format!("CONTRACT FOR FILE: {}", rep.target_file));
-    if rep.matched_subjects.is_empty() {
-        lines.push("  (no declared subject covers this file via scope or artifact)".to_string());
+    if rep.matched_subjects.is_empty() && rep.forbid_rules.is_empty() {
+        lines.push("  (no declared subject or forbid rule covers this file)".to_string());
         return lines.join("\n");
     }
-    lines.push(format!(
-        "  Matched subjects ({}): {}",
-        rep.matched_subjects.len(),
-        rep.matched_subjects.join(", ")
-    ));
+    if !rep.matched_subjects.is_empty() {
+        lines.push(format!(
+            "  Matched subjects ({}): {}",
+            rep.matched_subjects.len(),
+            rep.matched_subjects.join(", ")
+        ));
+    }
+    if !rep.bound_anchors.is_empty() {
+        lines.push(format!("  Bound anchors ({}):", rep.bound_anchors.len()));
+        for (sid, a) in &rep.bound_anchors {
+            lines.push(format!("    - {sid}: {a}"));
+        }
+    }
+    if !rep.forbid_rules.is_empty() {
+        lines.push(format!(
+            "  Architecture forbids ({}):",
+            rep.forbid_rules.len()
+        ));
+        for (fid, desc) in &rep.forbid_rules {
+            lines.push(format!("    - {fid}: {desc}"));
+        }
+    }
     lines.push(format!("  Governed relations ({}):", rep.relations.len()));
     for r in &rep.relations {
         let down = if r.downstream_relations.is_empty() {
@@ -3456,6 +3594,9 @@ pub fn contract_to_text(rep: &ContractReport) -> String {
             down,
             r.claim_text
         ));
+        for rej in &r.rejected_alternatives {
+            lines.push(format!("      REJECTED ALTERNATIVE (do not regress): {rej}"));
+        }
     }
     if !rep.run_commands.is_empty() {
         lines.push("  Re-observe commands after editing:".to_string());
@@ -3472,6 +3613,28 @@ pub fn contract_to_json(rep: &ContractReport) -> String {
         .iter()
         .map(|s| format!("\"{}\"", escape_str(s)))
         .collect();
+    let anchors_j: Vec<String> = rep
+        .bound_anchors
+        .iter()
+        .map(|(sid, a)| {
+            format!(
+                "{{\"subject\":\"{}\",\"anchor\":\"{}\"}}",
+                escape_str(sid),
+                escape_str(a)
+            )
+        })
+        .collect();
+    let forbids_j: Vec<String> = rep
+        .forbid_rules
+        .iter()
+        .map(|(fid, desc)| {
+            format!(
+                "{{\"id\":\"{}\",\"rule\":\"{}\"}}",
+                escape_str(fid),
+                escape_str(desc)
+            )
+        })
+        .collect();
     let rels_j: Vec<String> = rep
         .relations
         .iter()
@@ -3486,15 +3649,21 @@ pub fn contract_to_json(rep: &ContractReport) -> String {
                 .iter()
                 .map(|s| format!("\"{}\"", escape_str(s)))
                 .collect();
+            let rej: Vec<String> = r
+                .rejected_alternatives
+                .iter()
+                .map(|s| format!("\"{}\"", escape_str(s)))
+                .collect();
             format!(
-                "{{\"relation_id\":\"{}\",\"under_tobe\":\"{}\",\"claim_text\":\"{}\",\"status\":\"{}\",\"honest_tier\":\"{}\",\"subjects\":[{}],\"downstream_relations\":[{}]}}",
+                "{{\"relation_id\":\"{}\",\"under_tobe\":\"{}\",\"claim_text\":\"{}\",\"status\":\"{}\",\"honest_tier\":\"{}\",\"subjects\":[{}],\"downstream_relations\":[{}],\"rejected_alternatives\":[{}]}}",
                 escape_str(&r.relation_id),
                 escape_str(&r.under_tobe),
                 escape_str(&r.claim_text),
                 escape_str(&r.status_tag),
                 escape_str(&r.honest_tier),
                 sids.join(","),
-                down.join(",")
+                down.join(","),
+                rej.join(",")
             )
         })
         .collect();
@@ -3510,9 +3679,11 @@ pub fn contract_to_json(rep: &ContractReport) -> String {
         })
         .collect();
     format!(
-        "{{\"target_file\":\"{}\",\"matched_subjects\":[{}],\"relations\":[{}],\"run_commands\":[{}]}}",
+        "{{\"target_file\":\"{}\",\"matched_subjects\":[{}],\"bound_anchors\":[{}],\"forbid_rules\":[{}],\"relations\":[{}],\"run_commands\":[{}]}}",
         escape_str(&rep.target_file),
         subjects_j.join(","),
+        anchors_j.join(","),
+        forbids_j.join(","),
         rels_j.join(","),
         cmds_j.join(",")
     )

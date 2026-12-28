@@ -6,7 +6,9 @@
 //! builder (`praxis apply-decision` command generator).
 
 use crate::history::ResolvedHistory;
-use crate::ir::{escape_str, Determinacy, DeviceTarget, Modality, Program, SubjectKind};
+use crate::ir::{
+    escape_str, ChangeWindow, Determinacy, DeviceTarget, Modality, Program, SubjectKind,
+};
 use crate::praxis::{AskState, HonestTier, PraxisReport, RelationEval, RelationStatus};
 use crate::vet::{audit_program_deception_pure, ContractDeceptionFinding, VetReport};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +26,7 @@ pub struct SubjectPlainView {
     pub device_plain_zh: String,
     pub numerical_bounds: Vec<String>,
     pub scope_patterns: Vec<String>,
+    pub anchors: Vec<String>,
     pub resolved_files: Vec<String>,
 }
 
@@ -41,6 +44,7 @@ pub struct PromiseCard {
     pub modality_summary_zh: String,
     pub log_verified: bool,
     pub dependencies: Vec<String>,
+    pub rejected_alternatives: Vec<String>,
     pub subjects: Vec<SubjectPlainView>,
     pub warning_notes: Vec<String>,
 }
@@ -86,6 +90,7 @@ pub struct ContractBook {
     pub sections: Vec<IntentSection>,
     pub unbound_subjects: Vec<SubjectPlainView>,
     pub forbids: Vec<ForbidPlainRule>,
+    pub active_changes: Vec<ChangeWindow>,
     pub deception_findings: Vec<ContractDeceptionFinding>,
     pub open_asks: Vec<AskState>,
 }
@@ -312,6 +317,7 @@ pub fn build_contract_book(
                         device_plain_zh: dev_zh.to_string(),
                         numerical_bounds: bounds,
                         scope_patterns: s.scope.clone(),
+                        anchors: s.anchors.clone(),
                         resolved_files,
                     });
                 }
@@ -347,6 +353,21 @@ pub fn build_contract_book(
                 None => "AI/核验方代拟（等待你确认或修改）".to_string(),
             };
 
+            let mut rejected_alternatives = rel.rejected_alternatives.clone();
+            for a in prog
+                .asks
+                .iter()
+                .filter(|a| a.relation.as_deref() == Some(rel.id.as_str()))
+            {
+                for d in prog.decisions.iter().filter(|d| d.ask_id == a.id) {
+                    for alt in &d.rejected_alternatives {
+                        if !rejected_alternatives.contains(alt) {
+                            rejected_alternatives.push(alt.clone());
+                        }
+                    }
+                }
+            }
+
             promises.push(PromiseCard {
                 relation_id: rel.id.clone(),
                 statement: rel.statement.clone(),
@@ -359,6 +380,7 @@ pub fn build_contract_book(
                 modality_summary_zh: modality_zh,
                 log_verified,
                 dependencies: rel.depends.clone(),
+                rejected_alternatives,
                 subjects,
                 warning_notes,
             });
@@ -432,6 +454,7 @@ pub fn build_contract_book(
             device_plain_zh: dev_zh.to_string(),
             numerical_bounds: bounds,
             scope_patterns: s.scope.clone(),
+            anchors: s.anchors.clone(),
             resolved_files,
         });
     }
@@ -459,6 +482,7 @@ pub fn build_contract_book(
         sections,
         unbound_subjects,
         forbids,
+        active_changes: prog.changes.clone(),
         deception_findings,
         open_asks,
     }
@@ -558,6 +582,12 @@ pub fn render_contract_book_text(book: &ContractBook) -> String {
                     p.dependencies.join(", ")
                 ));
             }
+            if !p.rejected_alternatives.is_empty() {
+                out.push_str(&format!(
+                    "    · 历史已否决方案（严禁走回头路）：{}\n",
+                    p.rejected_alternatives.join("；")
+                ));
+            }
             if p.subjects.is_empty() {
                 out.push_str("    · 验收手段：尚未绑定实际执行命令或形式证明\n");
             } else {
@@ -577,6 +607,12 @@ pub fn render_contract_book_text(book: &ContractBook) -> String {
                         out.push_str(&format!(
                             "      数值/资源红线：{}\n",
                             s.numerical_bounds.join("；")
+                        ));
+                    }
+                    if !s.anchors.is_empty() {
+                        out.push_str(&format!(
+                            "      精细代码锚点：{}\n",
+                            s.anchors.join(", ")
                         ));
                     }
                     if !s.resolved_files.is_empty() {
@@ -637,6 +673,19 @@ pub fn render_contract_book_text(book: &ContractBook) -> String {
                 fr.from.join(", "),
                 fr.to.join(", "),
                 fr.reason
+            ));
+        }
+    }
+    if !book.active_changes.is_empty() {
+        out.push_str("\n【受审计重构窗口（change）】\n");
+        for ch in &book.active_changes {
+            out.push_str(&format!(
+                "  ~ [{}] 允许变更 [{}]（有效期：{}，签批：{}）—— {}\n",
+                ch.id,
+                ch.allows.join(", "),
+                ch.expires,
+                ch.by.as_deref().unwrap_or("未具名"),
+                ch.reason
             ));
         }
     }
@@ -1099,6 +1148,14 @@ th { color: var(--muted); font-weight: 700; }
                         escape_html(&s.numerical_bounds.join("；"))
                     ));
                 }
+                if !s.anchors.is_empty() {
+                    let anc: Vec<String> = s
+                        .anchors
+                        .iter()
+                        .map(|a| format!("<code>{}</code>", escape_html(a)))
+                        .collect();
+                    hw_desc.push_str(&format!("<br><strong>语义锚点：</strong>{}", anc.join(" ")));
+                }
                 if !s.resolved_files.is_empty() {
                     let preview: Vec<String> = s
                         .resolved_files
@@ -1114,6 +1171,13 @@ th { color: var(--muted); font-weight: 700; }
                     hw_desc.push_str(&format!("<br>锁定源码：{}{}", preview.join(" "), extra));
                 }
                 html.push_str(&format!("<div class=\"kv\"><b>硬件/数值红线与锁定代码</b>{hw_desc}</div>"));
+                html.push_str("</div>");
+            }
+            if !p.rejected_alternatives.is_empty() {
+                html.push_str("<div class=\"kv\" style=\"margin-top:8px;\"><b>已否决替代方案（切勿回退）</b>");
+                for rej in &p.rejected_alternatives {
+                    html.push_str(&format!("<div>✗ {}</div>", escape_html(rej)));
+                }
                 html.push_str("</div>");
             }
             if !p.warning_notes.is_empty() {
@@ -1151,6 +1215,14 @@ th { color: var(--muted); font-weight: 700; }
                     escape_html(&s.numerical_bounds.join("；"))
                 ));
             }
+            if !s.anchors.is_empty() {
+                let anc: Vec<String> = s
+                    .anchors
+                    .iter()
+                    .map(|a| format!("<code>{}</code>", escape_html(a)))
+                    .collect();
+                hw_desc.push_str(&format!("<br><strong>语义锚点：</strong>{}", anc.join(" ")));
+            }
             if !s.scope_patterns.is_empty() {
                 hw_desc.push_str(&format!(
                     "<br><strong>声明源码范围：</strong>{}",
@@ -1172,6 +1244,34 @@ th { color: var(--muted); font-weight: 700; }
                 escape_html(&fr.from.join(", ")),
                 escape_html(&fr.to.join(", ")),
                 escape_html(&fr.reason)
+            ));
+        }
+        html.push_str("</tbody></table></section>\n");
+    }
+
+    if !book.active_changes.is_empty() {
+        html.push_str("<section class=\"card\"><h2>已授权变更窗口（change）</h2><table><thead><tr><th>变更单</th><th>允许影响范围</th><th>授权人 / 截止</th><th>原因</th></tr></thead><tbody>");
+        for ch in &book.active_changes {
+            let allows = if ch.allows.is_empty() {
+                "（未限定）".to_string()
+            } else {
+                ch.allows.join(", ")
+            };
+            let meta = format!(
+                "{} / {}",
+                ch.by.as_deref().unwrap_or("未标注"),
+                if ch.expires.is_empty() {
+                    "未设截止"
+                } else {
+                    ch.expires.as_str()
+                }
+            );
+            html.push_str(&format!(
+                "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                escape_html(&ch.id),
+                escape_html(&allows),
+                escape_html(&meta),
+                escape_html(&ch.reason)
             ));
         }
         html.push_str("</tbody></table></section>\n");

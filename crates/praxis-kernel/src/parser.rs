@@ -5,10 +5,10 @@
 //!   claim <id> for <relation_id> { ..., [obs_hash="<hex_prefix>"] }
 
 use crate::ir::{
-    AllowTerm, AskItem, AttrMap, BrokeEvent, Claim, ClaimVerdict, DecisionEvent, Determinacy,
-    DeviceTarget, Event, EventKind, ForbidRule, GlossaryDecl, ImportDecl, Modality, Outcome,
-    Program, Rational, Relation, Situation, Subject, SubjectKind, Tobe, TobeChange, UseSpec, Value,
-    World,
+    AllowTerm, AskItem, AttrMap, BrokeEvent, ChangeWindow, Claim, ClaimVerdict, DecisionEvent,
+    Determinacy, DeviceTarget, Event, EventKind, ForbidRule, GlossaryDecl, ImportDecl, Modality,
+    Outcome, Program, Rational, Relation, Situation, Subject, SubjectKind, Tobe, TobeChange,
+    UseSpec, Value, World,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -487,6 +487,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
     let mut ask_ids = BTreeSet::new();
     let mut decision_ids = BTreeSet::new();
     let mut forbid_ids = BTreeSet::new();
+    let mut change_ids = BTreeSet::new();
     let mut glossary_ids = BTreeSet::new();
     let mut timeline_seq: usize = 0;
 
@@ -945,6 +946,18 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 let author = take_opt_str_rich(&mut fields, "author", &ctx, line)?;
                 let use_name = take_opt_str_rich(&mut fields, "use", &ctx, line)?;
                 let depends = take_opt_list_rich(&mut fields, "depends");
+                let rej_short = take_opt_list_rich(&mut fields, "rejected");
+                let rej_long = take_opt_list_rich(&mut fields, "rejected_alternatives");
+                if !rej_short.is_empty() && !rej_long.is_empty() {
+                    return Err(format!(
+                        "line {line}: relation '{id}' cannot specify both 'rejected' and 'rejected_alternatives'"
+                    ));
+                }
+                let rejected_alternatives = if !rej_short.is_empty() {
+                    rej_short
+                } else {
+                    rej_long
+                };
                 let determinacy = match take_opt_str_rich(&mut fields, "determinacy", &ctx, line)? {
                     Some(ds) => Determinacy::parse(&ds).ok_or_else(|| {
                         format!(
@@ -964,6 +977,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     use_name,
                     depends,
                     determinacy,
+                    rejected_alternatives,
                     line,
                 });
                 cur.expect_stmt_end(line)?;
@@ -1013,6 +1027,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 let instrument = take_opt_str_rich(&mut fields, "instrument", &ctx, line)?;
                 let artifact = take_opt_str_rich(&mut fields, "artifact", &ctx, line)?;
                 let scope = take_opt_list_rich(&mut fields, "scope");
+                let anchors = take_opt_list_rich(&mut fields, "anchors");
                 let probe_fail = take_opt_str_rich(&mut fields, "probe_fail", &ctx, line)?;
                 let green = take_opt_str_rich(&mut fields, "green", &ctx, line)?;
                 let red = take_opt_str_rich(&mut fields, "red", &ctx, line)?;
@@ -1103,6 +1118,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     instrument,
                     artifact,
                     scope,
+                    anchors,
                     probe_fail,
                     green,
                     red,
@@ -1340,6 +1356,24 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 if decision.trim().is_empty() {
                     return Err(format!("line {line}: decide '{id}' text cannot be empty"));
                 }
+                let mut rejected_alternatives = Vec::new();
+                if matches!(cur.peek().map(|t| &t.kind), Some(TokKind::LBrace)) {
+                    let ctx = format!("decide '{id}'");
+                    let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                    let rej_short = take_opt_list_rich(&mut fields, "rejected");
+                    let rej_long = take_opt_list_rich(&mut fields, "rejected_alternatives");
+                    if !rej_short.is_empty() && !rej_long.is_empty() {
+                        return Err(format!(
+                            "line {line}: decide '{id}' cannot specify both 'rejected' and 'rejected_alternatives'"
+                        ));
+                    }
+                    rejected_alternatives = if !rej_short.is_empty() {
+                        rej_short
+                    } else {
+                        rej_long
+                    };
+                    ensure_no_extra_fields_rich(&fields, &ctx, line)?;
+                }
                 let tseq = timeline_seq;
                 timeline_seq += 1;
                 prog.decisions.push(DecisionEvent {
@@ -1349,6 +1383,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     ask_id,
                     by,
                     decision,
+                    rejected_alternatives,
                 });
                 cur.expect_stmt_end(line)?;
             }
@@ -1381,6 +1416,47 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     reason,
                     from,
                     to,
+                    line,
+                });
+                cur.expect_stmt_end(line)?;
+            }
+            "change" => {
+                let id = cur.expect_ident("change window id", line)?;
+                if !change_ids.insert(id.clone()) {
+                    return Err(format!("line {line}: duplicate change id '{id}'"));
+                }
+                let reason = cur.expect_str("change window reason", line)?;
+                if reason.trim().is_empty() {
+                    return Err(format!("line {line}: change '{id}' reason cannot be empty"));
+                }
+                let ctx = format!("change '{id}'");
+                let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
+                let allows = take_opt_list_rich(&mut fields, "allows");
+                let expires = take_opt_str_rich(&mut fields, "expires", &ctx, line)?.ok_or_else(
+                    || {
+                        format!(
+                            "line {line}: change '{id}' requires 'expires=\"<rev_or_date>\"'"
+                        )
+                    },
+                )?;
+                if expires.trim().is_empty() {
+                    return Err(format!(
+                        "line {line}: change '{id}' expires cannot be empty"
+                    ));
+                }
+                let by = take_opt_str_rich(&mut fields, "by", &ctx, line)?;
+                ensure_no_extra_fields_rich(&fields, &ctx, line)?;
+                if allows.is_empty() {
+                    return Err(format!(
+                        "line {line}: change '{id}' requires non-empty 'allows=[...]' list"
+                    ));
+                }
+                prog.changes.push(ChangeWindow {
+                    id,
+                    reason,
+                    allows,
+                    expires,
+                    by,
                     line,
                 });
                 cur.expect_stmt_end(line)?;

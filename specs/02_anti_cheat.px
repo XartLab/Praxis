@@ -100,27 +100,27 @@ claim c_mut_i for r_anti_false_green {
     modality=cases,
     subject=s_mut_i,
     outcome=green,
-    obs_hash="162ff0ef00b3",
-    seen_red="154bf05aa177",
-    rev="0.5.0-hardened-p6"
+    obs_hash="e5678f7b9321",
+    seen_red="5fe8b6b6b407",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_mut_ii for r_anti_false_red {
     modality=cases,
     subject=s_mut_ii,
     outcome=green,
-    obs_hash="681e1810c717",
-    seen_red="558c9e97fde2",
-    rev="0.5.0-hardened-p6"
+    obs_hash="f70b1a192c2d",
+    seen_red="2d45a00ee6c2",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_mut_iii for r_modality_bound {
     modality=cases,
     subject=s_mut_iii,
     outcome=green,
-    obs_hash="0e8b97aa7fca",
-    seen_red="a4d28fed9a8b",
-    rev="0.5.0-hardened-p6"
+    obs_hash="aef6e6248ecb",
+    seen_red="8d8331b9b664",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_mut_iv for r_anti_circular {
@@ -136,25 +136,25 @@ claim c_taint_vague_diff for r_taint_vague_diff {
     modality=cases,
     subject=s_taint_vague_diff,
     outcome=green,
-    obs_hash="74aa8b704376",
-    seen_red="0a1175eca345",
-    rev="0.5.0-hardened-p6"
+    obs_hash="f4e067100644",
+    seen_red="5c9df217f2f5",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_seen_red_dual for r_seen_red_dual {
     modality=cases,
     subject=s_seen_red_dual,
     outcome=green,
-    obs_hash="4a2671e97612",
-    seen_red="c43290776c70",
-    rev="0.5.0-hardened-p6"
+    obs_hash="03d47b9ba47b",
+    seen_red="5a3cbd29f954",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_phase5_p0_zero_test_and_sync for r_phase5_p0_zero_test_and_sync {
     modality=cases,
     subject=s_phase5_p0_zero_test_and_sync,
     outcome=green,
-    obs_hash="2b6ef52dad22",
-    seen_red="6034f961db8a",
-    rev="0.5.0-hardened-p6"
+    obs_hash="ae3f55f9ded0",
+    seen_red="27b5025e566d",
+    rev="0.5.0-hardened-p7"
 }

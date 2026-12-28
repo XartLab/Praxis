@@ -1,1 +1,9 @@
-* text eol=lf
+* text=auto eol=lf
+*.png binary -eol
+*.jpg binary -eol
+*.jpeg binary -eol
+*.webp binary -eol
+*.pdf binary -eol
+*.zip binary -eol
+*.bundle binary -eol
+

@@ -89,52 +89,52 @@ claim c_mut_v for r_anti_tamper {
     modality=cases,
     subject=s_mut_v,
     outcome=green,
-    obs_hash="491e2d8212f6",
-    seen_red="79d89775ca7c",
-    rev="0.5.0-hardened-p6"
+    obs_hash="4d8d601a2644",
+    seen_red="7243cb471fd0",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_obs_binding for r_claim_log_binding {
     modality=cases,
     subject=s_obs_binding_core,
     outcome=green,
-    obs_hash="3a1cf4be5d3f",
-    seen_red="850f4b198512",
-    rev="0.5.0-hardened-p6"
+    obs_hash="74e440255d99",
+    seen_red="d79d123b9ca9",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_scope_binding for r_scope_binding {
     modality=cases,
     subject=s_scope_binding,
     outcome=green,
-    obs_hash="ac7620b2545e",
-    seen_red="0b84fa1de2cb",
-    rev="0.5.0-hardened-p6"
+    obs_hash="0d7648302f36",
+    seen_red="0900e25d6932",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_git_trust_anchor for r_git_trust_anchor {
     modality=cases,
     subject=s_git_trust_anchor,
     outcome=green,
-    obs_hash="20b6b73802f7",
-    seen_red="4082ee8006a3",
-    rev="0.5.0-hardened-p6"
+    obs_hash="a5a2c3e2157f",
+    seen_red="380e03384369",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_mutation_witness_and_parallel for r_mutation_witness_and_parallel {
     modality=cases,
     subject=s_mutation_witness_and_parallel,
     outcome=green,
-    obs_hash="ee722ea3f0bd",
-    seen_red="524e82bd2710",
-    rev="0.5.0-hardened-p6"
+    obs_hash="ca78f7b963fe",
+    seen_red="8342ac0165d7",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_phase4_slot_adequacy_hygiene for r_phase4_slot_adequacy_hygiene {
     modality=cases,
     subject=s_phase4_slot_adequacy_hygiene,
     outcome=green,
-    obs_hash="7379eef41919",
-    seen_red="04d6a8abd052",
-    rev="0.5.0-hardened-p6"
+    obs_hash="a282bcb856a0",
+    seen_red="ee485dbbfc2e",
+    rev="0.5.0-hardened-p7"
 }

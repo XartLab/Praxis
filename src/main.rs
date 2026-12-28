@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use praxis::accel::{native_parallel_probe_proposal, run_accelerated_eval, AccelMode};
+use praxis::anchor::{anchor_referenced_files, diff_subject_anchors, AnchorDiffEntry};
 use praxis::diff::{diff_programs, diff_to_json, diff_to_text};
 use praxis::doctor::run_doctor;
 use praxis::eval::{
@@ -11,11 +12,13 @@ use praxis::explain::{
     DraftSpecInput,
 };
 use praxis::history::{NodeStatus, ResolvedHistory};
+use praxis::hook::{install_hooks, uninstall_hooks, verify_hooks, HookTarget};
 use praxis::inquire::{
     inquire_adaptive, inquire_adaptive_budgeted, inquire_batch, BatchOutcome, PlanNode, Strategy,
 };
-use praxis::ir::{escape_str, DeviceTarget, StepBudget, SubjectKind, Value};
+use praxis::ir::{escape_str, DeviceTarget, Program, StepBudget, SubjectKind, Value};
 use praxis::mutate::MutOperator;
+use praxis::onboard::{compute_onboard_from_inputs, render_onboard_json, render_onboard_text};
 use praxis::pin::{
     compute_pins, compute_spec_pins_pure, read_pins_file, verify_pins, write_pins_file, PinDrift,
     EXIT_SPEC_TAMPER,
@@ -25,11 +28,18 @@ use praxis::praxis::{
     VerifyOptions,
 };
 use praxis::render::{render_handback, render_handback_html, render_handback_verified};
+use praxis::repo_cache::{
+    collect_repo_vettable_files_pruned, load_source_contents_parallel, scan_repo_index,
+};
+use praxis::review::{
+    build_pr_review, render_pr_review_html, render_pr_review_json, render_pr_review_text,
+    ReviewVerdict,
+};
 use praxis::runner::{
     compute_kill_ratio_pct, observe_all_in_part_with_options, observe_subject_with_options,
     observe_subject_witness_fail_with_options, observe_subject_witness_mutate, read_and_verify_log,
-    record_to_json, replay_log, InPartSummary, MutateWitnessOptions, ObserveRunOptions,
-    RunnerError,
+    record_to_json, replay_log, sync_claims_from_log, InPartSummary, MutateWitnessOptions,
+    ObserveRunOptions, RunnerError,
 };
 use praxis::sarif::{
     check_report_to_sarif, mutation_survivors_to_sarif, vet_report_to_sarif, SarifSurvivorLoc,
@@ -39,7 +49,7 @@ use praxis::skill::{
     install_skills, list_skills_output, show_skill_output, verify_installed_skills,
 };
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
-use praxis::vet::{is_vettable_source_path, vet_program_deep_budgeted, vet_to_json, vet_to_text};
+use praxis::vet::{vet_program_deep_budgeted, vet_to_json, vet_to_text};
 use praxis::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -60,11 +70,14 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, repo vet, contract legibility book, dual-layer GPU/numerical verification, pure-Rust accelerator protocol, deterministic step limits, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, anchored scope hashing & signature compat, controlled --sync-claims, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, large-repo parallel index cache, onboard hotspot tiering, PR review sheet, Git/Claude hook manager, contract legibility book, dual-layer GPU/numerical verification, pure-Rust accelerator protocol, deterministic step limits, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
      Usage:\n\
        praxis --version\n\
        praxis skill <list|show <name>|install [--dir <dir>] [--target skills|agents|claude] [--dry-run] [--force]|verify [--dir <dir>] [--target skills|agents|claude]> [--json]\n\
+       praxis hook <install|verify|uninstall> [--dir <dir>] [--spec <file.px>] [--target git|claude|all] [--dry-run] [--force] [--json]\n\
        praxis init [--lang rust|python|generic] [--dir <dir>] [--force]\n\
+       praxis onboard [--dir <dir>] [--top <N>] [--git-commits <N>] [--out <file.px>] [--no-cache] [--jobs <N>] [--json]\n\
+       praxis review <file.px> [--base <git-rev>] [--root <dir>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--format text|json|html] [--out <file>] [--no-cache] [--jobs <N>] [--fail-on-block] [--json]\n\
        praxis draft --tobe <text> --promise <text> --cancel <text> --run <cmd> [--kind <kind>] [--scope <glob>]... [--device cpu|cuda|rocm|mps|gpu] [--max-abs-err <val>] [--max-rel-err <val>] [--forbid-nan] [--forbid-oom] [--deterministic-runs <N>] [--source <text>] [--out <file.px>] [--explain-html <file.html>]\n\
        praxis explain <file.px> [--root <dir>] [--format text|html] [--out <file>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--step-limit <N>]\n\
        praxis apply-decision <file.px> --ask <id> --by <actor> --decision <text> [--why <text>] [--target <file.px>] [--dry-run] [--json]\n\
@@ -73,12 +86,12 @@ fn usage_text() -> &'static str {
        praxis handback <file.px> [--full] [--format text|json|html] [--out <file>] [--root <dir>] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--verdict-axioms <file>] [--json]\n\
        praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--step-limit <N>] [--verdict-axioms <file>] [--json]\n\
        praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--json]\n\
-       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--step-limit <N>] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
+       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--step-limit <N>] [--no-cache] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
        praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis pin <file.px> [--pins <file.pins>]\n\
-       praxis observe <file.px> --subject <id> [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--format text|json|sarif] [--json]\n\
-       praxis observe <file.px> --all [--in-part] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --subject <id> [--sync-claims] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--format text|json|sarif] [--json]\n\
+       praxis observe <file.px> --all [--in-part] [--sync-claims] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
        praxis replay <file.px> [--log <file.jsonl>] [--slot <without-holes|with-holes>] [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
        praxis eval <file.px> [--use <name>] [--step-limit <N>] [--accel off|native|<bin>] [--json]\n\
        praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--step-limit <N>] [--accel off|native|<bin>] [--json]\n\
@@ -86,8 +99,8 @@ fn usage_text() -> &'static str {
        praxis trace <file.px> [--json]\n\n\
      Exit codes:\n\
        0  OK\n\
-       1  Verification, parse, diff/vet/doctor gate, handback Net, step budget, accelerator mismatch, or runtime error\n\
-       3  Unauthorized spec, artifact, Git anchor, scope self-modification, or observation-log tampering\n"
+       1  Verification, parse, diff/vet/doctor/review/hook gate, handback Net, step budget, accelerator mismatch, or runtime error\n\
+       3  Unauthorized spec, artifact, Git anchor, scope self-modification, --sync-claims pin drift, or observation-log tampering\n"
 }
 
 fn main() -> ExitCode {
@@ -173,47 +186,7 @@ fn default_slot_log_path(px_file: &Path, slot: &str) -> PathBuf {
 }
 
 fn collect_repo_source_files_iterative(root_dir: &Path) -> Result<BTreeSet<String>, CliErr> {
-    let mut out = BTreeSet::new();
-    let mut stack = vec![root_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir).map_err(|e| {
-            CliErr::Error(format!("cannot scan directory '{}': {e}", dir.display()))
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|e| CliErr::Error(format!("dir entry error: {e}")))?;
-            let fname = entry.file_name();
-            let fname_s = fname.to_string_lossy();
-            if matches!(
-                fname_s.as_ref(),
-                ".git"
-                    | "target"
-                    | "node_modules"
-                    | ".praxis"
-                    | ".scratch"
-                    | "__pycache__"
-                    | ".venv"
-                    | "venv"
-            ) {
-                continue;
-            }
-            let path = entry.path();
-            let ftype = entry
-                .file_type()
-                .map_err(|e| CliErr::Error(format!("file_type error for '{}': {e}", path.display())))?;
-            if ftype.is_dir() {
-                stack.push(path);
-            } else if ftype.is_file() {
-                if let Ok(rel) = path.strip_prefix(root_dir) {
-                    let norm = rel.to_string_lossy().replace('\\', "/");
-                    let norm = norm.strip_prefix("./").unwrap_or(&norm).to_string();
-                    if is_vettable_source_path(&norm) {
-                        out.insert(norm);
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
+    collect_repo_vettable_files_pruned(root_dir).map_err(CliErr::Error)
 }
 
 fn collect_git_history_metrics(
@@ -309,7 +282,7 @@ fn collect_vet_file_contents(
     root_dir: &Path,
     repo_sources: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+    let mut eligible = BTreeSet::new();
     for rel in repo_sources {
         let lower = rel.to_ascii_lowercase();
         if !lower.ends_with(".rs") && !lower.ends_with(".py") {
@@ -321,11 +294,9 @@ fn collect_vet_file_contents(
                 continue;
             }
         }
-        if let Ok(txt) = fs::read_to_string(&p) {
-            map.insert(rel.clone(), txt);
-        }
+        eligible.insert(rel.clone());
     }
-    map
+    load_source_contents_parallel(root_dir, &eligible, None)
 }
 
 fn write_verdict_axioms_atomic(path: &Path, content: &str) -> Result<(), CliErr> {
@@ -512,6 +483,147 @@ fn load_obs_log_if_present(
     }
 }
 
+fn collect_git_changed_files(root_dir: &Path, base_rev: &str) -> Vec<String> {
+    let top_out = match Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(root_dir)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let repo_root_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let repo_root =
+        fs::canonicalize(&repo_root_raw).unwrap_or_else(|_| PathBuf::from(&repo_root_raw));
+    let canon_root = fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+    let root_prefix = canon_root
+        .strip_prefix(&repo_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let pref_slash = if root_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", root_prefix.trim_end_matches('/'))
+    };
+
+    let mut out_set = BTreeSet::new();
+    for args in [
+        vec!["diff", "--name-only", base_rev],
+        vec!["diff", "--cached", "--name-only"],
+        vec!["ls-files", "--others", "--exclude-standard"],
+    ] {
+        if let Ok(o) = Command::new("git").args(&args).current_dir(root_dir).output() {
+            if o.status.success() {
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    let t = line.trim().replace('\\', "/");
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let rel = if pref_slash.is_empty() {
+                        t
+                    } else if let Some(rest) = t.strip_prefix(&pref_slash) {
+                        rest.to_string()
+                    } else {
+                        continue;
+                    };
+                    out_set.insert(rel);
+                }
+            }
+        }
+    }
+    out_set.into_iter().collect()
+}
+
+fn compute_git_anchor_diffs(
+    base_dir: &Path,
+    base_rev: &str,
+    prog: &Program,
+) -> Vec<AnchorDiffEntry> {
+    let mut all_anchors = Vec::new();
+    for s in &prog.subjects {
+        all_anchors.extend(s.anchors.iter().cloned());
+    }
+    let ref_files = anchor_referenced_files(&all_anchors);
+    if ref_files.is_empty() {
+        return Vec::new();
+    }
+
+    let top_out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(base_dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    let (repo_root, pref_slash) = if let Some(o) = top_out {
+        let rr_raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let rr = fs::canonicalize(&rr_raw).unwrap_or_else(|_| PathBuf::from(&rr_raw));
+        let cb = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+        let rp = cb
+            .strip_prefix(&rr)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let ps = if rp.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", rp.trim_end_matches('/'))
+        };
+        (Some(rr), ps)
+    } else {
+        (None, String::new())
+    };
+
+    let mut old_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut new_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    for rel in &ref_files {
+        if let Ok(bytes) = fs::read(base_dir.join(rel)) {
+            new_files.insert(rel.clone(), bytes);
+        }
+        if let Some(rr) = &repo_root {
+            let git_spec = format!("{base_rev}:{pref_slash}{rel}");
+            if let Ok(o) = Command::new("git")
+                .args(["show", &git_spec])
+                .current_dir(rr)
+                .output()
+            {
+                if o.status.success() {
+                    old_files.insert(rel.clone(), o.stdout);
+                }
+            }
+        }
+    }
+
+    diff_subject_anchors(prog, &old_files, &new_files)
+}
+
+fn anchor_diffs_to_json(entries: &[AnchorDiffEntry]) -> String {
+    let items: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            let old_s = match &e.old_signature {
+                Some(s) => format!("\"{}\"", escape_str(s)),
+                None => "null".to_string(),
+            };
+            let new_s = match &e.new_signature {
+                Some(s) => format!("\"{}\"", escape_str(s)),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"subject_id\":\"{}\",\"anchor\":\"{}\",\"compat\":\"{}\",\"old_signature\":{},\"new_signature\":{},\"reason\":\"{}\"}}",
+                escape_str(&e.subject_id),
+                escape_str(&e.anchor),
+                e.compat.as_str(),
+                old_s,
+                new_s,
+                escape_str(&e.reason)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
 fn run_diff(args: &[String]) -> Result<String, CliErr> {
     let mut base_rev: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -564,6 +676,7 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
         i += 1;
     }
 
+    let base_rev_for_anchors = base_rev.clone();
     let (old_prog, old_hist, old_base_dir, new_path) = if let Some(rev) = base_rev {
         let file = positional
             .first()
@@ -633,20 +746,53 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
     let (new_prog, _, new_rep) = praxis::load_path_and_verify_with_options(&new_path, new_opts)?;
 
     let diff_rep = diff_programs(&old_prog, &old_rep, &new_prog, &new_rep);
-    let rendered = if as_json {
-        diff_to_json(&diff_rep)
+    let anchor_diffs = if let Some(ref rev) = base_rev_for_anchors {
+        let dir = new_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        compute_git_anchor_diffs(dir, rev, &new_prog)
     } else {
-        diff_to_text(&diff_rep)
+        Vec::new()
+    };
+    let has_anchor_breaking = anchor_diffs.iter().any(|a| a.compat.is_breaking());
+
+    let rendered = if as_json {
+        let mut base_j = diff_to_json(&diff_rep);
+        if !anchor_diffs.is_empty() && base_j.ends_with('}') {
+            base_j.pop();
+            base_j.push_str(&format!(
+                ",\"has_anchor_breaking\":{},\"anchor_diffs\":{}}}",
+                has_anchor_breaking,
+                anchor_diffs_to_json(&anchor_diffs)
+            ));
+        }
+        base_j
+    } else {
+        let mut txt = diff_to_text(&diff_rep);
+        if !anchor_diffs.is_empty() {
+            txt.push_str("\nAnchor signature compatibility:");
+            for a in &anchor_diffs {
+                txt.push_str(&format!(
+                    "\n  - [{}] {} ({}): {}",
+                    a.compat.as_str(),
+                    a.anchor,
+                    a.subject_id,
+                    a.reason
+                ));
+            }
+        }
+        txt
     };
 
     if let Some(level) = fail_on.as_deref() {
         match level {
-            "breaking" if diff_rep.has_breaking => {
+            "breaking" if diff_rep.has_breaking || has_anchor_breaking => {
                 return Err(CliErr::Error(format!(
                     "diff gate failed (--fail-on breaking):\n{rendered}"
                 )));
             }
-            "weakening" if diff_rep.has_breaking || diff_rep.has_weakening => {
+            "weakening" if diff_rep.has_breaking || diff_rep.has_weakening || has_anchor_breaking => {
                 return Err(CliErr::Error(format!(
                     "diff gate failed (--fail-on weakening):\n{rendered}"
                 )));
@@ -1428,6 +1574,427 @@ fn run_apply_decision(args: &[String]) -> Result<String, CliErr> {
     }
 }
 
+fn run_onboard(args: &[String]) -> Result<String, CliErr> {
+    let mut root_dir = PathBuf::from(".");
+    let mut top_n: usize = 10;
+    let mut git_commits: usize = 200;
+    let mut out_px: Option<PathBuf> = None;
+    let mut no_cache = false;
+    let mut jobs: Option<usize> = None;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" | "--root" => {
+                i += 1;
+                root_dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--dir/--root requires a path".to_string()))?,
+                );
+            }
+            "--top" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--top requires a positive integer".to_string()))?;
+                top_n = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| CliErr::Error(format!("invalid --top '{v}'")))?;
+            }
+            "--git-commits" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--git-commits requires a non-negative integer".to_string())
+                })?;
+                git_commits = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --git-commits '{v}'")))?;
+            }
+            "--out" => {
+                i += 1;
+                out_px = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--out requires a file path".to_string()))?,
+                ));
+            }
+            "--jobs" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--jobs requires a positive integer".to_string())
+                })?;
+                jobs = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| CliErr::Error(format!("invalid --jobs '{v}'")))?,
+                );
+            }
+            "--no-cache" => no_cache = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis onboard`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let scan = scan_repo_index(&root_dir, !no_cache, jobs).map_err(CliErr::Error)?;
+    let (churn, _) = collect_git_history_metrics(&root_dir, git_commits, 0);
+    let proj_name = fs::canonicalize(&root_dir)
+        .ok()
+        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "project".to_string());
+    let inputs = scan.to_onboard_inputs();
+    let rep = compute_onboard_from_inputs(&inputs, &churn, top_n, &proj_name);
+
+    if let Some(ref out_p) = out_px {
+        if let Some(parent) = out_p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CliErr::Error(format!("cannot create dir '{}': {e}", parent.display()))
+                })?;
+            }
+        }
+        fs::write(out_p, &rep.generated_px)
+            .map_err(|e| CliErr::Error(format!("cannot write '{}': {e}", out_p.display())))?;
+    }
+
+    if as_json {
+        Ok(render_onboard_json(&rep))
+    } else {
+        let mut txt = render_onboard_text(&rep);
+        if let Some(ref out_p) = out_px {
+            txt.push_str(&format!(
+                "\nStarter contract written to {} (never auto-pinned; review and run `praxis pin {}`).\n",
+                out_p.display(),
+                out_p.display()
+            ));
+        }
+        Ok(txt)
+    }
+}
+
+fn run_review(args: &[String]) -> Result<String, CliErr> {
+    let file = args
+        .get(1)
+        .ok_or_else(|| CliErr::Error("review requires <file.px>".to_string()))?;
+    let px_path = Path::new(file);
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut base_rev = "HEAD".to_string();
+    let mut root_opt: Option<PathBuf> = None;
+    let mut log_opt: Option<PathBuf> = None;
+    let mut slot_opt: Option<String> = None;
+    let mut format = "text".to_string();
+    let mut out_path_opt: Option<PathBuf> = None;
+    let mut no_cache = false;
+    let mut jobs: Option<usize> = None;
+    let mut fail_on_block = false;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" => {
+                i += 1;
+                base_rev = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--base requires a git revision".to_string()))?
+                    .clone();
+            }
+            "--root" | "--dir" => {
+                i += 1;
+                root_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--root requires a directory".to_string()))?,
+                ));
+            }
+            "--log" => {
+                i += 1;
+                log_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--log requires a path".to_string()))?,
+                ));
+            }
+            "--slot" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--slot requires a slot name".to_string()))?;
+                slot_opt = Some(validate_slot_name(s)?);
+            }
+            "--format" => {
+                i += 1;
+                let f = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--format requires text|json|html".to_string()))?;
+                match f.as_str() {
+                    "text" | "json" | "html" => {
+                        format = f.clone();
+                        if f == "json" {
+                            as_json = true;
+                        }
+                    }
+                    other => {
+                        return Err(CliErr::Error(format!(
+                            "unknown --format '{other}' for `praxis review` (expected text|json|html)"
+                        )));
+                    }
+                }
+            }
+            "--out" => {
+                i += 1;
+                out_path_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--out requires a file path".to_string()))?,
+                ));
+            }
+            "--jobs" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--jobs requires a positive integer".to_string())
+                })?;
+                jobs = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| CliErr::Error(format!("invalid --jobs '{v}'")))?,
+                );
+            }
+            "--no-cache" => no_cache = true,
+            "--fail-on-block" => fail_on_block = true,
+            "--json" => {
+                as_json = true;
+                format = "json".to_string();
+            }
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis review`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let (prog, hist, _, raw_px_sources) = praxis::load_from_path_with_sources(px_path)?;
+    let (obs_log, obs_log_status) =
+        load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
+    let mut opts = VerifyOptions {
+        obs_log: obs_log.clone(),
+        obs_log_status,
+        require_slot: slot_opt.clone(),
+        raw_px_sources: raw_px_sources.clone(),
+        ..Default::default()
+    };
+    praxis::praxis::populate_artifacts_from_dir(&prog, base_dir, &mut opts);
+    let report = praxis::praxis::verify_praxis_pure(&prog, &hist, &opts);
+
+    let vet_root = root_opt.as_deref().unwrap_or(base_dir);
+    let changed_files = collect_git_changed_files(vet_root, &base_rev);
+
+    // Load baseline program from git `base_rev` if available; fall back to current program if newly introduced.
+    let (old_prog, old_rep) = {
+        let top_out = Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(base_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success());
+        if let Some(o) = top_out {
+            let repo_root = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+            match praxis::load_from_git(&repo_root, &base_rev, file) {
+                Ok((op, oh, _)) => {
+                    let mut oopts = VerifyOptions::default();
+                    praxis::praxis::populate_artifacts_from_dir(&op, base_dir, &mut oopts);
+                    let or = praxis::praxis::verify_praxis_pure(&op, &oh, &oopts);
+                    (op, or)
+                }
+                Err(_) => (prog.clone(), report.clone()),
+            }
+        } else {
+            (prog.clone(), report.clone())
+        }
+    };
+
+    let semantic_diff = diff_programs(&old_prog, &old_rep, &prog, &report);
+    let anchor_diffs = compute_git_anchor_diffs(base_dir, &base_rev, &prog);
+
+    let scope_files_by_subject: BTreeMap<String, BTreeSet<String>> = opts
+        .scope_snapshots
+        .iter()
+        .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
+        .collect();
+
+    let scan = scan_repo_index(vet_root, !no_cache, jobs).ok();
+    let vet_opt = scan.map(|sc| {
+        let repo_sources = sc.file_set();
+        let (churn, cochange_history) = collect_git_history_metrics(vet_root, 200, 200);
+        let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
+        vet_program_deep_budgeted(
+            &prog,
+            &hist,
+            &repo_sources,
+            &scope_files_by_subject,
+            &churn,
+            obs_log.as_deref(),
+            &file_contents,
+            &cochange_history,
+            &raw_px_sources,
+            None,
+        )
+    });
+
+    let review_rep = build_pr_review(
+        &base_rev,
+        file,
+        &changed_files,
+        &prog,
+        &report,
+        semantic_diff,
+        anchor_diffs,
+        vet_opt.as_ref(),
+        &scope_files_by_subject,
+    );
+
+    let payload = if format == "html" {
+        render_pr_review_html(&review_rep)
+    } else if as_json || format == "json" {
+        render_pr_review_json(&review_rep)
+    } else {
+        render_pr_review_text(&review_rep)
+    };
+
+    if let Some(out_p) = &out_path_opt {
+        if let Some(parent) = out_p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CliErr::Error(format!(
+                        "cannot create output directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        fs::write(out_p, &payload)
+            .map_err(|e| CliErr::Error(format!("cannot write '{}': {e}", out_p.display())))?;
+        if fail_on_block
+            && matches!(
+                review_rep.verdict,
+                ReviewVerdict::BlockedBreaking | ReviewVerdict::ChangesRequested
+            )
+        {
+            return Err(CliErr::OutputWithCode {
+                stdout: format!(
+                    "wrote {} ({} bytes) [VERDICT={}]",
+                    out_p.display(),
+                    payload.len(),
+                    review_rep.verdict.as_str()
+                ),
+                code: 1,
+            });
+        }
+        return Ok(format!(
+            "wrote {} ({} bytes) [VERDICT={}]",
+            out_p.display(),
+            payload.len(),
+            review_rep.verdict.as_str()
+        ));
+    }
+
+    if fail_on_block
+        && matches!(
+            review_rep.verdict,
+            ReviewVerdict::BlockedBreaking | ReviewVerdict::ChangesRequested
+        )
+    {
+        return Err(CliErr::OutputWithCode {
+            stdout: payload,
+            code: 1,
+        });
+    }
+    Ok(payload)
+}
+
+fn run_hook(args: &[String]) -> Result<String, CliErr> {
+    let sub = args.get(1).map(String::as_str).unwrap_or("verify");
+    let mut root_dir = PathBuf::from(".");
+    let mut spec_rel = "praxis.px".to_string();
+    let mut target = HookTarget::All;
+    let mut dry_run = false;
+    let mut force = false;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" | "--root" => {
+                i += 1;
+                root_dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--dir/--root requires a path".to_string()))?,
+                );
+            }
+            "--spec" => {
+                i += 1;
+                spec_rel = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--spec requires a .px path".to_string()))?
+                    .clone();
+            }
+            "--target" => {
+                i += 1;
+                let t = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--target requires git|claude|all".to_string())
+                })?;
+                target = HookTarget::parse(t).map_err(CliErr::Error)?;
+            }
+            "--dry-run" => dry_run = true,
+            "--force" => force = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis hook`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let rep = match sub {
+        "install" => install_hooks(&root_dir, &spec_rel, target, dry_run, force),
+        "verify" => verify_hooks(&root_dir, &spec_rel, target),
+        "uninstall" => uninstall_hooks(&root_dir, target, dry_run, force),
+        other => {
+            return Err(CliErr::Error(format!(
+                "unknown `praxis hook` subcommand '{other}' (expected install|verify|uninstall)"
+            )));
+        }
+    };
+
+    let rendered = if as_json {
+        rep.to_json()
+    } else {
+        rep.to_text()
+    };
+    if rep.all_ok() {
+        Ok(rendered)
+    } else {
+        Err(CliErr::OutputWithCode {
+            stdout: rendered,
+            code: 1,
+        })
+    }
+}
+
 fn run(args: &[String]) -> Result<String, CliErr> {
     let cmd = args[0].as_str();
     if cmd == "diff" {
@@ -1436,8 +2003,17 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     if cmd == "skill" {
         return run_skill(args);
     }
+    if cmd == "hook" {
+        return run_hook(args);
+    }
     if cmd == "init" {
         return run_init(args);
+    }
+    if cmd == "onboard" {
+        return run_onboard(args);
+    }
+    if cmd == "review" {
+        return run_review(args);
     }
     if cmd == "doctor" {
         return run_doctor_cli(args);
@@ -1501,6 +2077,8 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut device_opt: Option<String> = None;
     let mut metrics_file_opt: Option<PathBuf> = None;
     let mut repeat_opt: Option<usize> = None;
+    let mut sync_claims = false;
+    let mut no_cache = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -1860,6 +2438,8 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             "--all" => observe_all = true,
             "--in-part" => in_part = true,
             "--exec" => exec_verify = true,
+            "--sync-claims" => sync_claims = true,
+            "--no-cache" => no_cache = true,
             other => return Err(CliErr::Error(format!("unknown flag '{other}'"))),
         }
         i += 1;
@@ -2222,7 +2802,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
         }
         "vet" => {
             let vet_root = root_opt.as_deref().unwrap_or(base_dir);
-            let repo_sources = collect_repo_source_files_iterative(vet_root)?;
+            let repo_sources = scan_repo_index(vet_root, !no_cache, None)
+                .map_err(CliErr::Error)?
+                .file_set();
             let (churn, cochange_history) =
                 collect_git_history_metrics(vet_root, git_commits, cochange_commits);
             let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
@@ -2330,6 +2912,21 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     RunnerError::Tamper(s) => CliErr::Tamper(s),
                     RunnerError::Error(s) => CliErr::Error(s),
                 })?;
+                let sync_rep = if sync_claims {
+                    let sids: Vec<String> = summary
+                        .entries
+                        .iter()
+                        .map(|e| e.subject_id.clone())
+                        .collect();
+                    Some(
+                        sync_claims_from_log(px_path, &log_path, &sids).map_err(|e| match e {
+                            RunnerError::Tamper(s) => CliErr::Tamper(s),
+                            RunnerError::Error(s) => CliErr::Error(s),
+                        })?,
+                    )
+                } else {
+                    None
+                };
                 if as_json {
                     let items_j: Vec<String> = summary
                         .entries
@@ -2354,14 +2951,19 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                             )
                         })
                         .collect();
+                    let sync_field = match &sync_rep {
+                        Some(sr) => format!(",\"sync_claims\":{}", sr.to_json()),
+                        None => String::new(),
+                    };
                     let out_json = format!(
-                        "{{\"mode\":\"{}\",\"total\":{},\"green\":{},\"red\":{},\"unreadable_or_error\":{},\"entries\":[{}]}}",
+                        "{{\"mode\":\"{}\",\"total\":{},\"green\":{},\"red\":{},\"unreadable_or_error\":{},\"entries\":[{}]{}}}",
                         if in_part { "in-part" } else { "all" },
                         summary.total,
                         summary.green,
                         summary.red,
                         summary.unreadable_or_error,
-                        items_j.join(",")
+                        items_j.join(","),
+                        sync_field
                     );
                     if !in_part && (summary.red > 0 || summary.unreadable_or_error > 0) {
                         return Err(CliErr::Error(out_json));
@@ -2392,6 +2994,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     };
                     lines.push(format!("  - {}: {}", e.subject_id, status));
                 }
+                if let Some(sr) = &sync_rep {
+                    lines.push(sr.to_text());
+                }
                 let out_txt = lines.join("\n");
                 if !in_part && (summary.red > 0 || summary.unreadable_or_error > 0) {
                     return Err(CliErr::Error(out_txt));
@@ -2418,6 +3023,18 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     RunnerError::Tamper(s) => CliErr::Tamper(s),
                     RunnerError::Error(s) => CliErr::Error(s),
                 })?;
+                let sync_rep = if sync_claims {
+                    Some(
+                        sync_claims_from_log(px_path, &log_path, &[subj_id.to_string()]).map_err(
+                            |e| match e {
+                                RunnerError::Tamper(s) => CliErr::Tamper(s),
+                                RunnerError::Error(s) => CliErr::Error(s),
+                            },
+                        )?,
+                    )
+                } else {
+                    None
+                };
                 let mw = mrep.record.mutation_witness.as_ref();
                 let kill_ratio_pct = mw.map(compute_kill_ratio_pct).unwrap_or(0);
                 if output_format == "sarif" {
@@ -2456,10 +3073,15 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         .collect();
                     if base_json.ends_with('}') {
                         base_json.pop();
+                        let sync_field = match &sync_rep {
+                            Some(sr) => format!(",\"sync_claims\":{}", sr.to_json()),
+                            None => String::new(),
+                        };
                         base_json.push_str(&format!(
-                            ",\"kill_ratio_pct\":{},\"survivors\":[{}]}}",
+                            ",\"kill_ratio_pct\":{},\"survivors\":[{}]{}}}",
                             kill_ratio_pct,
-                            surv_j.join(",")
+                            surv_j.join(","),
+                            sync_field
                         ));
                     }
                     return Ok(base_json);
@@ -2495,6 +3117,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         s.source_line
                     ));
                 }
+                if let Some(sr) = &sync_rep {
+                    lines.push(sr.to_text());
+                }
                 return Ok(lines.join("\n"));
             }
 
@@ -2526,15 +3151,34 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 RunnerError::Tamper(s) => CliErr::Tamper(s),
                 RunnerError::Error(s) => CliErr::Error(s),
             })?;
+            let sync_rep = if sync_claims {
+                Some(
+                    sync_claims_from_log(px_path, &log_path, &[subj_id.to_string()]).map_err(
+                        |e| match e {
+                            RunnerError::Tamper(s) => CliErr::Tamper(s),
+                            RunnerError::Error(s) => CliErr::Error(s),
+                        },
+                    )?,
+                )
+            } else {
+                None
+            };
             if as_json {
-                Ok(record_to_json(&rec))
+                let mut j = record_to_json(&rec);
+                if let Some(sr) = &sync_rep {
+                    if j.ends_with('}') {
+                        j.pop();
+                        j.push_str(&format!(",\"sync_claims\":{}}}", sr.to_json()));
+                    }
+                }
+                Ok(j)
             } else {
                 let tag = if witness_fail {
                     "WITNESS_FAIL"
                 } else {
                     "OBSERVED"
                 };
-                Ok(format!(
+                let mut out = format!(
                     "{tag} seq={} subject={} outcome={} exit_code={} rev={} hash={}.. log={}",
                     rec.seq,
                     rec.subject_id,
@@ -2543,7 +3187,12 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     rec.rev,
                     &rec.record_hash[..12],
                     log_path.display()
-                ))
+                );
+                if let Some(sr) = &sync_rep {
+                    out.push('\n');
+                    out.push_str(&sr.to_text());
+                }
+                Ok(out)
             }
         }
         "replay" => {

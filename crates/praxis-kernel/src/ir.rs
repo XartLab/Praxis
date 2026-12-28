@@ -384,6 +384,7 @@ pub struct Relation {
     pub use_name: Option<String>,
     pub depends: Vec<String>,
     pub determinacy: Determinacy,
+    pub rejected_alternatives: Vec<String>,
     pub line: usize,
 }
 
@@ -553,6 +554,8 @@ pub struct Subject {
     pub instrument: Option<String>,
     pub artifact: Option<String>,
     pub scope: Vec<String>,
+    /// Optional fine-grained code anchors (`<rel_path>::@px-label:<name>` or `<rel_path>::<kind> <ident>`).
+    pub anchors: Vec<String>,
     pub probe_fail: Option<String>,
     pub green: Option<String>,
     pub red: Option<String>,
@@ -777,6 +780,8 @@ pub struct DecisionEvent {
     pub ask_id: String,
     pub by: String,
     pub decision: String,
+    /// Optional rejected alternatives recorded alongside the human decision.
+    pub rejected_alternatives: Vec<String>,
 }
 
 /// Optional architectural boundary rule enforced by `praxis vet` and locked in `.pins` / `--git-base`.
@@ -787,6 +792,18 @@ pub struct ForbidRule {
     pub reason: String,
     pub from: Vec<String>,
     pub to: Vec<String>,
+    pub line: usize,
+}
+
+/// Audited multi-PR refactoring window declaring temporarily permitted relation/spec edits.
+/// Pinned in `.pins` and surfaced in `axioms`, `explain`, `handback`, and `review`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeWindow {
+    pub id: String,
+    pub reason: String,
+    pub allows: Vec<String>,
+    pub expires: String,
+    pub by: Option<String>,
     pub line: usize,
 }
 
@@ -832,6 +849,7 @@ pub struct Program {
     pub asks: Vec<AskItem>,
     pub decisions: Vec<DecisionEvent>,
     pub forbids: Vec<ForbidRule>,
+    pub changes: Vec<ChangeWindow>,
     pub imports: Vec<ImportDecl>,
 }
 

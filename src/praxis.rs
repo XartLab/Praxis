@@ -172,7 +172,36 @@ pub fn expand_scope_files(
     Ok(files)
 }
 
-/// Load any declared `subject.artifact` files and `subject.scope` snapshots from `dir` into `opts`.
+/// Expand a subject's declared `scope` globs AND read any files referenced by `subject.anchors`.
+///
+/// If `scope` is non-empty, `expand_scope_files` must succeed. Anchor-referenced files that exist
+/// on disk are merged into the snapshot map (missing anchor files are left absent so the pure
+/// kernel reports `E_ANCHOR_NOT_FOUND` cleanly rather than aborting unrelated subjects).
+pub fn expand_subject_scope_and_anchors(
+    base_dir: &Path,
+    subj: &crate::ir::Subject,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut files = if !subj.scope.is_empty() {
+        expand_scope_files(base_dir, &subj.scope)?
+    } else {
+        BTreeMap::new()
+    };
+    for rel in praxis_kernel::anchor::anchor_referenced_files(&subj.anchors) {
+        if let Ok(pat) = validate_scope_pattern(&rel) {
+            if !files.contains_key(&pat) {
+                let full = base_dir.join(&pat);
+                if full.is_file() {
+                    if let Ok(bytes) = fs::read(&full) {
+                        files.insert(pat, bytes);
+                    }
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Load any declared `subject.artifact`, `subject.scope`, and `subject.anchors` snapshots from `dir` into `opts`.
 pub fn populate_artifacts_from_dir(prog: &Program, dir: &Path, opts: &mut VerifyOptions) {
     for s in &prog.subjects {
         if let Some(art) = &s.artifact {
@@ -188,11 +217,11 @@ pub fn populate_artifacts_from_dir(prog: &Program, dir: &Path, opts: &mut Verify
                 }
             }
         }
-        if !s.scope.is_empty()
+        if (!s.scope.is_empty() || !s.anchors.is_empty())
             && !opts.scope_snapshots.contains_key(&s.id)
             && !opts.scope_errors.contains_key(&s.id)
         {
-            match expand_scope_files(dir, &s.scope) {
+            match expand_subject_scope_and_anchors(dir, s) {
                 Ok(files) => {
                     opts.scope_snapshots.insert(s.id.clone(), files);
                 }

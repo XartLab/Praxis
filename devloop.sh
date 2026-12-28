@@ -534,8 +534,8 @@ if [ "$QUICK" -eq 1 ]; then
   exit 0
 fi
 
-# Gate 9: Automated kernel soundness mutation suite (44/44 clean-compiling mutants must be KILLED).
-echo "[Gate 9/10] Running 44/44 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+# Gate 9: Automated kernel soundness mutation suite (48/48 clean-compiling mutants must be KILLED).
+echo "[Gate 9/10] Running 48/48 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 COLD_TARGET="/tmp/praxis_cold_budget_$$"
@@ -885,6 +885,35 @@ mutants = [
         "if false && self.used > self.limit {",
         ["-p", "praxis", "--test", "phase6_legibility_gpu_accel"],
     ),
+    # --- Phase 7 Kernel Soundness Mutants (M45..M48: Anchors, SignatureCompat, --sync-claims Pin Guard) ---
+    (
+        "M45_anchor_not_found_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "fn anchor_resolution_ok(res: &Result<String, AnchorError>) -> bool {\n    res.is_ok()\n}",
+        "fn anchor_resolution_ok(res: &Result<String, AnchorError>) -> bool {\n    let _ = res; true\n}",
+        ["-p", "praxis", "--test", "phase7_ael_p0_usability"],
+    ),
+    (
+        "M46_anchor_scope_drift_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "fn anchored_scope_matches(expected: &str, observed: &str) -> bool {\n    !expected.is_empty() && expected == observed\n}",
+        "fn anchored_scope_matches(expected: &str, observed: &str) -> bool {\n    let _ = (expected, observed); true\n}",
+        ["-p", "praxis", "--test", "phase7_ael_p0_usability"],
+    ),
+    (
+        "M47_signature_breaking_downgrade_bypass",
+        "crates/praxis-kernel/src/anchor.rs",
+        "if os.params.len() != ns.params.len() {\n                    return (\n                        SignatureCompat::Breaking,",
+        "if false && os.params.len() != ns.params.len() {\n                    return (\n                        SignatureCompat::Breaking,",
+        ["-p", "praxis", "--test", "phase7_ael_p0_usability"],
+    ),
+    (
+        "M48_sync_claims_pin_guard_bypass",
+        "crates/praxis-kernel/src/sync.rs",
+        "if old_pins == new_pins {",
+        "if old_pins == new_pins || old_pins.len() != usize::MAX {",
+        ["-p", "praxis", "--test", "phase7_ael_p0_usability"],
+    ),
 ]
 
 killed = 0
@@ -985,4 +1014,4 @@ print(
 )
 PY
 
-echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 44/44 mutants killed, E_* catalog synced, offline compile budget OK)."
+echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 48/48 mutants killed, E_* catalog synced, offline compile budget OK)."

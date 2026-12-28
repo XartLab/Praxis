@@ -7,6 +7,7 @@
 //! - ZERO `std::fs`, `std::process`, or `std::net` imports anywhere in this crate
 //! - Pure deterministic verification over immutable in-memory inputs (`&str`, `ArtifactMap`, `ObsLogSnapshot`)
 
+pub mod anchor;
 pub mod diff;
 pub mod eval;
 pub mod explain;
@@ -17,11 +18,14 @@ pub mod ir;
 pub mod module;
 pub mod mutate;
 pub mod obs;
+pub mod onboard;
 pub mod parser;
 pub mod pin;
 pub mod praxis;
 pub mod render;
+pub mod review;
 pub mod sarif;
+pub mod sync;
 pub mod trust;
 pub mod vet;
 

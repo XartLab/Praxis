@@ -73,34 +73,34 @@ claim c_ref_oracle_and_build_id for r_ref_oracle_and_build_id {
     modality=general,
     subject=s_ref_oracle_and_build_id,
     outcome=green,
-    obs_hash="0d3549b8cd67",
-    seen_red="30fc649976de",
-    rev="0.5.0-hardened-p6"
+    obs_hash="2186fce2e39e",
+    seen_red="e3366a4b37c7",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_phase4_vet_and_compile_budget for r_phase4_vet_and_compile_budget {
     modality=cases,
     subject=s_phase4_vet_and_compile_budget,
     outcome=green,
-    obs_hash="5090818ecd2b",
-    seen_red="61357601fa96",
-    rev="0.5.0-hardened-p6"
+    obs_hash="ccf602b15d0a",
+    seen_red="69e913445433",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_phase5_vet_deep for r_phase5_vet_deep {
     modality=cases,
     subject=s_phase5_vet_deep,
     outcome=green,
-    obs_hash="9cb67d1b82e4",
-    seen_red="d2d1adb43766",
-    rev="0.5.0-hardened-p6"
+    obs_hash="190eb622b0ed",
+    seen_red="9ccbbf9c6bd4",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_phase5_modular_glossary for r_phase5_modular_glossary {
     modality=cases,
     subject=s_phase5_modular_glossary,
     outcome=green,
-    obs_hash="382b7f9636eb",
-    seen_red="70f811f784cd",
-    rev="0.5.0-hardened-p6"
+    obs_hash="7885e80cb174",
+    seen_red="328beb03e193",
+    rev="0.5.0-hardened-p7"
 }

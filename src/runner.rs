@@ -13,13 +13,15 @@ pub use praxis_kernel::obs::{
     HardwareMetrics, MutationWitnessMeta, ObsChainError, ObservationRecord, GENESIS_HASH,
 };
 
+use crate::anchor::compute_anchored_scope_sha256;
 use crate::history::sha256_hex;
 use crate::ir::{escape_str, DeviceTarget, Outcome, Program, Subject, SubjectKind};
 use crate::mutate::{
     generate_mutants_pure, parse_unified_diff_changed_lines, AridStats, MutOperator,
     MutantCandidate, MutantOutcome, MutateConfig,
 };
-use crate::praxis::{expand_scope_files, lean_source_contains_sorry};
+use crate::praxis::{expand_subject_scope_and_anchors, lean_source_contains_sorry};
+use crate::sync::{sync_claim_observations_in_source, verify_sync_pin_invariance, SyncClaimUpdate};
 use crate::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -939,23 +941,40 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), RunnerError> {
     Ok(())
 }
 
+/// Compute a subject's live scope digest, hashing anchored spans when `subject.anchors` is non-empty
+/// or whole `subject.scope` files otherwise.
+fn compute_subject_live_scope_sha256(
+    base_dir: &Path,
+    subj: &Subject,
+) -> Result<(BTreeMap<String, Vec<u8>>, String), RunnerError> {
+    if subj.scope.is_empty() && subj.anchors.is_empty() {
+        return Ok((BTreeMap::new(), String::new()));
+    }
+    let files = expand_subject_scope_and_anchors(base_dir, subj).map_err(RunnerError::Error)?;
+    let hash = compute_anchored_scope_sha256(&subj.anchors, &files)
+        .map_err(|e| RunnerError::Error(e.to_string()))?;
+    Ok((files, hash))
+}
+
 /// Pre/post `scope_sha256` self-modification guard (`I27`, `E_OBSERVER_MUTATED_SCOPE`).
-/// Refuses to emit an observation record if `subject.run` mutated its own scoped source files during execution.
+/// Refuses to emit an observation record if `subject.run` mutated its own scoped/anchored source files during execution.
 fn verify_scope_unmodified(
     base_dir: &Path,
     subj: &Subject,
     pre_scope_sha256: &str,
 ) -> Result<(), RunnerError> {
-    if subj.scope.is_empty() || pre_scope_sha256.is_empty() {
+    if (subj.scope.is_empty() && subj.anchors.is_empty()) || pre_scope_sha256.is_empty() {
         return Ok(());
     }
-    let post_files = expand_scope_files(base_dir, &subj.scope).map_err(|e| {
+    let (_, post_scope_sha256) = compute_subject_live_scope_sha256(base_dir, subj).map_err(|e| {
+        let msg = match e {
+            RunnerError::Error(s) | RunnerError::Tamper(s) => s,
+        };
         RunnerError::Tamper(format!(
-            "E_OBSERVER_MUTATED_SCOPE: subject '{}' broke or removed its own scoped source files during execution: {e}",
+            "E_OBSERVER_MUTATED_SCOPE: subject '{}' broke or removed its own scoped/anchored source files during execution: {msg}",
             subj.id
         ))
     })?;
-    let post_scope_sha256 = compute_scope_sha256(&post_files);
     if post_scope_sha256 != pre_scope_sha256 {
         return Err(RunnerError::Tamper(format!(
             "E_OBSERVER_MUTATED_SCOPE: subject '{}' mutated its own scoped source files during execution (pre={}.. != post={}..)",
@@ -1109,12 +1128,7 @@ pub fn observe_subject_with_options(
         }
     }
 
-    let scope_sha256 = if subj.scope.is_empty() {
-        String::new()
-    } else {
-        let files = expand_scope_files(base_dir, &subj.scope).map_err(RunnerError::Error)?;
-        compute_scope_sha256(&files)
-    };
+    let (_, scope_sha256) = compute_subject_live_scope_sha256(base_dir, subj)?;
 
     let rev = rev_override
         .map(|s| s.to_string())
@@ -1526,12 +1540,7 @@ pub fn observe_subject_witness_fail_with_options(
         None => String::new(),
     };
 
-    let scope_sha256 = if subj.scope.is_empty() {
-        String::new()
-    } else {
-        let files = expand_scope_files(base_dir, &subj.scope).map_err(RunnerError::Error)?;
-        compute_scope_sha256(&files)
-    };
+    let (_, scope_sha256) = compute_subject_live_scope_sha256(base_dir, subj)?;
 
     let rev = rev_override
         .map(|s| s.to_string())
@@ -1869,8 +1878,9 @@ pub fn observe_subject_witness_mutate(
         )));
     }
 
-    let scope_files = expand_scope_files(base_dir, &subj.scope).map_err(RunnerError::Error)?;
-    let baseline_scope_sha256 = compute_scope_sha256(&scope_files);
+    let scope_files = expand_subject_scope_and_anchors(base_dir, subj).map_err(RunnerError::Error)?;
+    let baseline_scope_sha256 = compute_anchored_scope_sha256(&subj.anchors, &scope_files)
+        .map_err(|e| RunnerError::Error(e.to_string()))?;
 
     let artifact_sha256 = match &subj.artifact {
         Some(art) => {
@@ -2242,12 +2252,8 @@ pub fn replay_log(
         };
         let artifact_matches_spec = cur_art_hash == r.artifact_sha256;
 
-        let cur_scope_files = if subj.scope.is_empty() {
-            BTreeMap::new()
-        } else {
-            expand_scope_files(base_dir, &subj.scope).unwrap_or_default()
-        };
-        let cur_scope_hash = compute_scope_sha256(&cur_scope_files);
+        let (cur_scope_files, cur_scope_hash) =
+            compute_subject_live_scope_sha256(base_dir, subj).unwrap_or_default();
 
         let scope_matches_spec = if r.mutation_witness.is_some() {
             !cur_scope_hash.is_empty() && cur_scope_hash == r.scope_sha256
@@ -2255,7 +2261,7 @@ pub fn replay_log(
             cur_scope_hash == r.scope_sha256
                 || (r.outcome == Outcome::Red
                     && cur_cmd_hash == r.command_sha256
-                    && !subj.scope.is_empty())
+                    && (!subj.scope.is_empty() || !subj.anchors.is_empty()))
         };
 
         let (replayed_outcome, outcome_matches) = if exec_verify {
@@ -2377,4 +2383,222 @@ pub fn read_and_verify_log(log_path: &Path) -> Result<Vec<ObservationRecord>, Ru
     let content = fs::read_to_string(log_path)
         .map_err(|e| RunnerError::Error(format!("cannot read log '{}': {e}", log_path.display())))?;
     parse_and_verify_obs_jsonl(&content).map_err(|e| RunnerError::Tamper(e.to_string()))
+}
+
+/// Summary of controlled claim observation syncing across a `.px` entry file and its `import`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncApplyReport {
+    pub updated_files: Vec<String>,
+    pub updated_claims: Vec<SyncClaimUpdate>,
+    pub skipped_sorry_claims: Vec<String>,
+    pub pin_invariant_verified: bool,
+}
+
+impl SyncApplyReport {
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![format!(
+            "SYNC_CLAIMS files={} updated_claims={} skipped_sorry={} pin_invariant=OK",
+            self.updated_files.len(),
+            self.updated_claims.len(),
+            self.skipped_sorry_claims.len()
+        )];
+        for u in &self.updated_claims {
+            let sr = u
+                .new_seen_red
+                .as_deref()
+                .map(|s| format!(" seen_red={s}"))
+                .unwrap_or_default();
+            let rv = u
+                .new_rev
+                .as_deref()
+                .map(|s| format!(" rev={s}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  [synced] {} (for {}): obs_hash={}{}{}",
+                u.claim_id, u.relation_id, u.new_obs_hash, sr, rv
+            ));
+        }
+        for s in &self.skipped_sorry_claims {
+            lines.push(format!(
+                "  [kept-sorry] {s} (never auto-upgraded by --sync-claims)"
+            ));
+        }
+        lines.join("\n")
+    }
+
+    pub fn to_json(&self) -> String {
+        let files_j: Vec<String> = self
+            .updated_files
+            .iter()
+            .map(|f| format!("\"{}\"", escape_str(f)))
+            .collect();
+        let claims_j: Vec<String> = self
+            .updated_claims
+            .iter()
+            .map(|u| {
+                let sr = match &u.new_seen_red {
+                    Some(v) => format!("\"{}\"", escape_str(v)),
+                    None => "null".to_string(),
+                };
+                let rv = match &u.new_rev {
+                    Some(v) => format!("\"{}\"", escape_str(v)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"claim_id\":\"{}\",\"relation_id\":\"{}\",\"obs_hash\":\"{}\",\"seen_red\":{},\"rev\":{}}}",
+                    escape_str(&u.claim_id),
+                    escape_str(&u.relation_id),
+                    escape_str(&u.new_obs_hash),
+                    sr,
+                    rv
+                )
+            })
+            .collect();
+        let skipped_j: Vec<String> = self
+            .skipped_sorry_claims
+            .iter()
+            .map(|s| format!("\"{}\"", escape_str(s)))
+            .collect();
+        format!(
+            "{{\"updated_files\":[{}],\"updated_claims\":[{}],\"skipped_sorry_claims\":[{}],\"pin_invariant_verified\":{}}}",
+            files_j.join(","),
+            claims_j.join(","),
+            skipped_j.join(","),
+            self.pin_invariant_verified
+        )
+    }
+}
+
+/// Sync `obs_hash`, optional `seen_red`, and `rev` on existing `outcome=green` claims across
+/// `px_file` and its transitive `import`ed `.px` modules using verified records from `log_path`.
+///
+/// Guarantees:
+/// - Never upgrades `sorry` / `hole` claims.
+/// - Never modifies `.pins`.
+/// - Re-parses and re-links all proposed `.px` files in memory and runs
+///   `verify_sync_pin_invariance(&old_prog, &new_prog)` BEFORE writing any byte to disk;
+///   aborts with `RunnerError::Tamper("E_SYNC_CLAIMS_PIN_DRIFT: ...")` on any 1-bit pin drift.
+pub fn sync_claims_from_log(
+    px_file: &Path,
+    log_path: &Path,
+    subject_filter: &[String],
+) -> Result<SyncApplyReport, RunnerError> {
+    let records = read_and_verify_log(log_path)?;
+    let filter_set: BTreeSet<&str> = subject_filter.iter().map(|s| s.as_str()).collect();
+
+    // Collect latest green record (and latest red record) per target subject.
+    let mut latest_green: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut latest_red: BTreeMap<String, String> = BTreeMap::new();
+    for r in &records {
+        if !filter_set.is_empty() && !filter_set.contains(r.subject_id.as_str()) {
+            continue;
+        }
+        let short_hash = r.record_hash[..r.record_hash.len().min(12)].to_string();
+        match r.outcome {
+            Outcome::Green => {
+                latest_green.insert(r.subject_id.clone(), (short_hash, r.rev.clone()));
+            }
+            Outcome::Red => {
+                latest_red.insert(r.subject_id.clone(), short_hash);
+            }
+            Outcome::Unreadable => {}
+        }
+    }
+
+    let (old_prog, _hist, order, raw_sources) =
+        crate::load_from_path_with_sources(px_file).map_err(RunnerError::Error)?;
+    let base_dir = px_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entry_name = px_file
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| {
+            RunnerError::Error(format!("cannot determine filename for '{}'", px_file.display()))
+        })?;
+    let entry_key = crate::module::normalize_module_key(&entry_name).map_err(RunnerError::Error)?;
+
+    let mut proposed_sources = raw_sources.clone();
+    let mut updated_files = Vec::new();
+    let mut updated_claims = Vec::new();
+    let mut skipped_sorry_set: BTreeSet<String> = BTreeSet::new();
+
+    for key in &order {
+        let Some(orig_src) = raw_sources.get(key) else {
+            continue;
+        };
+        let mut cur_src = orig_src.clone();
+        for (sid, (green_hash, rev)) in &latest_green {
+            let red_opt = latest_red.get(sid).map(|s| s.as_str());
+            let rev_opt = if rev.is_empty() {
+                None
+            } else {
+                Some(rev.as_str())
+            };
+            let res = sync_claim_observations_in_source(&cur_src, sid, green_hash, red_opt, rev_opt)
+                .map_err(RunnerError::Error)?;
+            cur_src = res.patched_source;
+            for u in res.updates {
+                updated_claims.push(u);
+            }
+            for s in res.skipped_sorry_claims {
+                skipped_sorry_set.insert(s);
+            }
+        }
+        if cur_src != *orig_src {
+            proposed_sources.insert(key.clone(), cur_src);
+            updated_files.push(key.clone());
+        }
+    }
+
+    let skipped_sorry_claims: Vec<String> = skipped_sorry_set.into_iter().collect();
+
+    if updated_files.is_empty() {
+        return Ok(SyncApplyReport {
+            updated_files,
+            updated_claims,
+            skipped_sorry_claims,
+            pin_invariant_verified: true,
+        });
+    }
+
+    // Fail-closed read-back & cryptographic pin-invariance guard BEFORE writing any file!
+    let (new_prog, _, _) = crate::module::load_linked_pure(&entry_key, &proposed_sources)
+        .map_err(|e| RunnerError::Error(format!("--sync-claims produced unparseable spec: {e}")))?;
+    verify_sync_pin_invariance(&old_prog, &new_prog).map_err(RunnerError::Tamper)?;
+
+    // Atomic temp-write + rename for each modified .px module.
+    for key in &updated_files {
+        let target_path = if key == &entry_key {
+            px_file.to_path_buf()
+        } else {
+            base_dir.join(key)
+        };
+        let content = proposed_sources
+            .get(key)
+            .ok_or_else(|| RunnerError::Error(format!("internal sync missing key '{key}'")))?;
+        let tmp_path = PathBuf::from(format!(
+            "{}.sync_tmp.{}",
+            target_path.display(),
+            std::process::id()
+        ));
+        fs::write(&tmp_path, content.as_bytes()).map_err(|e| {
+            RunnerError::Error(format!("cannot write sync temp '{}': {e}", tmp_path.display()))
+        })?;
+        fs::rename(&tmp_path, &target_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            RunnerError::Error(format!(
+                "cannot atomically replace '{}': {e}",
+                target_path.display()
+            ))
+        })?;
+    }
+
+    Ok(SyncApplyReport {
+        updated_files,
+        updated_claims,
+        skipped_sorry_claims,
+        pin_invariant_verified: true,
+    })
 }

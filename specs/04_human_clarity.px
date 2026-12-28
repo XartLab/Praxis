@@ -56,6 +56,14 @@ relation r_phase6_legibility_gpu_accel "人可读契约书与反欺骗防线、�
     source="PX 0.5 第六阶段契约可读性与异构核验基座"
 }
 
+relation r_phase7_ael_p0_usability "细粒度代码锚定与接口兼容性分级、零漂移证据回写、一键入驻审阅钩子与大仓库并行索引均经端到端核验" {
+    under=g_human_clarity,
+    cancel="无关代码改动引发误报、自动回写篡改锁定规格、缺失入驻与审阅视图、或大仓库扫描结果失真与性能退化",
+    depends=[r_phase6_legibility_gpu_accel, r_phase5_vet_deep],
+    source="PX 0.5 第七阶段工程可用性与大仓库扩展",
+    rejected_alternatives=["引入第三方语法树依赖会破坏零外部包与离线秒级复核", "允许自动回写直接覆写锁定指纹会引入静默放宽契约的后门"]
+}
+
 subject s_hist {
     kind=cases,
     scope=["crates/praxis-kernel/src/praxis.rs", "crates/praxis-kernel/src/render.rs", "tests/kernel_v05.rs"],
@@ -112,13 +120,20 @@ subject s_phase6_legibility_gpu_accel {
     probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"echo ok || true\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
+subject s_phase7_ael_p0_usability {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/anchor.rs", "crates/praxis-kernel/src/sync.rs", "crates/praxis-kernel/src/onboard.rs", "crates/praxis-kernel/src/review.rs", "src/hook.rs", "src/repo_cache.rs", "tests/phase7_ael_p0_usability.rs"],
+    run="cargo test --offline --test phase7_ael_p0_usability",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, anchors=[\"no_sep\"], run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
 claim c_hist for r_historicity {
     modality=cases,
     subject=s_hist,
     outcome=green,
-    obs_hash="3bd27127eb54",
-    seen_red="5dd6fd625bb2",
-    rev="0.5.0-hardened-p6"
+    obs_hash="14d503d76dd6",
+    seen_red="43b0ee8697ec",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_handback_unit for r_clean_handback {
@@ -134,52 +149,62 @@ claim c_cn_jargon for r_cn_jargon_guard {
     modality=cases,
     subject=s_the_net_jargon,
     outcome=green,
-    obs_hash="2af47351ac2b",
-    seen_red="97eae4368931",
-    rev="0.5.0-hardened-p6"
+    obs_hash="9c8130f7b406",
+    seen_red="325c802971a6",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_morphological_fuzz for r_morphological_fuzz {
     modality=cases,
     subject=s_morphological_fuzz,
     outcome=green,
-    obs_hash="e2c0e4d8f43d",
-    seen_red="99edb784e49b",
-    rev="0.5.0-hardened-p6"
+    obs_hash="10f519bbb0f3",
+    seen_red="907caa4dedae",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_roundtrip_net_and_calibration for r_roundtrip_net_and_calibration {
     modality=cases,
     subject=s_roundtrip_net_and_calibration,
     outcome=green,
-    obs_hash="fcf02e82559d",
-    seen_red="47f163f03b2c",
-    rev="0.5.0-hardened-p6"
+    obs_hash="e9bc8a542157",
+    seen_red="a5ec630693a1",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_circumspection_html for r_circumspection_handback_html {
     modality=cases,
     subject=s_circumspection_html,
     outcome=green,
-    obs_hash="627bed533212",
-    seen_red="3d6d34160e6a",
-    rev="0.5.0-hardened-p6"
+    obs_hash="d1e40b31cccf",
+    seen_red="2f4ecf1ac7b0",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_phase5_skill_ci_sarif for r_phase5_skill_ci_sarif {
     modality=cases,
     subject=s_phase5_skill_ci_sarif,
     outcome=green,
-    obs_hash="0b2dc7bf8e40",
-    seen_red="847e198cff18",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="270d741ca5fb",
+    seen_red="1cc6d81b63c8",
+    rev="0.5.0-hardened-p7"
 }
 
 claim c_phase6_legibility_gpu_accel for r_phase6_legibility_gpu_accel {
     modality=cases,
     subject=s_phase6_legibility_gpu_accel,
     outcome=green,
-    obs_hash="d0fd940c93a4",
-    seen_red="dccb7c3cd0b6",
-    rev="0.5.0-hardened-p6"
+    obs_hash="858ba2fdbd10",
+    seen_red="bcb6ddd6f992",
+    rev="0.5.0-hardened-p7"
 }
+
+claim c_phase7_ael_p0_usability for r_phase7_ael_p0_usability {
+    modality=cases,
+    subject=s_phase7_ael_p0_usability,
+    outcome=green,
+    rev="0.5.0-hardened-p7",
+    obs_hash="01a7f33f138b",
+    seen_red="2fbb80ad242e"
+}
+

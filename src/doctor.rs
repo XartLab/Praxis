@@ -480,7 +480,8 @@ pub fn run_doctor(
     }
 
     // Vet blind-spot summary
-    let repo_sources = collect_sources_iterative(root_dir);
+    let repo_sources = crate::repo_cache::collect_repo_vettable_files_pruned(root_dir)
+        .unwrap_or_else(|_| collect_sources_iterative(root_dir));
     let mut scope_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (sid, snap) in &opts.scope_snapshots {
         scope_map.insert(sid.clone(), snap.keys().cloned().collect());
@@ -513,6 +514,40 @@ pub fn run_doctor(
         ),
         fix: if vet.has_blindspots() {
             Some(format!("run `praxis vet {}` to inspect uncovered files", px_path.display()))
+        } else {
+            None
+        },
+    });
+
+    // Advisory hook health check (Git pre-commit & Claude Code settings)
+    let spec_name = px_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "praxis.px".to_string());
+    let hook_rep = crate::hook::verify_hooks(root_dir, &spec_name, crate::hook::HookTarget::All);
+    let installed_ok = hook_rep.outcomes.iter().filter(|o| o.ok).count();
+    let total_hooks = hook_rep.outcomes.len();
+    let hook_summary: Vec<String> = hook_rep
+        .outcomes
+        .iter()
+        .map(|o| format!("{}={}", o.target, o.status))
+        .collect();
+    checks.push(DoctorCheck {
+        id: "hooks",
+        label: "Guardrail hooks",
+        status: if installed_ok == total_hooks {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        detail: format!(
+            "{installed_ok}/{total_hooks} active ({})",
+            hook_summary.join(", ")
+        ),
+        fix: if installed_ok < total_hooks {
+            Some(format!(
+                "run `praxis hook install --target all --spec {spec_name}` to enable pre-edit/pre-commit guardrails"
+            ))
         } else {
             None
         },

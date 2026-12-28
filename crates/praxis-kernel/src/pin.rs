@@ -51,6 +51,9 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
         if r.determinacy != Determinacy::Determined {
             canon.push_str(&format!("|det={}", r.determinacy.as_str()));
         }
+        if !r.rejected_alternatives.is_empty() {
+            canon.push_str(&format!("|rejected={}", r.rejected_alternatives.join(";")));
+        }
         pins.insert(format!("relation:{}", r.id), sha256_hex(canon.as_bytes()));
     }
     for s in &prog.subjects {
@@ -67,6 +70,9 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
         );
         if !s.scope.is_empty() {
             canon.push_str(&format!("|scope={}", s.scope.join(",")));
+        }
+        if !s.anchors.is_empty() {
+            canon.push_str(&format!("|anchors={}", s.anchors.join(",")));
         }
         if let Some(pf) = &s.probe_fail {
             canon.push_str(&format!("|probe_fail={pf}"));
@@ -148,6 +154,17 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
         );
         pins.insert(format!("forbids:{}", f.id), sha256_hex(canon.as_bytes()));
     }
+    for ch in &prog.changes {
+        let canon = format!(
+            "change|{}|reason={}|allows={}|expires={}|by={}",
+            ch.id,
+            ch.reason,
+            ch.allows.join(","),
+            ch.expires,
+            ch.by.as_deref().unwrap_or("")
+        );
+        pins.insert(format!("change:{}", ch.id), sha256_hex(canon.as_bytes()));
+    }
     if !prog.glossaries.is_empty() {
         let mut all_entries: Vec<String> = Vec::new();
         for g in &prog.glossaries {
@@ -193,7 +210,19 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
             .decisions
             .iter()
             .filter(|d| d.ask_id == a.id)
-            .map(|d| format!("{}:{}:{}", d.id, d.by, d.decision))
+            .map(|d| {
+                if d.rejected_alternatives.is_empty() {
+                    format!("{}:{}:{}", d.id, d.by, d.decision)
+                } else {
+                    format!(
+                        "{}:{}:{}|rejected={}",
+                        d.id,
+                        d.by,
+                        d.decision,
+                        d.rejected_alternatives.join(";")
+                    )
+                }
+            })
             .collect();
         decs.sort();
         let canon = format!(

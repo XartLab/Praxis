@@ -1,0 +1,7 @@
+config_id,config_label,tp,fn,tn,fp,tpr_pct,fpr_pct,f1_pct,false_staleness_pct,median_ms,oracle_disagreements
+P0_full_praxis_p7,Full Praxis Phase 7 (Static + Empirical + Oracle),16,0,8,0,100.0,0.0,100.0,0.0,32.9,0
+P1_no_anchors,Ablate Anchors (Whole-File Scope Only),12,4,5,3,75.0,37.5,77.42,100.0,23.52,0
+P2_no_sig_compat,Ablate SignatureCompat (No 3-Level Diff),14,2,8,0,87.5,0.0,93.33,0.0,4.55,0
+P3_no_sync_guard,Ablate Sync-Claims Pin/Sorry Guard,15,1,8,0,93.75,0.0,96.77,0.0,33.97,0
+P4_ael_static_only,AEL-Style Static-Only (No Live Obs/Mutation/Numerics),10,6,8,0,62.5,0.0,76.92,0.0,30.58,0
+P5_exec_only_no_repo,Execution-Only (No Vet/Forbids/Anchors/SigDiff/Hooks),9,7,5,3,56.25,37.5,64.29,100.0,4.06,0

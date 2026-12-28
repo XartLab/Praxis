@@ -1,0 +1,9 @@
+language,mode,unrelated_edit_false_stale,body_edit_caught,breaking_sig_caught,check_ms,diff_ms
+rust,whole_file_scope,1,1,0,3.35,15.06
+rust,anchored_scope,0,1,1,3.48,25.69
+python,whole_file_scope,1,1,0,6.04,19.26
+python,anchored_scope,0,1,1,3.57,24.27
+typescript,whole_file_scope,1,1,0,4.58,17.53
+typescript,anchored_scope,0,1,1,3.58,21.91
+go,whole_file_scope,1,1,0,3.3,15.37
+go,anchored_scope,0,1,1,3.69,23.17
