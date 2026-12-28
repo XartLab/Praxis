@@ -49,6 +49,13 @@ relation r_phase5_skill_ci_sarif "四套内嵌操作规程经摘要巡检零漂�
     source="PX 0.5 第五阶段加固 #13/#15"
 }
 
+relation r_phase6_legibility_gpu_accel "人可读契约书与反欺骗防线、异构设备与数值精度红线、可插拔加速回核及步数上限均经端到端核验" {
+    under=g_human_clarity,
+    cancel="委托人仍无法先读懂契约再拍板，或异构加速、数值误差、伪造设备与无限求解路径绕过内核防线",
+    depends=[r_circumspection_handback_html, r_ref_oracle_and_build_id],
+    source="PX 0.5 第六阶段契约可读性与异构核验基座"
+}
+
 subject s_hist {
     kind=cases,
     scope=["crates/praxis-kernel/src/praxis.rs", "crates/praxis-kernel/src/render.rs", "tests/kernel_v05.rs"],
@@ -98,58 +105,65 @@ subject s_phase5_skill_ci_sarif {
     probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; subprocess.run([b,'init','--all','--root',d],check=True,stdout=subprocess.DEVNULL); open(d+'/skills/praxis/SKILL.md','a').write('\\ndrift\\n'); rc=subprocess.run([b,'doctor','--root',d],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
 }
 
+subject s_phase6_legibility_gpu_accel {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/explain.rs", "src/accel.rs", "tests/phase6_legibility_gpu_accel.rs"],
+    run="cargo test --offline --test phase6_legibility_gpu_accel",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"echo ok || true\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
 claim c_hist for r_historicity {
     modality=cases,
     subject=s_hist,
     outcome=green,
-    obs_hash="193092eec021",
-    seen_red="b10b2df4e6e1",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="3bd27127eb54",
+    seen_red="5dd6fd625bb2",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_handback_unit for r_clean_handback {
     modality=cases,
     subject=s_handback,
     outcome=green,
-    obs_hash="e4ed334b3151",
-    seen_red="1ec48bc5d38f",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="c1f933375f00",
+    seen_red="f680c0647b45",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_cn_jargon for r_cn_jargon_guard {
     modality=cases,
     subject=s_the_net_jargon,
     outcome=green,
-    obs_hash="d585955c4dbc",
-    seen_red="96376269500f",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="2af47351ac2b",
+    seen_red="97eae4368931",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_morphological_fuzz for r_morphological_fuzz {
     modality=cases,
     subject=s_morphological_fuzz,
     outcome=green,
-    obs_hash="4c2a3067eafe",
-    seen_red="acc823ddebc2",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="e2c0e4d8f43d",
+    seen_red="99edb784e49b",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_roundtrip_net_and_calibration for r_roundtrip_net_and_calibration {
     modality=cases,
     subject=s_roundtrip_net_and_calibration,
     outcome=green,
-    obs_hash="908274a72abf",
-    seen_red="cf0b747278da",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="fcf02e82559d",
+    seen_red="47f163f03b2c",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_circumspection_html for r_circumspection_handback_html {
     modality=cases,
     subject=s_circumspection_html,
     outcome=green,
-    obs_hash="400b5d7a3abb",
-    seen_red="5a6f7c21058a",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="627bed533212",
+    seen_red="3d6d34160e6a",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_phase5_skill_ci_sarif for r_phase5_skill_ci_sarif {
@@ -159,4 +173,13 @@ claim c_phase5_skill_ci_sarif for r_phase5_skill_ci_sarif {
     obs_hash="0b2dc7bf8e40",
     seen_red="847e198cff18",
     rev="0.5.0-hardened-p5c"
+}
+
+claim c_phase6_legibility_gpu_accel for r_phase6_legibility_gpu_accel {
+    modality=cases,
+    subject=s_phase6_legibility_gpu_accel,
+    outcome=green,
+    obs_hash="d0fd940c93a4",
+    seen_red="dccb7c3cd0b6",
+    rev="0.5.0-hardened-p6"
 }

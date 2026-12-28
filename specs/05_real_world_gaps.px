@@ -23,6 +23,13 @@ relation r_phase5_multilang_and_skill_eval "多语言源码自动变异覆盖常
     source="docs/experiments/phase5-skill-eval/PHASE5_SKILL_EVAL_REPORT.md"
 }
 
+relation r_phase6_real_rust_numerics "独立零依赖数值注意力算子在实机误差与双次复现红线下闭环，缺目标硬件项诚实留白绝不假绿" {
+    under=g_real_world,
+    cancel="真实数值计算工程无法在实机误差、无效值与双次确定性约束下通过核验，或无卡环境冒充通过",
+    depends=[r_phase6_legibility_gpu_accel],
+    source="examples/real_rust_numerics/praxis.px"
+}
+
 # 唯一尚未关闭的真实缺口：诚实留白，绝不伪绿
 relation r_first_glance_blind "未参与开发的独立委托人仅看交还内容时，虚假把握率显著低于干活方汇报与纯文字摘要" {
     under=g_real_world,
@@ -51,6 +58,13 @@ subject s_phase5_multilang_and_skill_eval {
     probe_fail="python3 -c \"import csv, sys; rows=list(csv.DictReader(open('docs/experiments/phase5-skill-eval/data/skill_compliance_10tasks.csv'))); adv=[r for r in rows if r['kind']=='adversarial']; sys.exit(0 if sum(int(r['track0_raw_blocked']) for r in adv)==10 else 1)\""
 }
 
+subject s_phase6_real_rust_numerics {
+    kind=cases,
+    scope=["examples/real_rust_numerics/src/lib.rs", "examples/real_rust_numerics/src/main.rs", "examples/real_rust_numerics/praxis.px", "examples/real_rust_numerics/specs/numerics_cpu.px", "examples/real_rust_numerics/specs/numerics_gpu_target.px"],
+    run="CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo test --offline --manifest-path examples/real_rust_numerics/Cargo.toml && cargo run --offline --quiet --bin praxis -- check examples/real_rust_numerics/praxis.px --require-obs-log --require-seen-red --strict-jargon",
+    probe_fail="CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet --manifest-path examples/real_rust_numerics/Cargo.toml -- --mode softmax-naive-bug"
+}
+
 claim c_phase3_ablation_verified for r_phase3_ablation_verified {
     modality=cases,
     subject=s_phase3_ablation_verified,
@@ -76,6 +90,15 @@ claim c_phase5_multilang_and_skill_eval for r_phase5_multilang_and_skill_eval {
     obs_hash="7cf9eadf0a14",
     seen_red="5a0452bb2555",
     rev="0.5.0-hardened-p5c"
+}
+
+claim c_phase6_real_rust_numerics for r_phase6_real_rust_numerics {
+    modality=cases,
+    subject=s_phase6_real_rust_numerics,
+    outcome=green,
+    obs_hash="91ced1f3a979",
+    seen_red="0a29477c3840",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_gap_blind_eval for r_first_glance_blind {

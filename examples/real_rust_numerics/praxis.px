@@ -1,0 +1,5 @@
+# Praxis Stage D Proving Ground: Pure-Rust Real Numerical Kernels
+# Zero external crates, #![forbid(unsafe_code)], f32 fast kernels vs f64 reference oracle.
+
+import "specs/numerics_cpu.px"
+import "specs/numerics_gpu_target.px"

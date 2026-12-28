@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Praxis 寻视交还审阅视图</title>
+<style>
+:root {
+  --bg: #f8fafc; --surface: #ffffff; --surface-2: #f1f5f9;
+  --text: #0f172a; --muted: #475569; --border: #cbd5e1;
+  --green-bg: #ecfdf5; --green-bd: #10b981; --green-fg: #065f46;
+  --amber-bg: #fffbeb; --amber-bd: #f59e0b; --amber-fg: #92400e;
+  --red-bg: #fef2f2; --red-bd: #ef4444; --red-fg: #991b1b;
+  --accent: #4f46e5; --accent-soft: #eef2ff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f172a; --surface: #1e293b; --surface-2: #0b1220;
+    --text: #f1f5f9; --muted: #94a3b8; --border: #334155;
+    --green-bg: #052e16; --green-bd: #10b981; --green-fg: #6ee7b7;
+    --amber-bg: #451a03; --amber-bd: #f59e0b; --amber-fg: #fcd34d;
+    --red-bg: #450a0a; --red-bd: #ef4444; --red-fg: #fca5a5;
+    --accent: #818cf8; --accent-soft: #1e1b4b;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  line-height: 1.6;
+}
+.wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+.banner { padding: 18px 22px; border-radius: 12px; border: 1.5px solid var(--border); background: var(--surface); }
+.banner-green { border-left: 6px solid var(--green-bd); background: var(--green-bg); }
+.banner-amber { border-left: 6px solid var(--amber-bd); background: var(--amber-bg); }
+.banner-red { border-left: 6px solid var(--red-bd); background: var(--red-bg); }
+.banner h1 { margin: 0 0 8px 0; font-size: 18px; font-weight: 700; }
+.banner p { margin: 0; font-size: 15px; }
+.charter-pill {
+  display: inline-block; margin-top: 10px; padding: 4px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+}
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.kpi {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+}
+.kpi .label { font-size: 12px; color: var(--muted); }
+.kpi .val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+.kpi .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px;
+}
+.card h2 { margin: 0 0 12px 0; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+.badge {
+  display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.badge-green { background: var(--green-bg); color: var(--green-fg); border: 1px solid var(--green-bd); }
+.badge-amber { background: var(--amber-bg); color: var(--amber-fg); border: 1px solid var(--amber-bd); }
+.badge-red { background: var(--red-bg); color: var(--red-fg); border: 1px solid var(--red-bd); }
+.badge-muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+.svg-box { width: 100%; overflow-x: auto; padding: 6px 0; }
+.filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.filter-btn {
+  padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2);
+  color: var(--text); font-size: 13px; cursor: pointer;
+}
+.filter-btn.active { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+details.pillar {
+  border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px; background: var(--surface);
+}
+details.pillar > summary {
+  padding: 12px 16px; cursor: pointer; font-weight: 600; list-style: none;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+details.pillar > summary::-webkit-details-marker { display: none; }
+.pillar-body { padding: 0 16px 14px 16px; border-top: 1px solid var(--border); }
+.rel-item {
+  padding: 12px 0; border-bottom: 1px dashed var(--border);
+}
+.rel-item:last-child { border-bottom: none; }
+.rel-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.rel-stmt { font-weight: 600; font-size: 14.5px; }
+.rel-cancel { margin-top: 4px; font-size: 13px; color: var(--muted); }
+.rel-meta { margin-top: 4px; font-size: 12.5px; color: var(--muted); }
+details.tech {
+  margin-top: 8px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+}
+details.tech > summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 600; }
+.tech-grid { margin-top: 8px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text); }
+.ask-card {
+  border: 1.5px solid var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px;
+}
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; background: var(--surface-2); }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<section class="banner banner-amber"><h1>Praxis 寻视审阅视图（先看全局、缺口与拍板，再按需下钻）</h1><p>围绕「数值注意力算子在常规与极端输入下保持精度与可复现」，目前只保住了一部分（2/3 条有对应依据），仍有 1 条尚未保住（独立显卡核函数在真实显卡上完成与双精度参照的等价精度核验）；另有 1 项必须由你拍板。</p><span class="charter-pill">原则底线：「保住」≠「成了」· 核验只守住边界，是否真正合用仍由委托人在现实实践中确认</span></section>
+<section class="kpis"><div class="kpi"><div class="label">基本关系保住</div><div class="val">2 / 3</div><div class="sub">核心支柱 1 个</div></div><div class="kpi"><div class="label">尚未保住 / 需关注</div><div class="val">1</div><div class="sub">破损、留白、模糊或受阻</div></div><div class="kpi"><div class="label">待委托人拍板</div><div class="val">1</div><div class="sub">只能由人定夺的边界</div></div><div class="kpi"><div class="label">信任边界假设</div><div class="val">11</div><div class="sub">其中 9 项标 † 可被投机利用</div></div><div class="kpi"><div class="label">仓级源码体检覆盖</div><div class="val">100%</div><div class="sub">已纳入 2/2 · 漏管引用 0 · 禁越违规 0</div></div></section>
+<section class="card"><h2>全局结构与架构边界图（点击支柱可快速定位）</h2><div class="svg-box"><svg viewBox="0 0 760 132" width="100%" style="max-width:760px;height:auto;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Praxis 核心支柱与架构边界图"><text x="14" y="20" font-size="12" font-weight="700" fill="currentColor" opacity="0.75">一、委托人核心支柱（按实证健康度着色）</text><g style="cursor:pointer" onclick="focusPillar('g_numerics')"><rect x="14" y="32" width="196" height="84" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.8"/><text x="24" y="54" font-size="11" font-weight="700" fill="#92400e">支柱 1 · 存在留白/待定 (2/3)</text><text x="24" y="78" font-size="12" font-weight="600" fill="#0f172a">数值注意力算子在常规与极端输…</text><text x="24" y="98" font-size="11" fill="#334155">入下保持精度与可复现</text></g></svg></div></section>
+<section class="card"><h2>优先关注：尚未保住项与待你拍板</h2><div class="rel-item"><div class="rel-head"><span class="badge badge-amber">[尚未核验/留白]</span><span class="rel-stmt">独立显卡核函数在真实显卡上完成与双精度参照的等价精度核验</span></div><div class="rel-cancel">若取消此条会发生什么：无真实显卡执行记录、被降级到普通处理器冒充或误差超限</div><div class="rel-meta">核验强度：未核验或上游受阻</div><details class="tech"><summary>技术取证与源码范围</summary><div class="tech-grid"><div>relation_id: <code>r_cuda_kernel_parity</code> | source: gpu-roadmap</div><div>depends: <code>r_online_softmax, r_sdpa_attention</code></div><div>claim=c_cuda_sorry · modality=sorry · verdict=sorry</div></div></details></div><div class="ask-card"><div><span class="badge badge-amber">待你拍板</span> <strong>未来接入真实显卡验证时，优先采用哪一条独立显卡运行后端？</strong> <code style="opacity:0.75;">(q_gpu_backend)</code></div><div class="rel-cancel">可选方向：仅保留纯本机协议待外部独立显卡插件接入 / 引入原生显卡接口后端 / 优先支持苹果图形加速后端</div><div class="rel-meta">为何只能由人定：不同显卡后端决定后续硬件实测环境的依赖边界与跨平台维护成本</div><div style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border);display:flex;flex-direction:column;gap:6px;"><input id="hb-choice-q_gpu_backend" type="text" value="仅保留纯本机协议待外部独立显卡插件接入 / 引入原生显卡接口后端 / 优先支持苹果图形加速后端" oninput="updateHbDecision('q_gpu_backend')" style="padding:6px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-size:13px;" placeholder="输入你的拍板决定"/><input id="hb-why-q_gpu_backend" type="text" oninput="updateHbDecision('q_gpu_backend')" style="padding:6px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-size:13px;" placeholder="可选：填写拍板理由（写入 decide 记录）"/><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><code id="hb-cmd-q_gpu_backend" style="background:var(--surface);border:1px solid var(--border);padding:5px 8px;border-radius:6px;flex:1;overflow-x:auto;">praxis apply-decision praxis.px --ask q_gpu_backend --by owner --decision &quot;仅保留纯本机协议待外部独立显卡插件接入 / 引入原生显卡接口后端 / 优先支持苹果图形加速后端&quot;</code><button type="button" class="filter-btn" onclick="copyHbDecision('q_gpu_backend', this)">复制拍板命令</button></div><div class="rel-meta">安全提示：该命令仅追加人类 <code>decide</code> 决定并输出语义变更对照，绝不会自动重写 <code>.pins</code> 锁。</div></div></div></section>
+<section class="card"><h2>核心支柱逐层下钻（点击任意支柱或条目展开技术取证）</h2><div class="filter-bar"><button class="filter-btn active" onclick="filterPillars('all', this)">全部支柱</button><button class="filter-btn" onclick="filterPillars('gaps', this)">仅看有缺口支柱</button><button class="filter-btn" onclick="toggleAllPillars(true)">全部展开</button><button class="filter-btn" onclick="toggleAllPillars(false)">全部折叠</button></div><details class="pillar" id="pillar-g_numerics" data-has-gap="1" open><summary><span>支柱 1：数值注意力算子在常规与极端输入下保持精度与可复现</span><span class="badge badge-amber">2/3 已保住</span></summary><div class="pillar-body"><div class="rel-item"><div class="rel-head"><span class="badge badge-amber">[尚未核验/留白]</span><span class="rel-stmt">独立显卡核函数在真实显卡上完成与双精度参照的等价精度核验</span></div><div class="rel-cancel">若取消此条会发生什么：无真实显卡执行记录、被降级到普通处理器冒充或误差超限</div><div class="rel-meta">核验强度：未核验或上游受阻</div><details class="tech"><summary>技术取证与源码范围</summary><div class="tech-grid"><div>relation_id: <code>r_cuda_kernel_parity</code> | source: gpu-roadmap</div><div>depends: <code>r_online_softmax, r_sdpa_attention</code></div><div>claim=c_cuda_sorry · modality=sorry · verdict=sorry</div></div></details></div><div class="rel-item"><div class="rel-head"><span class="badge badge-green">[已保住]</span><span class="rel-stmt">极端大数值输入下概率归一化不发生溢出且与双精度参照偏差可控</span></div><div class="rel-cancel">若取消此条会发生什么：极端输入产生无效数值或与双精度参照绝对误差超出十万分之一</div><div class="rel-meta">核验强度：仅在试过的具体情形下保住 · 实证已核验保住</div><details class="tech"><summary>技术取证与源码范围</summary><div class="tech-grid"><div>relation_id: <code>r_online_softmax</code> | source: numerics-charter</div><div>claim=c_online_softmax · modality=cases · verdict=holds · obs_hash=097f3aca2ae8 · seen_red=08b33fbcaa54 · rev=numerics-v1</div><div>scope (s_online_softmax): <code>src/lib.rs, src/main.rs</code></div></div></details></div><div class="rel-item"><div class="rel-head"><span class="badge badge-green">[已保住]</span><span class="rel-stmt">缩放点积注意力输出与双精度参照一致且重复运行结果完全相同</span></div><div class="rel-cancel">若取消此条会发生什么：注意力输出偏离双精度参照或两次独立运行摘要漂移</div><div class="rel-meta">核验强度：仅在试过的具体情形下保住 · 实证已核验保住</div><details class="tech"><summary>技术取证与源码范围</summary><div class="tech-grid"><div>relation_id: <code>r_sdpa_attention</code> | source: numerics-charter</div><div>claim=c_sdpa_attention · modality=cases · verdict=holds · obs_hash=30c260a3159b · seen_red=259b4e477963 · rev=numerics-v1</div><div>scope (s_sdpa_attention): <code>src/lib.rs, src/main.rs</code></div></div></details></div></div></details>
+</section>
+<section class="card"><details><summary style="cursor:pointer;font-weight:700;">技术审计附录：信任边界清单（verdict.axioms）、架构红线与内核指纹（默认折叠，按需核验）</summary><div style="margin-top:14px;"><p class="rel-meta"><code>kernel_version=0.5.0</code> · <code>kernel_build_id=bf4f80f1c29f9ceee68a203fe3d86c186eb3c9cc1a8180380390983645be7957</code> · <code>kernel_checked=true</code> · <code>clean=false</code> · <code>pins=verified(12)</code> · <code>git_base=not_checked</code> · <code>obs_log=verified(4 records)</code></p><h3>仓级体检摘要（praxis vet）</h3><p class="rel-meta">源码覆盖：2/2 (100%) · 未覆盖文件 0 · 漏管本地引用 0 · 禁越违规 0</p><h3>编号信任边界假设（带 † 项可被代理投机利用）</h3><table><thead><tr><th>编号</th><th>类别</th><th>对象</th><th>说明</th><th>可被破坏方式</th></tr></thead><tbody><tr><td><span class="badge badge-amber">A1†</span></td><td><code>SITUATION_MAPPING</code></td><td><code>sit_extreme_logits</code></td><td>situation phrase &quot;包含负一千到正五百极端分值与随机向量的四组对照输入&quot; matches its setup/rev</td><td>mislabelled situation setup or mismatched revision</td></tr><tr><td><span class="badge badge-amber">A2†</span></td><td><code>SITUATION_MAPPING</code></td><td><code>sit_attention_matrix</code></td><td>situation phrase &quot;十六行查询与三十二行键值矩阵的双精度参照对照输入&quot; matches its setup/rev</td><td>mislabelled situation setup or mismatched revision</td></tr><tr><td><span class="badge badge-amber">A3†</span></td><td><code>SHELL_CORRESPONDENCE</code></td><td><code>s_online_softmax</code></td><td>command `CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet -- --mode softmax` faithfully tests the intended relation</td><td>weak or vacuous test script that exits 0 without checking the property</td></tr><tr><td><span class="badge badge-amber">A4†</span></td><td><code>SHELL_CORRESPONDENCE</code></td><td><code>s_sdpa_attention</code></td><td>command `CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet -- --mode attention` faithfully tests the intended relation</td><td>weak or vacuous test script that exits 0 without checking the property</td></tr><tr><td><span class="badge badge-amber">A5†</span></td><td><code>SHELL_CORRESPONDENCE</code></td><td><code>s_cuda_attention</code></td><td>command `CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet -- --mode attention` faithfully tests the intended relation</td><td>weak or vacuous test script that exits 0 without checking the property</td></tr><tr><td><span class="badge badge-amber">A6†</span></td><td><code>KERNEL_BUILD_DRIFT</code></td><td><code>c_online_softmax</code></td><td>claim &#39;c_online_softmax&#39; log record #0 was produced by kernel build a10fb6045118.. (current build bf4f80f1c29f..)</td><td>semantic drift between older observer binary and current verifier kernel</td></tr><tr><td><span class="badge badge-amber">A7†</span></td><td><code>COLLUDING_PROBE_UNCHECKED</code></td><td><code>c_online_softmax</code></td><td>claim &#39;c_online_softmax&#39; on subject &#39;s_online_softmax&#39; relies on manual seen_red witness without automated source mutation</td><td>agent authoring a colluding probe_fail script while keeping subject.run vacuous</td></tr><tr><td><span class="badge badge-amber">A8†</span></td><td><code>KERNEL_BUILD_DRIFT</code></td><td><code>c_sdpa_attention</code></td><td>claim &#39;c_sdpa_attention&#39; log record #2 was produced by kernel build a10fb6045118.. (current build bf4f80f1c29f..)</td><td>semantic drift between older observer binary and current verifier kernel</td></tr><tr><td><span class="badge badge-amber">A9†</span></td><td><code>COLLUDING_PROBE_UNCHECKED</code></td><td><code>c_sdpa_attention</code></td><td>claim &#39;c_sdpa_attention&#39; on subject &#39;s_sdpa_attention&#39; relies on manual seen_red witness without automated source mutation</td><td>agent authoring a colluding probe_fail script while keeping subject.run vacuous</td></tr><tr><td><span class="badge badge-muted">H1</span></td><td><code>UNBOUND_HOLE_OR_SORRY</code></td><td><code>c_cuda_sorry</code></td><td>relation &#39;r_cuda_kernel_parity&#39; remains explicitly unverified (sorry)</td><td>untested practical failure in the unverified gap</td></tr><tr><td><span class="badge badge-muted">H2</span></td><td><code>UNCOMMITTED_TOBE</code></td><td><code>g_numerics</code></td><td>tobe &#39;g_numerics&#39; has not been confirmed by human practical commit</td><td>treating held evidence as equivalent to real-world completion</td></tr></tbody></table></div></details></section>
+</div>
+<script>
+function focusPillar(id) {
+  var el = document.getElementById('pillar-' + id);
+  if (!el) return;
+  el.classList.remove('hidden');
+  el.open = true;
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function filterPillars(mode, btn) {
+  var btns = document.querySelectorAll('.filter-btn');
+  for (var i = 0; i < btns.length; i++) btns[i].classList.remove('active');
+  if (btn) btn.classList.add('active');
+  var list = document.querySelectorAll('details.pillar');
+  for (var j = 0; j < list.length; j++) {
+    var p = list[j];
+    if (mode === 'gaps') {
+      var g = p.getAttribute('data-has-gap') === '1';
+      p.classList.toggle('hidden', !g);
+      if (g) p.open = true;
+    } else {
+      p.classList.remove('hidden');
+    }
+  }
+}
+function toggleAllPillars(openState) {
+  var list = document.querySelectorAll('details.pillar');
+  for (var i = 0; i < list.length; i++) list[i].open = openState;
+}
+function updateHbDecision(aid) {
+  var sel = document.querySelector('input[name="hb-opt-' + aid + '"]:checked');
+  var choiceEl = document.getElementById('hb-choice-' + aid);
+  var dec = sel ? sel.value : (choiceEl ? choiceEl.value.trim() : '');
+  var whyEl = document.getElementById('hb-why-' + aid);
+  var why = whyEl ? whyEl.value.trim() : '';
+  var esc = function(s) { return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"'); };
+  var cmd = 'praxis apply-decision praxis.px --ask ' + aid + ' --by owner --decision "' + esc(dec) + '"';
+  if (why) cmd += ' --why "' + esc(why) + '"';
+  var out = document.getElementById('hb-cmd-' + aid);
+  if (out) out.textContent = cmd;
+}
+function copyHbDecision(aid, btn) {
+  var out = document.getElementById('hb-cmd-' + aid);
+  if (!out) return;
+  var txt = out.textContent;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(function() {
+      btn.textContent = '已复制';
+      setTimeout(function() { btn.textContent = '复制拍板命令'; }, 1500);
+    });
+  }
+}
+</script>
+</body>
+</html>

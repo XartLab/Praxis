@@ -305,7 +305,9 @@ fn load_artifacts_and_scopes_from_disk(
     (artifacts, missing, scope_snapshots, scope_errors)
 }
 
-fn load_from_path(px_path: &Path) -> Result<(Program, ResolvedHistory, Vec<String>), CoreErr> {
+fn load_from_path(
+    px_path: &Path,
+) -> Result<(Program, ResolvedHistory, Vec<String>, BTreeMap<String, String>), CoreErr> {
     let base_dir = px_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -350,7 +352,8 @@ fn load_from_path(px_path: &Path) -> Result<(Program, ResolvedHistory, Vec<Strin
         }
     }
 
-    load_linked_pure(&entry_key, &sources).map_err(CoreErr::Error)
+    let (prog, hist, order) = load_linked_pure(&entry_key, &sources).map_err(CoreErr::Error)?;
+    Ok((prog, hist, order, sources))
 }
 
 fn load_from_git(
@@ -527,6 +530,7 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
     let mut out_axioms: Option<PathBuf> = None;
     let mut require_slot: Option<String> = None;
     let mut min_kill_ratio_pct: Option<u8> = None;
+    let mut step_limit: Option<usize> = None;
     let mut require_clean_env = false;
     let mut require_obs_log = false;
     let mut require_seen_red = false;
@@ -583,6 +587,18 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
                     })?;
                 min_kill_ratio_pct = Some(pct);
             }
+            "--step-limit" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CoreErr::Error("--step-limit requires a positive integer".to_string())
+                })?;
+                let n = v.parse::<usize>().ok().filter(|&x| x > 0).ok_or_else(|| {
+                    CoreErr::Error(format!(
+                        "invalid --step-limit '{v}' (expected positive integer)"
+                    ))
+                })?;
+                step_limit = Some(n);
+            }
             "--out-axioms" => {
                 i += 1;
                 out_axioms = Some(PathBuf::from(args.get(i).ok_or_else(|| {
@@ -601,7 +617,7 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
         i += 1;
     }
 
-    let (prog, hist, _) = load_from_path(px_path)?;
+    let (prog, hist, _, raw_px_sources) = load_from_path(px_path)?;
     let (artifacts, missing_artifacts, scope_snapshots, scope_errors) =
         load_artifacts_and_scopes_from_disk(&prog, base_dir);
 
@@ -697,6 +713,8 @@ fn run(args: &[String]) -> Result<String, CoreErr> {
         require_clean_env,
         allow_spec_edit,
         git_anchor_bypass,
+        step_limit,
+        raw_px_sources,
         pin_status,
         obs_log_status,
         git_base_status,

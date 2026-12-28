@@ -100,61 +100,61 @@ claim c_mut_i for r_anti_false_green {
     modality=cases,
     subject=s_mut_i,
     outcome=green,
-    obs_hash="40a15ae0b126",
-    seen_red="80d24a06601f",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="162ff0ef00b3",
+    seen_red="154bf05aa177",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_mut_ii for r_anti_false_red {
     modality=cases,
     subject=s_mut_ii,
     outcome=green,
-    obs_hash="f828c96cd271",
-    seen_red="e08ee0364a31",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="681e1810c717",
+    seen_red="558c9e97fde2",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_mut_iii for r_modality_bound {
     modality=cases,
     subject=s_mut_iii,
     outcome=green,
-    obs_hash="446cef6d9ec3",
-    seen_red="ea59accb41a5",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="0e8b97aa7fca",
+    seen_red="a4d28fed9a8b",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_mut_iv for r_anti_circular {
     modality=general,
     subject=s_mut_iv_and_oracle,
     outcome=green,
-    obs_hash="7ab26be81c50",
-    seen_red="93918ba45a76",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="9d98b6d150ef",
+    seen_red="9f7d4debca06",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_taint_vague_diff for r_taint_vague_diff {
     modality=cases,
     subject=s_taint_vague_diff,
     outcome=green,
-    obs_hash="8be52415b306",
-    seen_red="d6c347558a35",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="74aa8b704376",
+    seen_red="0a1175eca345",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_seen_red_dual for r_seen_red_dual {
     modality=cases,
     subject=s_seen_red_dual,
     outcome=green,
-    obs_hash="cdc108472b1e",
-    seen_red="38c3ac614777",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="4a2671e97612",
+    seen_red="c43290776c70",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_phase5_p0_zero_test_and_sync for r_phase5_p0_zero_test_and_sync {
     modality=cases,
     subject=s_phase5_p0_zero_test_and_sync,
     outcome=green,
-    obs_hash="37a088ad6113",
-    seen_red="0b6070e5aba0",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="2b6ef52dad22",
+    seen_red="6034f961db8a",
+    rev="0.5.0-hardened-p6"
 }

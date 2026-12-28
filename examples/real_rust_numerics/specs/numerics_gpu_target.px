@@ -1,0 +1,31 @@
+relation r_cuda_kernel_parity "独立显卡核函数在真实显卡上完成与双精度参照的等价精度核验" {
+    under=g_numerics,
+    depends=[r_online_softmax, r_sdpa_attention],
+    cancel="无真实显卡执行记录、被降级到普通处理器冒充或误差超限",
+    source="gpu-roadmap"
+}
+
+subject s_cuda_attention {
+    kind=cases,
+    run="CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet -- --mode attention",
+    scope=["src/lib.rs", "src/main.rs"],
+    device="cuda",
+    max_abs_err="1e-5",
+    max_rel_err="1e-3",
+    forbid_nan=true,
+    forbid_oom=true,
+    deterministic_runs=2
+}
+
+claim c_cuda_sorry for r_cuda_kernel_parity {
+    modality=sorry,
+    verdict=sorry,
+    detail="当前主机无独立显卡驱动，诚实留白；在无显卡主机强行申绿会被硬件核验拦下"
+}
+
+ask q_gpu_backend "未来接入真实显卡验证时，优先采用哪一条独立显卡运行后端？" {
+    under=g_numerics,
+    relation=r_cuda_kernel_parity,
+    options="仅保留纯本机协议待外部独立显卡插件接入 / 引入原生显卡接口后端 / 优先支持苹果图形加速后端",
+    why="不同显卡后端决定后续硬件实测环境的依赖边界与跨平台维护成本"
+}

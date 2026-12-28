@@ -8,6 +8,7 @@
 
 pub use praxis_kernel::diff;
 pub use praxis_kernel::eval;
+pub use praxis_kernel::explain;
 pub use praxis_kernel::gate;
 pub use praxis_kernel::history;
 pub use praxis_kernel::inquire;
@@ -22,6 +23,7 @@ pub use praxis_kernel::trust;
 pub use praxis_kernel::vet;
 pub use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 
+pub mod accel;
 pub mod doctor;
 pub mod pin;
 pub mod praxis;
@@ -46,8 +48,11 @@ pub fn load(source: &str) -> Result<(Program, ResolvedHistory), String> {
 pub use praxis_kernel::load_and_verify_pure;
 
 /// Iteratively load a `.px` entry file and all transitively `import`ed `.px` modules from disk,
-/// handing an immutable in-memory snapshot to `praxis_kernel::module::load_linked_pure`.
-pub fn load_from_path(px_path: &Path) -> Result<(Program, ResolvedHistory, Vec<String>), String> {
+/// returning `(Program, ResolvedHistory, loaded_module_keys, raw_px_sources)` so callers can run
+/// Unicode/deception audits over the exact raw text alongside verification.
+pub fn load_from_path_with_sources(
+    px_path: &Path,
+) -> Result<(Program, ResolvedHistory, Vec<String>, BTreeMap<String, String>), String> {
     let base_dir = px_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -88,7 +93,15 @@ pub fn load_from_path(px_path: &Path) -> Result<(Program, ResolvedHistory, Vec<S
         }
     }
 
-    module::load_linked_pure(&entry_key, &sources)
+    let (prog, hist, order) = module::load_linked_pure(&entry_key, &sources)?;
+    Ok((prog, hist, order, sources))
+}
+
+/// Iteratively load a `.px` entry file and all transitively `import`ed `.px` modules from disk,
+/// handing an immutable in-memory snapshot to `praxis_kernel::module::load_linked_pure`.
+pub fn load_from_path(px_path: &Path) -> Result<(Program, ResolvedHistory, Vec<String>), String> {
+    let (prog, hist, order, _) = load_from_path_with_sources(px_path)?;
+    Ok((prog, hist, order))
 }
 
 /// Iteratively load a `.px` entry file and all transitively `import`ed `.px` modules from a
@@ -184,7 +197,10 @@ pub fn load_path_and_verify_with_options(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let (prog, hist, _) = load_from_path(px_path)?;
+    let (prog, hist, _, raw_sources) = load_from_path_with_sources(px_path)?;
+    if opts.raw_px_sources.is_empty() {
+        opts.raw_px_sources = raw_sources;
+    }
     praxis::populate_artifacts_from_dir(&prog, base_dir, &mut opts);
     let report = praxis_kernel::praxis::verify_praxis_pure(&prog, &hist, &opts);
     Ok((prog, hist, report))

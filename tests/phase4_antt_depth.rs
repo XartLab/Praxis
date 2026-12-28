@@ -112,6 +112,7 @@ claim c_dep for r_dep { modality=cases, subject=s_base, outcome=green, rev="v1",
             stderr_sha256: sha256_hex(b""),
             prev_hash: GENESIS_HASH.to_string(),
             record_hash: String::new(),
+            hw_metrics: None,
             note: String::new(),
         };
         r.record_hash = compute_record_hash(&r);
@@ -338,6 +339,7 @@ fn i24_mutation_adequacy_kill_ratio_and_survivor_localization() {
         stderr_sha256: sha256_hex(b""),
         prev_hash: GENESIS_HASH.to_string(),
         record_hash: String::new(),
+            hw_metrics: None,
         note: String::new(),
     };
     r_green.record_hash = compute_record_hash(&r_green);
@@ -364,6 +366,7 @@ fn i24_mutation_adequacy_kill_ratio_and_survivor_localization() {
         stderr_sha256: sha256_hex(b""),
         prev_hash: r_green.record_hash.clone(),
         record_hash: String::new(),
+            hw_metrics: None,
         note: String::new(),
     };
     r_red.record_hash = compute_record_hash(&r_red);

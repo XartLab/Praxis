@@ -17,8 +17,8 @@ use crate::gate::{admit_program, downstream_dependents, GateReport};
 use crate::history::{sha256_hex, ResolvedHistory};
 use crate::inquire::{inquire_adaptive, PlanNode, Strategy};
 use crate::ir::{
-    escape_str, BrokeEvent, Claim, ClaimVerdict, Determinacy, Modality, Outcome, Program, Relation,
-    Subject, SubjectKind,
+    escape_str, BrokeEvent, Claim, ClaimVerdict, Determinacy, DeviceTarget, Modality, Outcome,
+    Program, Relation, StepBudget, Subject, SubjectKind,
 };
 use crate::obs::{
     compute_kill_ratio_pct, compute_scope_sha256, MutationWitnessMeta, ObservationRecord,
@@ -28,6 +28,7 @@ use crate::trust::{
     AdmissionKind, AssumptionGroup, EvidenceCalibration, NumberedAssumption, TrustedAdmission,
     VerdictAxioms,
 };
+use crate::vet::{detect_vacuous_run_command, scan_unicode_deception};
 use crate::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,6 +63,12 @@ pub struct VerifyOptions {
     pub allow_spec_edit: bool,
     /// If true, `--git-base <rev>` drift was bypassed via `--allow-spec-edit` (records `GitAnchorBypass` -> `clean = false`).
     pub git_anchor_bypass: bool,
+    /// Optional deterministic AnTT-style step budget (`--step-limit <N>`). When exceeded, fails closed
+    /// with `E_STEP_LIMIT_EXCEEDED`.
+    pub step_limit: Option<usize>,
+    /// Optional raw `.px` source texts (`file_path -> contents`) for full-file Unicode/BiDi/Tab-comment
+    /// deception scanning (`E_CONTRACT_DECEPTION_UNICODE`).
+    pub raw_px_sources: BTreeMap<String, String>,
     /// Human-readable pin check status for `.verdict.axioms` reporting.
     pub pin_status: String,
     /// Human-readable `--git-base` trust anchor status for `.verdict.axioms` reporting.
@@ -369,6 +376,240 @@ fn kill_ratio_meets_min(mw: &MutationWitnessMeta, min_pct: u8) -> bool {
 
 fn record_is_zero_tests(rec: &ObservationRecord) -> bool {
     !rec.vacuous_reason.is_empty()
+}
+
+fn device_requirement_satisfied(required: Option<DeviceTarget>, rec: &ObservationRecord) -> bool {
+    let Some(req) = required else {
+        return true;
+    };
+    if req == DeviceTarget::Any {
+        return true;
+    }
+    rec.hw_metrics
+        .as_ref()
+        .map(|m| req.matches_observed(&m.observed_device))
+        .unwrap_or(false)
+}
+
+fn numerical_nan_inf_clean(forbid_nan: bool, rec: &ObservationRecord) -> bool {
+    if !forbid_nan {
+        return true;
+    }
+    rec.hw_metrics
+        .as_ref()
+        .map(|m| m.nan_count == 0 && m.inf_count == 0)
+        .unwrap_or(false)
+}
+
+fn rational_le_str(observed: &str, limit: &str) -> bool {
+    let Ok(obs_r) = crate::ir::Rational::parse_scientific_decimal(observed) else {
+        return false;
+    };
+    let Ok(lim_r) = crate::ir::Rational::parse_scientific_decimal(limit) else {
+        return false;
+    };
+    obs_r <= lim_r
+}
+
+fn numerical_tolerance_satisfied(subj: &Subject, rec: &ObservationRecord) -> bool {
+    let abs_ok = match subj.max_abs_err.as_deref() {
+        None => true,
+        Some(limit) => rec
+            .hw_metrics
+            .as_ref()
+            .filter(|m| !m.max_abs_err.trim().is_empty())
+            .map(|m| rational_le_str(&m.max_abs_err, limit))
+            .unwrap_or(false),
+    };
+    let rel_ok = match subj.max_rel_err.as_deref() {
+        None => true,
+        Some(limit) => rec
+            .hw_metrics
+            .as_ref()
+            .filter(|m| !m.max_rel_err.trim().is_empty())
+            .map(|m| rational_le_str(&m.max_rel_err, limit))
+            .unwrap_or(false),
+    };
+    abs_ok && rel_ok
+}
+
+fn resource_oom_clean(forbid_oom: bool, rec: &ObservationRecord) -> bool {
+    if !forbid_oom {
+        return true;
+    }
+    rec.hw_metrics
+        .as_ref()
+        .map(|m| !m.oom_detected)
+        .unwrap_or(false)
+}
+
+fn determinism_requirement_satisfied(
+    required_runs: Option<usize>,
+    rec: &ObservationRecord,
+) -> bool {
+    match required_runs {
+        Some(n) if n > 1 => rec
+            .hw_metrics
+            .as_ref()
+            .and_then(|m| m.determinism_ok)
+            .unwrap_or(false),
+        _ => true,
+    }
+}
+
+fn has_vacuous_run_bypass(cmd: &str) -> bool {
+    !is_noop_command(cmd) && detect_vacuous_run_command(cmd).is_some()
+}
+
+/// Deterministic canonical verification step cost shared identically between `praxis-kernel`
+/// and the clean-room `ref_oracle` for AnTT-style finite `--step-limit` enforcement.
+pub fn canonical_verify_step_cost(prog: &Program, hist: &ResolvedHistory) -> usize {
+    let mut steps = prog
+        .tobes
+        .len()
+        .saturating_add(prog.tobe_changes.len())
+        .saturating_add(prog.subjects.len())
+        .saturating_add(prog.claims.len())
+        .saturating_add(prog.relations.len())
+        .saturating_add(prog.brokes.len())
+        .saturating_add(prog.asks.len())
+        .saturating_add(prog.decisions.len());
+    for _ in &prog.uses {
+        steps = steps
+            .saturating_add(prog.worlds.len())
+            .saturating_add(hist.active_evidence.len())
+            .saturating_add(1);
+    }
+    steps.max(1)
+}
+
+fn step_budget_satisfied(steps_needed: usize, limit: Option<usize>) -> bool {
+    match limit {
+        Some(lim) => {
+            let mut b = StepBudget::new(lim);
+            b.tick(steps_needed).is_ok()
+        }
+        None => true,
+    }
+}
+
+/// Apply all Layer 1 GPU/numerical hardware gates to a matched `ObservationRecord`.
+/// Returns `true` iff every declared hardware/numerical constraint passed.
+fn enforce_hw_numerical_gates(
+    c: &Claim,
+    subj: &Subject,
+    rec: &ObservationRecord,
+    hard_violations: &mut Vec<HardViolation>,
+    taint_sources: &mut BTreeMap<String, String>,
+) -> bool {
+    let mut ok = true;
+    if !device_requirement_satisfied(subj.device, rec) {
+        let obs_dev = rec
+            .hw_metrics
+            .as_ref()
+            .map(|m| m.observed_device.as_str())
+            .unwrap_or("unrecorded");
+        let req_dev = subj.device.map(|d| d.as_str()).unwrap_or("any");
+        hard_violations.push(HardViolation {
+            code: "E_DEVICE_MISMATCH",
+            line: c.line,
+            entity: c.id.clone(),
+            message: format!(
+                "claim '{}' on subject '{}' requires device={}, but log record #{} ran on observed_device='{}'",
+                c.id, subj.id, req_dev, rec.seq, obs_dev
+            ),
+        });
+        taint_sources
+            .entry(c.relation.clone())
+            .or_insert_with(|| "DEVICE_MISMATCH".to_string());
+        ok = false;
+    }
+    if !numerical_nan_inf_clean(subj.forbid_nan, rec) {
+        let (nans, infs) = rec
+            .hw_metrics
+            .as_ref()
+            .map(|m| (m.nan_count, m.inf_count))
+            .unwrap_or((0, 0));
+        let detail = if rec.hw_metrics.is_none() {
+            "missing hw_metrics (forbid_nan=true requires metrics)".to_string()
+        } else {
+            format!("nan_count={}, inf_count={}", nans, infs)
+        };
+        hard_violations.push(HardViolation {
+            code: "E_NUMERICAL_NAN_INF",
+            line: c.line,
+            entity: c.id.clone(),
+            message: format!(
+                "claim '{}' on subject '{}' violated forbid_nan=true in log record #{}: {}",
+                c.id, subj.id, rec.seq, detail
+            ),
+        });
+        taint_sources
+            .entry(c.relation.clone())
+            .or_insert_with(|| "NUMERICAL_NAN_INF".to_string());
+        ok = false;
+    }
+    if !numerical_tolerance_satisfied(subj, rec) {
+        let obs_abs = rec
+            .hw_metrics
+            .as_ref()
+            .filter(|m| !m.max_abs_err.trim().is_empty())
+            .map(|m| m.max_abs_err.as_str())
+            .unwrap_or("missing");
+        let obs_rel = rec
+            .hw_metrics
+            .as_ref()
+            .filter(|m| !m.max_rel_err.trim().is_empty())
+            .map(|m| m.max_rel_err.as_str())
+            .unwrap_or("missing");
+        hard_violations.push(HardViolation {
+            code: "E_NUMERICAL_TOLERANCE_EXCEEDED",
+            line: c.line,
+            entity: c.id.clone(),
+            message: format!(
+                "claim '{}' on subject '{}' exceeded declared numerical tolerance in log record #{} (observed max_abs_err={}, max_rel_err={})",
+                c.id, subj.id, rec.seq, obs_abs, obs_rel
+            ),
+        });
+        taint_sources
+            .entry(c.relation.clone())
+            .or_insert_with(|| "NUMERICAL_TOLERANCE_EXCEEDED".to_string());
+        ok = false;
+    }
+    if !resource_oom_clean(subj.forbid_oom, rec) {
+        hard_violations.push(HardViolation {
+            code: "E_RESOURCE_OOM_ABORT",
+            line: c.line,
+            entity: c.id.clone(),
+            message: format!(
+                "claim '{}' on subject '{}' violated forbid_oom=true in log record #{} (OOM detected or hw_metrics absent)",
+                c.id, subj.id, rec.seq
+            ),
+        });
+        taint_sources
+            .entry(c.relation.clone())
+            .or_insert_with(|| "RESOURCE_OOM_ABORT".to_string());
+        ok = false;
+    }
+    if !determinism_requirement_satisfied(subj.deterministic_runs, rec) {
+        hard_violations.push(HardViolation {
+            code: "E_NONDETERMINISTIC_RUN",
+            line: c.line,
+            entity: c.id.clone(),
+            message: format!(
+                "claim '{}' on subject '{}' requires deterministic_runs={} but log record #{} did not confirm determinism_ok=true",
+                c.id,
+                subj.id,
+                subj.deterministic_runs.unwrap_or(0),
+                rec.seq
+            ),
+        });
+        taint_sources
+            .entry(c.relation.clone())
+            .or_insert_with(|| "NONDETERMINISTIC_RUN".to_string());
+        ok = false;
+    }
+    ok
 }
 
 /// Scan a Lean source file for uncommented standalone `sorry` tokens.
@@ -850,6 +1091,91 @@ pub fn verify_praxis_pure(
             entity: "program".to_string(),
             message: "proposition must precede tool: declared subjects or claims without any 'relation' anchored to a 'tobe'".to_string(),
         });
+    }
+
+    // 1b. Deterministic AnTT-style step budget (`--step-limit <N>`).
+    let steps_needed = canonical_verify_step_cost(prog, hist);
+    if !step_budget_satisfied(steps_needed, opts.step_limit) {
+        hard_violations.push(HardViolation {
+            code: "E_STEP_LIMIT_EXCEEDED",
+            line: 1,
+            entity: "program".to_string(),
+            message: format!(
+                "verification requires {} deterministic steps which exceeds --step-limit={}",
+                steps_needed,
+                opts.step_limit.unwrap_or(0)
+            ),
+        });
+    }
+
+    // 1c. Stage A anti-deception Unicode/BiDi/homoglyph/Tab-comment gate (`E_CONTRACT_DECEPTION_UNICODE`).
+    {
+        let mut unicode_hits = Vec::new();
+        for (path, raw_src) in &opts.raw_px_sources {
+            for (idx, raw_line) in raw_src.lines().enumerate() {
+                scan_unicode_deception(
+                    &format!("file:{}", path),
+                    idx + 1,
+                    raw_line,
+                    &mut unicode_hits,
+                );
+            }
+        }
+        if opts.raw_px_sources.is_empty() {
+            for t in &prog.tobes {
+                scan_unicode_deception(&format!("tobe:{}", t.id), t.line, &t.text, &mut unicode_hits);
+            }
+            for r in &prog.relations {
+                scan_unicode_deception(
+                    &format!("relation:{}", r.id),
+                    r.line,
+                    &r.statement,
+                    &mut unicode_hits,
+                );
+                scan_unicode_deception(
+                    &format!("relation:{}:cancel", r.id),
+                    r.line,
+                    &r.cancel,
+                    &mut unicode_hits,
+                );
+            }
+            for s in &prog.subjects {
+                if let Some(cmd) = &s.run {
+                    scan_unicode_deception(
+                        &format!("subject:{}", s.id),
+                        s.line,
+                        cmd,
+                        &mut unicode_hits,
+                    );
+                }
+            }
+            for c in &prog.claims {
+                if let Some(det) = &c.detail {
+                    scan_unicode_deception(
+                        &format!("claim:{}", c.id),
+                        c.line,
+                        det,
+                        &mut unicode_hits,
+                    );
+                }
+            }
+            for a in &prog.asks {
+                scan_unicode_deception(
+                    &format!("ask:{}", a.id),
+                    a.line,
+                    &a.question,
+                    &mut unicode_hits,
+                );
+            }
+        }
+        for hit in unicode_hits {
+            hard_violations.push(HardViolation {
+                code: "E_CONTRACT_DECEPTION_UNICODE",
+                line: hit.line,
+                entity: hit.entity,
+                message: hit.message,
+            });
+        }
     }
 
     // Map each subject to the relations referencing it (for assumption impact attribution).
@@ -1343,6 +1669,20 @@ pub fn verify_praxis_pure(
                         ),
                     });
                     claim_ok = false;
+                } else if let Some(cmd) = subj.run.as_deref() {
+                    if has_vacuous_run_bypass(cmd) {
+                        hard_violations.push(HardViolation {
+                            code: "E_CONTRACT_VACUOUS_RUN",
+                            line: c.line,
+                            entity: c.id.clone(),
+                            message: format!(
+                                "vacuous shell-bypass command blocked on subject '{}': `{}`",
+                                subj.id,
+                                cmd.trim()
+                            ),
+                        });
+                        claim_ok = false;
+                    }
                 }
                 if let Some(err_msg) = missing_artifact_subjects.get(&subj.id) {
                     hard_violations.push(HardViolation {
@@ -1562,6 +1902,16 @@ pub fn verify_praxis_pure(
                                             claim_ok = false;
                                             rec_hygiene_ok = false;
                                         }
+                                        if !enforce_hw_numerical_gates(
+                                            c,
+                                            subj,
+                                            rec,
+                                            &mut hard_violations,
+                                            &mut taint_sources,
+                                        ) {
+                                            claim_ok = false;
+                                            rec_hygiene_ok = false;
+                                        }
                                         if rec_hygiene_ok {
                                             log_verified_claim_ids.insert(c.id.clone());
                                         }
@@ -1685,6 +2035,16 @@ pub fn verify_praxis_pure(
                                         taint_sources
                                             .entry(c.relation.clone())
                                             .or_insert_with(|| "UNCLEAN_ENV_OBSERVATION".to_string());
+                                        claim_ok = false;
+                                        rec_hygiene_ok = false;
+                                    }
+                                    if !enforce_hw_numerical_gates(
+                                        c,
+                                        subj,
+                                        rec,
+                                        &mut hard_violations,
+                                        &mut taint_sources,
+                                    ) {
                                         claim_ok = false;
                                         rec_hygiene_ok = false;
                                     }

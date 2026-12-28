@@ -750,3 +750,23 @@ fn batch_bnb(
         best_set,
     );
 }
+
+/// Deterministic step-budgeted wrapper around `inquire_adaptive` (Stage C, AnTT-style finite fuel).
+///
+/// Charges `worlds.len().max(1) * probes.len().max(1)` steps against `budget` before planning
+/// adaptive inquiry trees, failing closed with `E_STEP_LIMIT_EXCEEDED` when exhausted.
+pub fn inquire_adaptive_budgeted(
+    prog: &Program,
+    hist: &ResolvedHistory,
+    u: &UseSpec,
+    strategy: Strategy,
+    budget: &mut crate::ir::StepBudget,
+) -> Result<AdaptivePlan, String> {
+    let cost = prog
+        .worlds
+        .len()
+        .max(1)
+        .saturating_mul(prog.probe_costs.len().max(1));
+    budget.tick(cost)?;
+    inquire_adaptive(prog, hist, u, strategy)
+}

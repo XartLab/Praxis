@@ -8,13 +8,13 @@
 //! - Non-avalanche `--all --in-part` batch observation
 
 pub use praxis_kernel::obs::{
-    compute_kill_ratio_pct, compute_record_hash, compute_scope_sha256, detect_zero_tests_output,
-    parse_and_verify_obs_jsonl, parse_record_json, record_to_json, MutationWitnessMeta,
-    ObsChainError, ObservationRecord, GENESIS_HASH,
+    compute_kill_ratio_pct, compute_record_hash, compute_scope_sha256, detect_oom_in_output,
+    detect_zero_tests_output, parse_and_verify_obs_jsonl, parse_record_json, record_to_json,
+    HardwareMetrics, MutationWitnessMeta, ObsChainError, ObservationRecord, GENESIS_HASH,
 };
 
 use crate::history::sha256_hex;
-use crate::ir::{escape_str, Outcome, Program, Subject, SubjectKind};
+use crate::ir::{escape_str, DeviceTarget, Outcome, Program, Subject, SubjectKind};
 use crate::mutate::{
     generate_mutants_pure, parse_unified_diff_changed_lines, AridStats, MutOperator,
     MutantCandidate, MutantOutcome, MutateConfig,
@@ -58,7 +58,7 @@ pub struct ReplayReport {
     pub items: Vec<ReplayItem>,
 }
 
-/// Execution hygiene & dual-slot options for `praxis observe`.
+/// Execution hygiene, dual-slot & Layer 1 hardware/numerical telemetry options for `praxis observe`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObserveRunOptions {
     /// Optional AnTT-style slot stamp (`"without-holes"` or `"with-holes"`).
@@ -67,6 +67,12 @@ pub struct ObserveRunOptions {
     pub clean_env: bool,
     /// Additional host environment variables explicitly forwarded under `--clean-env`.
     pub allow_env: Vec<String>,
+    /// Optional requested hardware device target (`--device cpu|cuda|rocm|mps|gpu`).
+    pub device: Option<String>,
+    /// Optional JSON metrics file emitted by the observed workload (`--metrics-file <path>`).
+    pub metrics_file: Option<PathBuf>,
+    /// Optional repeat run count for multi-run determinism checking (`--repeat <N>`).
+    pub repeat: Option<usize>,
 }
 
 impl ObserveRunOptions {
@@ -322,12 +328,185 @@ fn apply_env_hygiene(cmd: &mut Command, clean_env: bool, allow_env: &[String]) {
     }
 }
 
-fn execute_shell_cmd(
+/// Native host hardware probe (zero external crates, zero fake GPU greens).
+/// Returns `(observed_device, driver_version, runtime_version)`.
+pub fn probe_native_hardware() -> (String, String, String) {
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,driver_version",
+            "--format=csv,noheader",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Some(first) = txt.lines().map(str::trim).find(|l| !l.is_empty()) {
+                let mut parts = first.splitn(2, ',');
+                let gpu_name = parts.next().unwrap_or("nvidia").trim();
+                let drv = parts.next().unwrap_or("").trim().to_string();
+                let dev = if gpu_name.is_empty() {
+                    "cuda".to_string()
+                } else {
+                    format!("cuda:{gpu_name}")
+                };
+                return (dev, drv, "nvidia-smi".to_string());
+            }
+        }
+    }
+    if let Ok(out) = Command::new("rocm-smi")
+        .args(["--showproductname"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if !txt.trim().is_empty() {
+                return ("rocm".to_string(), String::new(), "rocm-smi".to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("system_profiler")
+            .args(["SPDisplaysDataType"])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if txt.contains("Metal") {
+                    return ("mps".to_string(), String::new(), "metal".to_string());
+                }
+            }
+        }
+    }
+    ("cpu".to_string(), String::new(), "native-cpu".to_string())
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedWorkloadMetrics {
+    max_abs_err: String,
+    max_rel_err: String,
+    nan_count: usize,
+    inf_count: usize,
+    oom_detected: bool,
+    throughput_ms: String,
+    driver_version: String,
+    runtime_version: String,
+    output_digest: String,
+}
+
+fn find_json_field_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let pos = search_from + rel + needle.len();
+        let rest = json[pos..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            return Some(after_colon.trim_start());
+        }
+        search_from = pos;
+    }
+    None
+}
+
+fn extract_metrics_scalar_string(json: &str, key: &str) -> Option<String> {
+    let rest = find_json_field_raw(json, key)?;
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut esc = false;
+        for c in after_q.chars() {
+            if esc {
+                match c {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => out.push(other),
+                }
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                return Some(out);
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    } else if rest.starts_with("null") {
+        None
+    } else {
+        let tok: String = rest
+            .chars()
+            .take_while(|c| !matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r'))
+            .collect();
+        if tok.is_empty() {
+            None
+        } else {
+            Some(tok)
+        }
+    }
+}
+
+fn parse_metrics_json_text(json: &str) -> Result<ParsedWorkloadMetrics, String> {
+    let trimmed = json.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err("metrics JSON must be a JSON object '{...}'".to_string());
+    }
+    let mut out = ParsedWorkloadMetrics::default();
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "max_abs_err") {
+        out.max_abs_err = v;
+    }
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "max_rel_err") {
+        out.max_rel_err = v;
+    }
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "nan_count") {
+        out.nan_count = v
+            .parse::<usize>()
+            .map_err(|_| format!("invalid metrics nan_count '{v}'"))?;
+    }
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "inf_count") {
+        out.inf_count = v
+            .parse::<usize>()
+            .map_err(|_| format!("invalid metrics inf_count '{v}'"))?;
+    }
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "oom_detected") {
+        out.oom_detected = v == "true";
+    }
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "throughput_ms") {
+        out.throughput_ms = v;
+    }
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "driver_version") {
+        out.driver_version = v;
+    }
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "runtime_version") {
+        out.runtime_version = v;
+    }
+    if let Some(v) = extract_metrics_scalar_string(trimmed, "output_digest")
+        .or_else(|| extract_metrics_scalar_string(trimmed, "result_hash"))
+    {
+        out.output_digest = v;
+    }
+    Ok(out)
+}
+
+struct ShellExecDetailed {
+    exit_code: i32,
+    outcome: Outcome,
+    stdout_sha256: String,
+    stderr_sha256: String,
+    snippet: String,
+    vacuous_reason: String,
+    oom_detected: bool,
+    inline_metrics_json: Option<String>,
+}
+
+fn execute_shell_cmd_detailed(
     cmd: &str,
     cwd: &Path,
     clean_env: bool,
     allow_env: &[String],
-) -> (i32, Outcome, String, String, String, String) {
+) -> ShellExecDetailed {
     #[cfg(windows)]
     let mut command = {
         let mut c = Command::new("cmd");
@@ -350,20 +529,36 @@ fn execute_shell_cmd(
             let err_hash = sha256_hex(&out.stderr);
             let stderr_s = String::from_utf8_lossy(&out.stderr);
             let stdout_s = String::from_utf8_lossy(&out.stdout);
+            let oom_detected = detect_oom_in_output(code, &stdout_s, &stderr_s);
+            let inline_metrics_json = stdout_s
+                .lines()
+                .rev()
+                .find_map(|l| l.trim().strip_prefix("PRAXIS_METRICS_JSON:"))
+                .map(|s| s.trim().to_string());
             let mut vacuous_reason = String::new();
             let outcome = match out.status.code() {
                 Some(0) => {
-                    if let Some(reason) = detect_zero_tests_output(&stdout_s, &stderr_s) {
+                    if oom_detected {
+                        Outcome::Red
+                    } else if let Some(reason) = detect_zero_tests_output(&stdout_s, &stderr_s) {
                         vacuous_reason = reason.to_string();
                         Outcome::Unreadable
                     } else {
                         Outcome::Green
                     }
                 }
-                Some(126) | Some(127) | Some(9009) | None => Outcome::Unreadable,
+                Some(126) | Some(127) | Some(9009) | None => {
+                    if oom_detected {
+                        Outcome::Red
+                    } else {
+                        Outcome::Unreadable
+                    }
+                }
                 Some(_) => Outcome::Red,
             };
-            let snippet = if !vacuous_reason.is_empty() {
+            let snippet = if oom_detected {
+                format!("E_RESOURCE_OOM_ABORT: OOM or stack overflow detected (exit_code={code})")
+            } else if !vacuous_reason.is_empty() {
                 format!(
                     "E_ZERO_TESTS_EXECUTED: {vacuous_reason} (exit_code=0 downgraded to unreadable)"
                 )
@@ -377,17 +572,45 @@ fn execute_shell_cmd(
                     .take(160)
                     .collect()
             };
-            (code, outcome, out_hash, err_hash, snippet, vacuous_reason)
+            ShellExecDetailed {
+                exit_code: code,
+                outcome,
+                stdout_sha256: out_hash,
+                stderr_sha256: err_hash,
+                snippet,
+                vacuous_reason,
+                oom_detected,
+                inline_metrics_json,
+            }
         }
-        Err(e) => (
-            -1,
-            Outcome::Unreadable,
-            sha256_hex(b""),
-            sha256_hex(e.to_string().as_bytes()),
-            format!("spawn failed: {e}"),
-            String::new(),
-        ),
+        Err(e) => ShellExecDetailed {
+            exit_code: -1,
+            outcome: Outcome::Unreadable,
+            stdout_sha256: sha256_hex(b""),
+            stderr_sha256: sha256_hex(e.to_string().as_bytes()),
+            snippet: format!("spawn failed: {e}"),
+            vacuous_reason: String::new(),
+            oom_detected: false,
+            inline_metrics_json: None,
+        },
     }
+}
+
+fn execute_shell_cmd(
+    cmd: &str,
+    cwd: &Path,
+    clean_env: bool,
+    allow_env: &[String],
+) -> (i32, Outcome, String, String, String, String) {
+    let d = execute_shell_cmd_detailed(cmd, cwd, clean_env, allow_env);
+    (
+        d.exit_code,
+        d.outcome,
+        d.stdout_sha256,
+        d.stderr_sha256,
+        d.snippet,
+        d.vacuous_reason,
+    )
 }
 
 struct TimedExecResult {
@@ -905,7 +1128,31 @@ pub fn observe_subject_with_options(
     let cmd = subj.run.as_deref().unwrap_or("");
     let command_sha256 = sha256_hex(cmd.as_bytes());
 
-    let (exit_code, outcome, stdout_sha256, stderr_sha256, note, vacuous_reason) =
+    let subject_has_hw_constraints = matches!(
+        subj.device,
+        Some(
+            DeviceTarget::Cpu
+                | DeviceTarget::Gpu
+                | DeviceTarget::Cuda
+                | DeviceTarget::Rocm
+                | DeviceTarget::Mps
+        )
+    ) || subj.max_abs_err.is_some()
+        || subj.max_rel_err.is_some()
+        || subj.forbid_nan
+        || subj.forbid_oom
+        || subj.deterministic_runs.unwrap_or(0) > 1;
+    let flag_has_hw_opts = run_opts.device.is_some()
+        || run_opts.metrics_file.is_some()
+        || run_opts.repeat.unwrap_or(0) > 1;
+    let needs_hw = subject_has_hw_constraints || flag_has_hw_opts;
+    let repeat_count = run_opts
+        .repeat
+        .or(subj.deterministic_runs)
+        .unwrap_or(1)
+        .max(1);
+
+    let (exit_code, outcome, stdout_sha256, stderr_sha256, note, vacuous_reason, hw_metrics) =
         if let Some(reason) = artifact_unreadable_reason {
             (
                 -1,
@@ -914,6 +1161,7 @@ pub fn observe_subject_with_options(
                 sha256_hex(reason.as_bytes()),
                 reason,
                 String::new(),
+                None,
             )
         } else if cmd.trim().is_empty() {
             (
@@ -923,11 +1171,136 @@ pub fn observe_subject_with_options(
                 sha256_hex(b"no run command"),
                 "subject has no executable 'run' command".to_string(),
                 String::new(),
+                None,
             )
         } else {
-            let res = execute_shell_cmd(cmd, cwd, run_opts.clean_env, &run_opts.allow_env);
-            verify_scope_unmodified(base_dir, subj, &scope_sha256)?;
-            res
+            let mut first_det: Option<ShellExecDetailed> = None;
+            let mut first_metrics: Option<ParsedWorkloadMetrics> = None;
+            let mut any_oom = false;
+            let mut determinism_ok: Option<bool> = if repeat_count > 1 { Some(true) } else { None };
+            let mut first_sig: Option<(i32, String)> = None;
+
+            for _run_idx in 0..repeat_count {
+                let det = execute_shell_cmd_detailed(cmd, cwd, run_opts.clean_env, &run_opts.allow_env);
+                verify_scope_unmodified(base_dir, subj, &scope_sha256)?;
+                if det.oom_detected {
+                    any_oom = true;
+                }
+
+                let mut parsed_m: Option<ParsedWorkloadMetrics> = None;
+                if let Some(mf) = run_opts.metrics_file.as_deref() {
+                    let resolved = if mf.is_absolute() {
+                        mf.to_path_buf()
+                    } else {
+                        cwd.join(mf)
+                    };
+                    if resolved.exists() {
+                        let raw = fs::read_to_string(&resolved).map_err(|e| {
+                            RunnerError::Error(format!(
+                                "cannot read --metrics-file '{}': {e}",
+                                resolved.display()
+                            ))
+                        })?;
+                        let pm = parse_metrics_json_text(&raw).map_err(|e| {
+                            RunnerError::Error(format!(
+                                "invalid --metrics-file '{}': {e}",
+                                resolved.display()
+                            ))
+                        })?;
+                        if pm.oom_detected {
+                            any_oom = true;
+                        }
+                        parsed_m = Some(pm);
+                    }
+                } else if let Some(ref inline_json) = det.inline_metrics_json {
+                    if let Ok(pm) = parse_metrics_json_text(inline_json) {
+                        if pm.oom_detected {
+                            any_oom = true;
+                        }
+                        parsed_m = Some(pm);
+                    }
+                }
+
+                let cur_sig = if let Some(ref pm) = parsed_m {
+                    if !pm.output_digest.is_empty() {
+                        (
+                            det.exit_code,
+                            format!(
+                                "digest:{}|abs:{}|rel:{}|nan:{}|inf:{}",
+                                pm.output_digest,
+                                pm.max_abs_err,
+                                pm.max_rel_err,
+                                pm.nan_count,
+                                pm.inf_count
+                            ),
+                        )
+                    } else {
+                        (det.exit_code, det.stdout_sha256.clone())
+                    }
+                } else {
+                    (det.exit_code, det.stdout_sha256.clone())
+                };
+
+                if let Some(ref base_sig) = first_sig {
+                    if &cur_sig != base_sig {
+                        determinism_ok = Some(false);
+                    }
+                } else {
+                    first_sig = Some(cur_sig);
+                }
+
+                if first_det.is_none() {
+                    first_det = Some(det);
+                    first_metrics = parsed_m;
+                }
+            }
+
+            let det = first_det.unwrap();
+            let should_record_hw = needs_hw || any_oom || first_metrics.is_some();
+            let hw_opt = if should_record_hw {
+                let (native_dev, native_drv, native_rt) = probe_native_hardware();
+                let mut hw = HardwareMetrics {
+                    observed_device: native_dev,
+                    driver_version: native_drv,
+                    runtime_version: native_rt,
+                    oom_detected: any_oom,
+                    determinism_ok,
+                    ..Default::default()
+                };
+                if let Some(pm) = first_metrics {
+                    hw.max_abs_err = pm.max_abs_err;
+                    hw.max_rel_err = pm.max_rel_err;
+                    hw.nan_count = pm.nan_count;
+                    hw.inf_count = pm.inf_count;
+                    if pm.oom_detected {
+                        hw.oom_detected = true;
+                    }
+                    hw.throughput_ms = pm.throughput_ms;
+                    if hw.driver_version.is_empty() && !pm.driver_version.is_empty() {
+                        hw.driver_version = pm.driver_version;
+                    }
+                    if !pm.runtime_version.is_empty() {
+                        hw.runtime_version = pm.runtime_version;
+                    }
+                }
+                if hw.is_empty() { None } else { Some(hw) }
+            } else {
+                None
+            };
+            let final_outcome = if any_oom && det.outcome == Outcome::Green {
+                Outcome::Red
+            } else {
+                det.outcome
+            };
+            (
+                det.exit_code,
+                final_outcome,
+                det.stdout_sha256,
+                det.stderr_sha256,
+                det.snippet,
+                det.vacuous_reason,
+                hw_opt,
+            )
         };
 
     let timestamp_s = SystemTime::now()
@@ -960,6 +1333,7 @@ pub fn observe_subject_with_options(
         stderr_sha256,
         prev_hash,
         record_hash: String::new(),
+        hw_metrics,
         note,
     };
     rec.record_hash = compute_record_hash(&rec);
@@ -1224,6 +1598,7 @@ pub fn observe_subject_witness_fail_with_options(
         stderr_sha256,
         prev_hash,
         record_hash: String::new(),
+        hw_metrics: None,
         note,
     };
     rec.record_hash = compute_record_hash(&rec);
@@ -1810,6 +2185,7 @@ pub fn observe_subject_witness_mutate(
         stderr_sha256: first_kill.stderr_sha256.clone(),
         prev_hash,
         record_hash: String::new(),
+        hw_metrics: None,
         note,
     };
     rec.record_hash = compute_record_hash(&rec);

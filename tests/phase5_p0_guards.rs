@@ -276,6 +276,7 @@ claim c_down for r_down {{ modality=cases, subject=s_real, outcome=green, rev="v
         stderr_sha256: sha256_hex(b""),
         prev_hash: GENESIS_HASH.to_string(),
         record_hash: String::new(),
+        hw_metrics: None,
         note: String::new(),
     };
     forged_green.record_hash = compute_record_hash(&forged_green);

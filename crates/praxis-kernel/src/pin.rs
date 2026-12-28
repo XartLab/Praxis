@@ -71,6 +71,26 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
         if let Some(pf) = &s.probe_fail {
             canon.push_str(&format!("|probe_fail={pf}"));
         }
+        if let Some(dev) = s.device {
+            if dev != crate::ir::DeviceTarget::Any {
+                canon.push_str(&format!("|device={}", dev.as_str()));
+            }
+        }
+        if let Some(ae) = &s.max_abs_err {
+            canon.push_str(&format!("|max_abs_err={ae}"));
+        }
+        if let Some(re) = &s.max_rel_err {
+            canon.push_str(&format!("|max_rel_err={re}"));
+        }
+        if s.forbid_nan {
+            canon.push_str("|forbid_nan=true");
+        }
+        if s.forbid_oom {
+            canon.push_str("|forbid_oom=true");
+        }
+        if let Some(dr) = s.deterministic_runs {
+            canon.push_str(&format!("|det_runs={dr}"));
+        }
         pins.insert(format!("subject:{}", s.id), sha256_hex(canon.as_bytes()));
         if let Some(art) = &s.artifact {
             if let Some(bytes) = artifacts.get(art) {
@@ -167,6 +187,25 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
     for imp in &prog.imports {
         let canon = format!("import|{}", imp.path);
         pins.insert(format!("import:{}", imp.path), sha256_hex(canon.as_bytes()));
+    }
+    for a in &prog.asks {
+        let mut decs: Vec<String> = prog
+            .decisions
+            .iter()
+            .filter(|d| d.ask_id == a.id)
+            .map(|d| format!("{}:{}:{}", d.id, d.by, d.decision))
+            .collect();
+        decs.sort();
+        let canon = format!(
+            "ask|{}|q={}|under={}|rel={}|opts={}|decides={}",
+            a.id,
+            a.question,
+            a.under.as_deref().unwrap_or(""),
+            a.relation.as_deref().unwrap_or(""),
+            a.options.as_deref().unwrap_or(""),
+            decs.join(";")
+        );
+        pins.insert(format!("ask:{}", a.id), sha256_hex(canon.as_bytes()));
     }
 
     pins

@@ -195,6 +195,60 @@ pub fn detect_zero_tests_output(stdout: &str, stderr: &str) -> Option<&'static s
     None
 }
 
+/// Pure zero-I/O classifier detecting OOM or stack-overflow process aborts (`E_RESOURCE_OOM_ABORT`).
+pub fn detect_oom_in_output(exit_code: i32, stdout: &str, stderr: &str) -> bool {
+    if exit_code == 137 {
+        return true;
+    }
+    for line in stdout.lines().chain(stderr.lines()) {
+        let low = line.to_ascii_lowercase();
+        if low.contains("out of memory")
+            || low.contains("cuda error: out of memory")
+            || low.contains("hip out of memory")
+            || low.contains("memory allocation of")
+            || low.contains("has overflowed its stack")
+            || low.contains("oom-killer")
+            || low.contains("oom_killed")
+            || low.contains("allocation failed")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Optional cryptographically hashed hardware & numerical telemetry attached to an observation record.
+/// When absent or completely empty, omitted from both hash canonicalization and JSON output for
+/// 100% byte-backward compatibility with legacy `.obs.jsonl` logs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardwareMetrics {
+    pub observed_device: String,
+    pub driver_version: String,
+    pub runtime_version: String,
+    pub max_abs_err: String,
+    pub max_rel_err: String,
+    pub nan_count: usize,
+    pub inf_count: usize,
+    pub oom_detected: bool,
+    pub determinism_ok: Option<bool>,
+    pub throughput_ms: String,
+}
+
+impl HardwareMetrics {
+    pub fn is_empty(&self) -> bool {
+        self.observed_device.is_empty()
+            && self.driver_version.is_empty()
+            && self.runtime_version.is_empty()
+            && self.max_abs_err.is_empty()
+            && self.max_rel_err.is_empty()
+            && self.nan_count == 0
+            && self.inf_count == 0
+            && !self.oom_detected
+            && self.determinism_ok.is_none()
+            && self.throughput_ms.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservationRecord {
     pub seq: usize,
@@ -217,6 +271,8 @@ pub struct ObservationRecord {
     pub env_mode: String,
     /// Optional zero-test vacuous execution sentinel marker (`I29`; `""` when non-vacuous).
     pub vacuous_reason: String,
+    /// Optional GPU/hardware & numerical telemetry bound into the SHA-256 chain.
+    pub hw_metrics: Option<HardwareMetrics>,
     pub exit_code: i32,
     pub outcome: Outcome,
     pub stdout_sha256: String,
@@ -313,11 +369,33 @@ pub fn compute_record_hash(r: &ObservationRecord) -> String {
         canon.push_str("|vacuous=");
         canon.push_str(&r.vacuous_reason);
     }
+    if let Some(hm) = &r.hw_metrics {
+        if !hm.is_empty() {
+            let det = match hm.determinism_ok {
+                None => "",
+                Some(true) => "true",
+                Some(false) => "false",
+            };
+            canon.push_str(&format!(
+                "|hw={}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                hm.observed_device,
+                hm.driver_version,
+                hm.runtime_version,
+                hm.max_abs_err,
+                hm.max_rel_err,
+                hm.nan_count,
+                hm.inf_count,
+                if hm.oom_detected { "true" } else { "false" },
+                det,
+                hm.throughput_ms
+            ));
+        }
+    }
     sha256_hex(canon.as_bytes())
 }
 
 /// Deterministic flat-JSON serialization of one observation record.
-/// Omits optional Phase 2/3/4/5 fields when absent to preserve byte-identical legacy `.obs.jsonl` output.
+/// Omits optional Phase 2/3/4/5/6 fields when absent to preserve byte-identical legacy `.obs.jsonl` output.
 pub fn record_to_json(r: &ObservationRecord) -> String {
     let scope_part = if r.scope_sha256.is_empty() {
         String::new()
@@ -368,8 +446,63 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
     } else {
         format!(",\"vacuous_reason\":\"{}\"", escape_str(&r.vacuous_reason))
     };
+    let hw_part = match &r.hw_metrics {
+        Some(hm) if !hm.is_empty() => {
+            let mut s = String::new();
+            if !hm.observed_device.is_empty() {
+                s.push_str(&format!(
+                    ",\"observed_device\":\"{}\"",
+                    escape_str(&hm.observed_device)
+                ));
+            }
+            if !hm.driver_version.is_empty() {
+                s.push_str(&format!(
+                    ",\"driver_version\":\"{}\"",
+                    escape_str(&hm.driver_version)
+                ));
+            }
+            if !hm.runtime_version.is_empty() {
+                s.push_str(&format!(
+                    ",\"runtime_version\":\"{}\"",
+                    escape_str(&hm.runtime_version)
+                ));
+            }
+            if !hm.max_abs_err.is_empty() {
+                s.push_str(&format!(
+                    ",\"max_abs_err\":\"{}\"",
+                    escape_str(&hm.max_abs_err)
+                ));
+            }
+            if !hm.max_rel_err.is_empty() {
+                s.push_str(&format!(
+                    ",\"max_rel_err\":\"{}\"",
+                    escape_str(&hm.max_rel_err)
+                ));
+            }
+            if hm.nan_count > 0 {
+                s.push_str(&format!(",\"nan_count\":{}", hm.nan_count));
+            }
+            if hm.inf_count > 0 {
+                s.push_str(&format!(",\"inf_count\":{}", hm.inf_count));
+            }
+            if hm.oom_detected {
+                s.push_str(",\"oom_detected\":true");
+            }
+            if let Some(det) = hm.determinism_ok {
+                s.push_str(&format!(",\"determinism_ok\":{}", if det { "true" } else { "false" }));
+            }
+            if !hm.throughput_ms.is_empty() {
+                s.push_str(&format!(
+                    ",\"throughput_ms\":\"{}\"",
+                    escape_str(&hm.throughput_ms)
+                ));
+            }
+            s
+        }
+        _ => String::new(),
+    };
     format!(
-        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{}{}{}{}{}{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
+        "{{\"seq\":{},\"timestamp_s\":{},\"subject_id\":\"{}\",\"subject_kind\":\"{}\",\"instrument\":\"{}\",\"situation_id\":\"{}\",\"rev\":\"{}\",\"command_sha256\":\"{}\",\"artifact_sha256\":\"{}\"{}{}{}{}{}{}{},\"exit_code\":{},\"outcome\":\"{}\",\"stdout_sha256\":\"{}\",\"stderr_sha256\":\"{}\",\"prev_hash\":\"{}\",\"record_hash\":\"{}\",\"note\":\"{}\"}}",
         r.seq,
         r.timestamp_s,
         escape_str(&r.subject_id),
@@ -385,6 +518,7 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
         slot_part,
         env_part,
         vacuous_part,
+        hw_part,
         r.exit_code,
         r.outcome.as_str(),
         escape_str(&r.stdout_sha256),
@@ -536,6 +670,12 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         skip_ws(&mut i);
         let v = if i < chars.len() && chars[i] == '"' {
             parse_str(&mut i)?
+        } else if chars[i..].starts_with(&['t', 'r', 'u', 'e']) {
+            i += 4;
+            "true".to_string()
+        } else if chars[i..].starts_with(&['f', 'a', 'l', 's', 'e']) {
+            i += 5;
+            "false".to_string()
         } else {
             parse_num(&mut i)?
         };
@@ -570,6 +710,55 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
     let slot = map.get("slot").cloned().unwrap_or_default();
     let env_mode = map.get("env_mode").cloned().unwrap_or_default();
     let vacuous_reason = map.get("vacuous_reason").cloned().unwrap_or_default();
+
+    let hw_keys = [
+        "observed_device",
+        "driver_version",
+        "runtime_version",
+        "max_abs_err",
+        "max_rel_err",
+        "nan_count",
+        "inf_count",
+        "oom_detected",
+        "determinism_ok",
+        "throughput_ms",
+    ];
+    let has_any_hw = hw_keys.iter().any(|k| map.contains_key(*k));
+    let hw_metrics = if has_any_hw {
+        let parse_bool_opt = |k: &str| -> Result<Option<bool>, String> {
+            match map.get(k).map(|s| s.as_str()) {
+                None => Ok(None),
+                Some("true") => Ok(Some(true)),
+                Some("false") => Ok(Some(false)),
+                Some(other) => Err(format!("bad {k} '{other}'")),
+            }
+        };
+        let hm = HardwareMetrics {
+            observed_device: map.get("observed_device").cloned().unwrap_or_default(),
+            driver_version: map.get("driver_version").cloned().unwrap_or_default(),
+            runtime_version: map.get("runtime_version").cloned().unwrap_or_default(),
+            max_abs_err: map.get("max_abs_err").cloned().unwrap_or_default(),
+            max_rel_err: map.get("max_rel_err").cloned().unwrap_or_default(),
+            nan_count: match map.get("nan_count") {
+                Some(v) => v.parse().map_err(|_| "bad nan_count")?,
+                None => 0,
+            },
+            inf_count: match map.get("inf_count") {
+                Some(v) => v.parse().map_err(|_| "bad inf_count")?,
+                None => 0,
+            },
+            oom_detected: parse_bool_opt("oom_detected")?.unwrap_or(false),
+            determinism_ok: parse_bool_opt("determinism_ok")?,
+            throughput_ms: map.get("throughput_ms").cloned().unwrap_or_default(),
+        };
+        if hm.is_empty() {
+            None
+        } else {
+            Some(hm)
+        }
+    } else {
+        None
+    };
 
     let mut_keys = [
         "mut_engine",
@@ -621,6 +810,7 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         slot,
         env_mode,
         vacuous_reason,
+        hw_metrics,
         exit_code: get("exit_code")?.parse().map_err(|_| "bad exit_code")?,
         outcome,
         stdout_sha256: get("stdout_sha256")?,

@@ -1642,10 +1642,12 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
             render_html_relation_item(&mut html, prog, r);
         }
         for a in &open_asks {
+            let aid_esc = escape_html(&a.id);
             html.push_str("<div class=\"ask-card\">");
             html.push_str(&format!(
-                "<div><span class=\"badge badge-amber\">待你拍板</span> <strong>{}</strong></div>",
-                escape_html(&a.question)
+                "<div><span class=\"badge badge-amber\">待你拍板</span> <strong>{}</strong> <code style=\"opacity:0.75;\">({})</code></div>",
+                escape_html(&a.question),
+                aid_esc
             ));
             if let Some(opts) = &a.options {
                 html.push_str(&format!(
@@ -1659,6 +1661,52 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
                     escape_html(why)
                 ));
             }
+            // Interactive offline decision command builder (never mutates files or auto-repins).
+            let parsed_opts: Vec<String> = a
+                .options
+                .as_deref()
+                .map(|s| {
+                    s.split(|c| c == '|' || c == '｜' || c == '；' || c == ';')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(String::from)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            html.push_str("<div style=\"margin-top:10px;padding-top:8px;border-top:1px dashed var(--border);display:flex;flex-direction:column;gap:6px;\">");
+            if parsed_opts.len() >= 2 {
+                html.push_str("<div style=\"display:flex;flex-wrap:wrap;gap:10px;font-size:13px;\">");
+                for (oi, opt) in parsed_opts.iter().enumerate() {
+                    let chk = if oi == 0 { " checked" } else { "" };
+                    html.push_str(&format!(
+                        "<label style=\"cursor:pointer;\"><input type=\"radio\" name=\"hb-opt-{aid_esc}\" value=\"{}\" onchange=\"updateHbDecision('{aid_esc}')\"{chk}/> {}</label>",
+                        escape_html(opt),
+                        escape_html(opt)
+                    ));
+                }
+                html.push_str("</div>");
+            } else {
+                let default_choice = parsed_opts
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "按业务方确认的最终方案执行".to_string());
+                html.push_str(&format!(
+                    "<input id=\"hb-choice-{aid_esc}\" type=\"text\" value=\"{}\" oninput=\"updateHbDecision('{aid_esc}')\" style=\"padding:6px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-size:13px;\" placeholder=\"输入你的拍板决定\"/>",
+                    escape_html(&default_choice)
+                ));
+            }
+            let init_dec = parsed_opts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "按业务方确认的最终方案执行".to_string());
+            html.push_str(&format!(
+                "<input id=\"hb-why-{aid_esc}\" type=\"text\" oninput=\"updateHbDecision('{aid_esc}')\" style=\"padding:6px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-size:13px;\" placeholder=\"可选：填写拍板理由（写入 decide 记录）\"/>"
+            ));
+            html.push_str(&format!(
+                "<div style=\"display:flex;align-items:center;gap:8px;flex-wrap:wrap;\"><code id=\"hb-cmd-{aid_esc}\" style=\"background:var(--surface);border:1px solid var(--border);padding:5px 8px;border-radius:6px;flex:1;overflow-x:auto;\">praxis apply-decision praxis.px --ask {aid_esc} --by owner --decision &quot;{}&quot;</code><button type=\"button\" class=\"filter-btn\" onclick=\"copyHbDecision('{aid_esc}', this)\">复制拍板命令</button></div>",
+                escape_html(&init_dec)
+            ));
+            html.push_str("<div class=\"rel-meta\">安全提示：该命令仅追加人类 <code>decide</code> 决定并输出语义变更对照，绝不会自动重写 <code>.pins</code> 锁。</div></div>");
             html.push_str("</div>");
         }
         html.push_str("</section>\n");
@@ -1794,6 +1842,29 @@ function filterPillars(mode, btn) {
 function toggleAllPillars(openState) {
   var list = document.querySelectorAll('details.pillar');
   for (var i = 0; i < list.length; i++) list[i].open = openState;
+}
+function updateHbDecision(aid) {
+  var sel = document.querySelector('input[name="hb-opt-' + aid + '"]:checked');
+  var choiceEl = document.getElementById('hb-choice-' + aid);
+  var dec = sel ? sel.value : (choiceEl ? choiceEl.value.trim() : '');
+  var whyEl = document.getElementById('hb-why-' + aid);
+  var why = whyEl ? whyEl.value.trim() : '';
+  var esc = function(s) { return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"'); };
+  var cmd = 'praxis apply-decision praxis.px --ask ' + aid + ' --by owner --decision "' + esc(dec) + '"';
+  if (why) cmd += ' --why "' + esc(why) + '"';
+  var out = document.getElementById('hb-cmd-' + aid);
+  if (out) out.textContent = cmd;
+}
+function copyHbDecision(aid, btn) {
+  var out = document.getElementById('hb-cmd-' + aid);
+  if (!out) return;
+  var txt = out.textContent;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(function() {
+      btn.textContent = '已复制';
+      setTimeout(function() { btn.textContent = '复制拍板命令'; }, 1500);
+    });
+  }
 }
 </script>
 </body>

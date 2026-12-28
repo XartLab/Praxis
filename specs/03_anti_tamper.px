@@ -2,7 +2,7 @@
 
 tobe g_anti_tamper "已定要求、源码范围、实机日志与版本基线层层锁死，任何静默篡改当场拒收" by=owner
 
-relation r_anti_tamper "静默修改已锁定的关系、检验命令、外部产物或运行日志一定会被当场拒收" {
+relation r_anti_tamper "静默修改已锁定的关系、检验命令、外部产物或运行日志时当场拒收" {
     under=g_anti_tamper,
     cancel="干活方可以偷偷改松要求或改写测试来消红",
     source="docs/THEORY.md §5.2 变异类(v)"
@@ -89,52 +89,52 @@ claim c_mut_v for r_anti_tamper {
     modality=cases,
     subject=s_mut_v,
     outcome=green,
-    obs_hash="ae62ca23260f",
-    seen_red="c625ed8495d5",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="491e2d8212f6",
+    seen_red="79d89775ca7c",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_obs_binding for r_claim_log_binding {
     modality=cases,
     subject=s_obs_binding_core,
     outcome=green,
-    obs_hash="b41bbc70963a",
-    seen_red="c028be9eaf6c",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="3a1cf4be5d3f",
+    seen_red="850f4b198512",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_scope_binding for r_scope_binding {
     modality=cases,
     subject=s_scope_binding,
     outcome=green,
-    obs_hash="8ad9729b8ab0",
-    seen_red="7c9392b1b02f",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="ac7620b2545e",
+    seen_red="0b84fa1de2cb",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_git_trust_anchor for r_git_trust_anchor {
     modality=cases,
     subject=s_git_trust_anchor,
     outcome=green,
-    obs_hash="27a7ae2f764c",
-    seen_red="4286977394a9",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="20b6b73802f7",
+    seen_red="4082ee8006a3",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_mutation_witness_and_parallel for r_mutation_witness_and_parallel {
     modality=cases,
     subject=s_mutation_witness_and_parallel,
     outcome=green,
-    obs_hash="cb1210f22364",
-    seen_red="493b33f08212",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="ee722ea3f0bd",
+    seen_red="524e82bd2710",
+    rev="0.5.0-hardened-p6"
 }
 
 claim c_phase4_slot_adequacy_hygiene for r_phase4_slot_adequacy_hygiene {
     modality=cases,
     subject=s_phase4_slot_adequacy_hygiene,
     outcome=green,
-    obs_hash="a0a19048cc91",
-    seen_red="28a401e409a1",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="7379eef41919",
+    seen_red="04d6a8abd052",
+    rev="0.5.0-hardened-p6"
 }

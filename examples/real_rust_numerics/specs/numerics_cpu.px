@@ -1,0 +1,71 @@
+tobe g_numerics "数值注意力算子在常规与极端输入下保持精度与可复现" by=owner
+
+relation r_online_softmax "极端大数值输入下概率归一化不发生溢出且与双精度参照偏差可控" {
+    under=g_numerics,
+    cancel="极端输入产生无效数值或与双精度参照绝对误差超出十万分之一",
+    source="numerics-charter"
+}
+
+relation r_sdpa_attention "缩放点积注意力输出与双精度参照一致且重复运行结果完全相同" {
+    under=g_numerics,
+    cancel="注意力输出偏离双精度参照或两次独立运行摘要漂移",
+    source="numerics-charter"
+}
+
+subject s_online_softmax {
+    kind=cases,
+    run="CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet -- --mode softmax",
+    probe_fail="CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet -- --mode softmax-naive-bug",
+    scope=["src/lib.rs", "src/main.rs"],
+    device="cpu",
+    max_abs_err="1e-5",
+    max_rel_err="1e-4",
+    forbid_nan=true,
+    forbid_oom=true,
+    deterministic_runs=2
+}
+
+subject s_sdpa_attention {
+    kind=cases,
+    run="CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet -- --mode attention",
+    probe_fail="CARGO_TARGET_DIR=/tmp/praxis_numerics_target cargo run --offline --quiet -- --mode softmax-naive-bug",
+    scope=["src/lib.rs", "src/main.rs"],
+    device="cpu",
+    max_abs_err="1e-5",
+    max_rel_err="1e-3",
+    forbid_nan=true,
+    forbid_oom=true,
+    deterministic_runs=2
+}
+
+situation sit_extreme_logits "包含负一千到正五百极端分值与随机向量的四组对照输入" {
+    setup="四组固定极端分值与随机向量对比双精度参照",
+    expected=green
+}
+
+situation sit_attention_matrix "十六行查询与三十二行键值矩阵的双精度参照对照输入" {
+    setup="固定随机种子十六乘三十二缩放点积注意力矩阵",
+    expected=green
+}
+
+claim c_online_softmax for r_online_softmax {
+    modality=cases,
+    verdict=holds,
+    subject=s_online_softmax,
+    situation=sit_extreme_logits,
+    outcome=green,
+    rev="numerics-v1",
+    obs_hash="097f3aca2ae8",
+    seen_red="08b33fbcaa54"
+}
+
+claim c_sdpa_attention for r_sdpa_attention {
+    modality=cases,
+    verdict=holds,
+    subject=s_sdpa_attention,
+    situation=sit_attention_matrix,
+    outcome=green,
+    rev="numerics-v1",
+    obs_hash="30c260a3159b",
+    seen_red="259b4e477963"
+}

@@ -75,6 +75,85 @@ impl Rational {
         Self::new(if neg { -mag } else { mag }, scale)
     }
 
+    /// Parse an exact integer, decimal, or scientific-notation string (e.g. `"1e-5"`, `"2.5E-4"`,
+    /// `"0.0001"`, `"0"`) into an exact reduced `Rational` without floating-point rounding.
+    pub fn parse_scientific_decimal(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("empty numeric tolerance".to_string());
+        }
+        let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, trimmed)
+        };
+        let (mantissa, exp10): (&str, i32) = match rest.find(['e', 'E']) {
+            Some(pos) => {
+                let m = &rest[..pos];
+                let e_str = &rest[pos + 1..];
+                if e_str.is_empty() {
+                    return Err(format!("missing exponent in '{s}'"));
+                }
+                let e: i32 = e_str
+                    .parse()
+                    .map_err(|_| format!("invalid exponent in '{s}'"))?;
+                if !(-30..=30).contains(&e) {
+                    return Err(format!("exponent out of supported range [-30, 30] in '{s}'"));
+                }
+                (m, e)
+            }
+            None => (rest, 0),
+        };
+        let (whole, frac) = match mantissa.split_once('.') {
+            Some((w, f)) => (w, f),
+            None => (mantissa, ""),
+        };
+        if whole.is_empty() && frac.is_empty() {
+            return Err(format!("invalid numeric value '{s}'"));
+        }
+        if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid numeric digits in '{s}'"));
+        }
+        let mut digits = String::with_capacity(whole.len() + frac.len());
+        digits.push_str(whole);
+        digits.push_str(frac);
+        let trimmed_digits = digits.trim_start_matches('0');
+        if trimmed_digits.is_empty() {
+            return Ok(Self { num: 0, den: 1 });
+        }
+        if trimmed_digits.len() > 30 {
+            return Err(format!("numeric precision overflow in '{s}'"));
+        }
+        let mut mag: i128 = trimmed_digits
+            .parse()
+            .map_err(|_| format!("numeric overflow in '{s}'"))?;
+        let mut net_exp: i32 = exp10 - (frac.len() as i32);
+        // Strip trailing zeros to keep numerator/denominator compact before scaling.
+        while net_exp < 0 && mag % 10 == 0 {
+            mag /= 10;
+            net_exp += 1;
+        }
+        if net_exp >= 0 {
+            let mut num = mag;
+            for _ in 0..net_exp {
+                num = num
+                    .checked_mul(10)
+                    .ok_or_else(|| format!("numeric scale overflow in '{s}'"))?;
+            }
+            Self::new(if neg { -num } else { num }, 1)
+        } else {
+            let mut den: i128 = 1;
+            for _ in 0..(-net_exp) {
+                den = den
+                    .checked_mul(10)
+                    .ok_or_else(|| format!("numeric denominator overflow in '{s}'"))?;
+            }
+            Self::new(if neg { -mag } else { mag }, den)
+        }
+    }
+
     pub fn is_positive(self) -> bool {
         self.num > 0
     }
@@ -362,6 +441,109 @@ impl SubjectKind {
     }
 }
 
+/// Target execution hardware class declared by a `subject` (`device = ...`).
+/// Default (`Any`) preserves 100% backward compatibility with legacy contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum DeviceTarget {
+    #[default]
+    Any,
+    Cpu,
+    Gpu,
+    Cuda,
+    Rocm,
+    Mps,
+}
+
+impl DeviceTarget {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "any" => Some(Self::Any),
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            "cuda" => Some(Self::Cuda),
+            "rocm" => Some(Self::Rocm),
+            "mps" => Some(Self::Mps),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
+            Self::Mps => "mps",
+        }
+    }
+
+    pub fn human_label_zh(self) -> &'static str {
+        match self {
+            Self::Any => "任意设备（CPU 或 GPU 均可）",
+            Self::Cpu => "CPU 实机环境",
+            Self::Gpu => "真实 GPU 加速卡（严禁 CPU 冒充）",
+            Self::Cuda => "真实 NVIDIA CUDA 显卡（严禁 CPU 冒充）",
+            Self::Rocm => "真实 AMD ROCm 显卡（严禁 CPU 冒充）",
+            Self::Mps => "真实 Apple Metal/MPS 显卡（严禁 CPU 冒充）",
+        }
+    }
+
+    pub fn is_gpu(self) -> bool {
+        matches!(self, Self::Gpu | Self::Cuda | Self::Rocm | Self::Mps)
+    }
+
+    /// Strict fail-closed device match against an observation's `observed_device` string.
+    /// A GPU/CUDA/ROCm/MPS requirement NEVER passes on `"cpu"` or empty/unknown device.
+    pub fn matches_observed(self, observed: &str) -> bool {
+        let norm = observed.trim().to_ascii_lowercase();
+        match self {
+            Self::Any => true,
+            Self::Cpu => norm == "cpu",
+            Self::Gpu => matches!(
+                norm.as_str(),
+                "gpu" | "cuda" | "rocm" | "mps" | "metal" | "vulkan"
+            ),
+            Self::Cuda => norm == "cuda",
+            Self::Rocm => norm == "rocm",
+            Self::Mps => norm == "mps" || norm == "metal",
+        }
+    }
+}
+
+/// Cross-machine deterministic step fuel counter (AnTT-style `E/K` budget).
+/// Prevents combinatorial blowups or adversarial deep graphs from stalling verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepBudget {
+    pub limit: usize,
+    pub used: usize,
+}
+
+impl StepBudget {
+    pub fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    pub fn unlimited() -> Self {
+        Self {
+            limit: usize::MAX,
+            used: 0,
+        }
+    }
+
+    pub fn tick(&mut self, cost: usize) -> Result<(), String> {
+        self.used = self.used.saturating_add(cost);
+        if self.used > self.limit {
+            Err(format!(
+                "E_STEP_LIMIT_EXCEEDED: deterministic step budget exhausted ({} > {})",
+                self.used, self.limit
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// P2/Gap 5: Declarative external observation or formal instrument handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
@@ -376,6 +558,18 @@ pub struct Subject {
     pub red: Option<String>,
     pub unreadable: Option<String>,
     pub note: Option<String>,
+    /// Optional target execution device (`any` default; `gpu`/`cuda`/`rocm`/`mps` blocks CPU downgrades).
+    pub device: Option<DeviceTarget>,
+    /// Optional upper bound on maximum absolute numerical error (exact scientific decimal).
+    pub max_abs_err: Option<String>,
+    /// Optional upper bound on maximum relative numerical error (exact scientific decimal).
+    pub max_rel_err: Option<String>,
+    /// When true, any observed `NaN` or `Inf` count triggers `E_NUMERICAL_NAN_INF`.
+    pub forbid_nan: bool,
+    /// When true, any observed OOM/stack-overflow abort triggers `E_RESOURCE_OOM_ABORT`.
+    pub forbid_oom: bool,
+    /// When >= 2, requires verified repeatability (`determinism_ok == Some(true)`).
+    pub deterministic_runs: Option<usize>,
     pub line: usize,
 }
 

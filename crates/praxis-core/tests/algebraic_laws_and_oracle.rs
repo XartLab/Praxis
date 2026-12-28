@@ -264,6 +264,7 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
                     stderr_sha256: sha256_hex(b""),
                     prev_hash: prev_hash.clone(),
                     record_hash: String::new(),
+                    hw_metrics: None,
                     note: String::new(),
                 };
                 rec.record_hash = compute_record_hash(&rec);
@@ -339,6 +340,7 @@ fn gen_random_case(rng: &mut Rng, trial: usize) -> (String, VerifyOptions) {
                         stderr_sha256: sha256_hex(b""),
                         prev_hash: prev_hash.clone(),
                         record_hash: String::new(),
+                    hw_metrics: None,
                         note: String::new(),
                     };
                     red_rec.record_hash = compute_record_hash(&red_rec);
@@ -638,6 +640,7 @@ fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
             stderr_sha256: sha256_hex(b""),
             prev_hash: GENESIS_HASH.to_string(),
             record_hash: String::new(),
+                    hw_metrics: None,
             note: String::new(),
         };
         rec.record_hash = compute_record_hash(&rec);

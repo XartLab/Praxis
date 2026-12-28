@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "real_rust_numerics"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency pure-Rust numerical kernels (Online Softmax + Scaled Dot-Product Attention) with f64 oracle verification for Praxis."
+
+[profile.release]
+overflow-checks = true

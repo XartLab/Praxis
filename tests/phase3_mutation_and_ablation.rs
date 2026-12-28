@@ -86,6 +86,7 @@ fn i17_i18_i19_mutation_witness_integrity_strict_lane_and_build_drift() {
             stderr_sha256: sha256_hex(b""),
             prev_hash: GENESIS_HASH.to_string(),
             record_hash: String::new(),
+            hw_metrics: None,
             note: String::new(),
         };
         r0.record_hash = compute_record_hash(&r0);
@@ -113,6 +114,7 @@ fn i17_i18_i19_mutation_witness_integrity_strict_lane_and_build_drift() {
             stderr_sha256: sha256_hex(b""),
             prev_hash: h_green.clone(),
             record_hash: String::new(),
+            hw_metrics: None,
             note: String::new(),
         };
         r1.record_hash = compute_record_hash(&r1);
@@ -805,6 +807,7 @@ claim c_clamp for r_clamp { modality=cases, subject=s_clamp, outcome=green, rev=
         stderr_sha256: sha256_hex(b""),
         prev_hash: GENESIS_HASH.to_string(),
         record_hash: String::new(),
+            hw_metrics: None,
         note: String::new(),
     };
     let legacy_json = record_to_json(&legacy);

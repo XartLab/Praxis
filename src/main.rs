@@ -1,11 +1,20 @@
 #![forbid(unsafe_code)]
 
+use praxis::accel::{native_parallel_probe_proposal, run_accelerated_eval, AccelMode};
 use praxis::diff::{diff_programs, diff_to_json, diff_to_text};
 use praxis::doctor::run_doctor;
-use praxis::eval::{eval_all, eval_use, sensitivity, CommitStatus, EvalStatus, UseEval};
+use praxis::eval::{
+    eval_all, eval_use, eval_use_budgeted, sensitivity, CommitStatus, EvalStatus, UseEval,
+};
+use praxis::explain::{
+    build_contract_book, render_contract_book_html, render_contract_book_text, render_draft_px,
+    DraftSpecInput,
+};
 use praxis::history::{NodeStatus, ResolvedHistory};
-use praxis::inquire::{inquire_adaptive, inquire_batch, BatchOutcome, PlanNode, Strategy};
-use praxis::ir::{escape_str, Value};
+use praxis::inquire::{
+    inquire_adaptive, inquire_adaptive_budgeted, inquire_batch, BatchOutcome, PlanNode, Strategy,
+};
+use praxis::ir::{escape_str, DeviceTarget, StepBudget, SubjectKind, Value};
 use praxis::mutate::MutOperator;
 use praxis::pin::{
     compute_pins, compute_spec_pins_pure, read_pins_file, verify_pins, write_pins_file, PinDrift,
@@ -30,7 +39,7 @@ use praxis::skill::{
     install_skills, list_skills_output, show_skill_output, verify_installed_skills,
 };
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
-use praxis::vet::{is_vettable_source_path, vet_program_deep_pure, vet_to_json, vet_to_text};
+use praxis::vet::{is_vettable_source_path, vet_program_deep_budgeted, vet_to_json, vet_to_text};
 use praxis::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -51,30 +60,33 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, repo vet, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, repo vet, contract legibility book, dual-layer GPU/numerical verification, pure-Rust accelerator protocol, deterministic step limits, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
      Usage:\n\
        praxis --version\n\
        praxis skill <list|show <name>|install [--dir <dir>] [--target skills|agents|claude] [--dry-run] [--force]|verify [--dir <dir>] [--target skills|agents|claude]> [--json]\n\
        praxis init [--lang rust|python|generic] [--dir <dir>] [--force]\n\
+       praxis draft --tobe <text> --promise <text> --cancel <text> --run <cmd> [--kind <kind>] [--scope <glob>]... [--device cpu|cuda|rocm|mps|gpu] [--max-abs-err <val>] [--max-rel-err <val>] [--forbid-nan] [--forbid-oom] [--deterministic-runs <N>] [--source <text>] [--out <file.px>] [--explain-html <file.html>]\n\
+       praxis explain <file.px> [--root <dir>] [--format text|html] [--out <file>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--step-limit <N>]\n\
+       praxis apply-decision <file.px> --ask <id> --by <actor> --decision <text> [--why <text>] [--target <file.px>] [--dry-run] [--json]\n\
        praxis doctor [file.px] [--root <dir>] [--git-base <rev>] [--slot <without-holes|with-holes>] [--json]\n\
-       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--format text|json|sarif] [--json]\n\
-       praxis handback <file.px> [--full] [--format text|json|html] [--out <file>] [--root <dir>] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
-       praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
+       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--accel off|native|<bin>] [--verdict-axioms <file>] [--format text|json|sarif] [--json]\n\
+       praxis handback <file.px> [--full] [--format text|json|html] [--out <file>] [--root <dir>] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--verdict-axioms <file>] [--json]\n\
+       praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--step-limit <N>] [--verdict-axioms <file>] [--json]\n\
        praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--json]\n\
-       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
+       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--step-limit <N>] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
        praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
        praxis pin <file.px> [--pins <file.pins>]\n\
-       praxis observe <file.px> --subject <id> [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--format text|json|sarif] [--json]\n\
-       praxis observe <file.px> --all [--in-part] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --subject <id> [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--format text|json|sarif] [--json]\n\
+       praxis observe <file.px> --all [--in-part] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
        praxis replay <file.px> [--log <file.jsonl>] [--slot <without-holes|with-holes>] [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
-       praxis eval <file.px> [--use <name>] [--json]\n\
-       praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--json]\n\
+       praxis eval <file.px> [--use <name>] [--step-limit <N>] [--accel off|native|<bin>] [--json]\n\
+       praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--step-limit <N>] [--accel off|native|<bin>] [--json]\n\
        praxis sensitivity <file.px> [--use <name>] [--json]\n\
        praxis trace <file.px> [--json]\n\n\
      Exit codes:\n\
        0  OK\n\
-       1  Verification, parse, diff/vet/doctor gate, handback Net, or runtime error\n\
+       1  Verification, parse, diff/vet/doctor gate, handback Net, step budget, accelerator mismatch, or runtime error\n\
        3  Unauthorized spec, artifact, Git anchor, scope self-modification, or observation-log tampering\n"
 }
 
@@ -933,6 +945,489 @@ fn run_doctor_cli(args: &[String]) -> Result<String, CliErr> {
     }
 }
 
+fn run_draft(args: &[String]) -> Result<String, CliErr> {
+    let mut tobe_id = "g_main".to_string();
+    let mut tobe_text: Option<String> = None;
+    let mut relation_id = "r_main".to_string();
+    let mut promise_statement: Option<String> = None;
+    let mut cancel_condition: Option<String> = None;
+    let mut subject_id = "s_main".to_string();
+    let mut kind = SubjectKind::Cases;
+    let mut run_cmd: Option<String> = None;
+    let mut scope: Vec<String> = Vec::new();
+    let mut device: Option<DeviceTarget> = None;
+    let mut max_abs_err: Option<String> = None;
+    let mut max_rel_err: Option<String> = None;
+    let mut forbid_nan = false;
+    let mut forbid_oom = false;
+    let mut deterministic_runs: Option<usize> = None;
+    let mut source = "drafted via praxis draft".to_string();
+    let mut out_px: Option<PathBuf> = None;
+    let mut explain_html: Option<PathBuf> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tobe-id" => {
+                i += 1;
+                tobe_id = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--tobe-id requires an identifier".to_string()))?
+                    .clone();
+            }
+            "--tobe" => {
+                i += 1;
+                tobe_text = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--tobe requires plain-language goal text".to_string()))?
+                        .clone(),
+                );
+            }
+            "--relation-id" => {
+                i += 1;
+                relation_id = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--relation-id requires an identifier".to_string()))?
+                    .clone();
+            }
+            "--promise" => {
+                i += 1;
+                promise_statement = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--promise requires plain-language statement".to_string()))?
+                        .clone(),
+                );
+            }
+            "--cancel" => {
+                i += 1;
+                cancel_condition = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--cancel requires consequence text".to_string()))?
+                        .clone(),
+                );
+            }
+            "--subject-id" => {
+                i += 1;
+                subject_id = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--subject-id requires an identifier".to_string()))?
+                    .clone();
+            }
+            "--kind" => {
+                i += 1;
+                let k = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--kind requires cases|property|measured|static|proof|model|replay".to_string()))?;
+                kind = SubjectKind::parse(k).ok_or_else(|| {
+                    CliErr::Error(format!(
+                        "unknown --kind '{k}' (expected cases|property|measured|static|proof|model|replay)"
+                    ))
+                })?;
+            }
+            "--run" => {
+                i += 1;
+                run_cmd = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--run requires a shell command".to_string()))?
+                        .clone(),
+                );
+            }
+            "--scope" => {
+                i += 1;
+                scope.push(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--scope requires a glob pattern".to_string()))?
+                        .clone(),
+                );
+            }
+            "--device" => {
+                i += 1;
+                let d = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--device requires cpu|cuda|rocm|mps|gpu|any".to_string()))?;
+                device = Some(DeviceTarget::parse(d).ok_or_else(|| {
+                    CliErr::Error(format!(
+                        "unknown --device '{d}' (expected cpu|cuda|rocm|mps|gpu|any)"
+                    ))
+                })?);
+            }
+            "--max-abs-err" => {
+                i += 1;
+                max_abs_err = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--max-abs-err requires a decimal/scientific bound".to_string()))?
+                        .clone(),
+                );
+            }
+            "--max-rel-err" => {
+                i += 1;
+                max_rel_err = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--max-rel-err requires a decimal/scientific bound".to_string()))?
+                        .clone(),
+                );
+            }
+            "--forbid-nan" => forbid_nan = true,
+            "--forbid-oom" => forbid_oom = true,
+            "--deterministic-runs" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--deterministic-runs requires an integer >= 1".to_string()))?;
+                deterministic_runs = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| CliErr::Error(format!("invalid --deterministic-runs '{v}'")))?,
+                );
+            }
+            "--source" => {
+                i += 1;
+                source = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--source requires text".to_string()))?
+                    .clone();
+            }
+            "--out" => {
+                i += 1;
+                out_px = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--out requires a file path".to_string()))?,
+                ));
+            }
+            "--explain-html" => {
+                i += 1;
+                explain_html = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--explain-html requires a file path".to_string()))?,
+                ));
+            }
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis draft`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let draft_input = DraftSpecInput {
+        tobe_id,
+        tobe_text: tobe_text.ok_or_else(|| CliErr::Error("draft requires --tobe <text>".to_string()))?,
+        relation_id,
+        promise_statement: promise_statement
+            .ok_or_else(|| CliErr::Error("draft requires --promise <text>".to_string()))?,
+        cancel_condition: cancel_condition
+            .ok_or_else(|| CliErr::Error("draft requires --cancel <text>".to_string()))?,
+        subject_id,
+        kind,
+        run_cmd: run_cmd.ok_or_else(|| CliErr::Error("draft requires --run <cmd>".to_string()))?,
+        scope,
+        device,
+        max_abs_err,
+        max_rel_err,
+        forbid_nan,
+        forbid_oom,
+        deterministic_runs,
+        source,
+    };
+
+    let px_text = render_draft_px(&draft_input);
+    let mut raw_map = BTreeMap::new();
+    let spec_label = out_px
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "draft.px".to_string());
+    raw_map.insert(spec_label.clone(), px_text.clone());
+
+    let opts = VerifyOptions {
+        raw_px_sources: raw_map.clone(),
+        ..Default::default()
+    };
+    let (prog, hist, report) = praxis::load_and_verify_pure(&px_text, &opts)?;
+    if !report.is_valid() {
+        let msgs: Vec<String> = report
+            .hard_violations
+            .iter()
+            .map(|v| format!("[{}] {}", v.code, v.message))
+            .collect();
+        return Err(CliErr::Error(format!(
+            "drafted contract rejected by kernel anti-deception/soundness checks:\n{}",
+            msgs.join("\n")
+        )));
+    }
+
+    if let Some(ref p) = out_px {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CliErr::Error(format!("cannot create dir '{}': {e}", parent.display()))
+                })?;
+            }
+        }
+        fs::write(p, &px_text)
+            .map_err(|e| CliErr::Error(format!("cannot write '{}': {e}", p.display())))?;
+    }
+
+    let book = build_contract_book(
+        &spec_label,
+        &prog,
+        &hist,
+        &report,
+        None,
+        &BTreeMap::new(),
+        &raw_map,
+    );
+    if let Some(ref hp) = explain_html {
+        let html = render_contract_book_html(&book);
+        if let Some(parent) = hp.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CliErr::Error(format!("cannot create dir '{}': {e}", parent.display()))
+                })?;
+            }
+        }
+        fs::write(hp, &html)
+            .map_err(|e| CliErr::Error(format!("cannot write '{}': {e}", hp.display())))?;
+    }
+
+    if out_px.is_some() {
+        let mut out = format!(
+            "DRAFTED {} ({} bytes)\n{}\n",
+            spec_label,
+            px_text.len(),
+            render_contract_book_text(&book)
+        );
+        if let Some(ref hp) = explain_html {
+            out.push_str(&format!("\nHTML Contract Book written to: {}\n", hp.display()));
+        }
+        out.push_str("Next step: review the Human Contract Book above, then run `praxis pin` explicitly (draft never auto-pins).\n");
+        Ok(out)
+    } else {
+        Ok(px_text)
+    }
+}
+
+fn run_apply_decision(args: &[String]) -> Result<String, CliErr> {
+    let file = args
+        .get(1)
+        .ok_or_else(|| CliErr::Error("apply-decision requires <file.px>".to_string()))?;
+    let px_path = Path::new(file);
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut ask_id: Option<String> = None;
+    let mut by_actor: Option<String> = None;
+    let mut decision_text: Option<String> = None;
+    let mut why_text: Option<String> = None;
+    let mut target_file: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ask" => {
+                i += 1;
+                ask_id = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--ask requires an ask id".to_string()))?
+                        .clone(),
+                );
+            }
+            "--by" => {
+                i += 1;
+                by_actor = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--by requires a decision maker name".to_string()))?
+                        .clone(),
+                );
+            }
+            "--decision" => {
+                i += 1;
+                decision_text = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--decision requires decision text".to_string()))?
+                        .clone(),
+                );
+            }
+            "--why" => {
+                i += 1;
+                why_text = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--why requires rationale text".to_string()))?
+                        .clone(),
+                );
+            }
+            "--target" => {
+                i += 1;
+                target_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--target requires a .px path".to_string()))?,
+                ));
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis apply-decision`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let ask_id = ask_id.ok_or_else(|| CliErr::Error("apply-decision requires --ask <id>".to_string()))?;
+    let by_actor = by_actor.ok_or_else(|| CliErr::Error("apply-decision requires --by <actor>".to_string()))?;
+    let decision_text =
+        decision_text.ok_or_else(|| CliErr::Error("apply-decision requires --decision <text>".to_string()))?;
+
+    let (old_prog, old_hist, _, old_raw) = praxis::load_from_path_with_sources(px_path)?;
+    if !old_prog.asks.iter().any(|a| a.id == ask_id) {
+        return Err(CliErr::Error(format!(
+            "unknown ask '{ask_id}' in '{}'",
+            px_path.display()
+        )));
+    }
+    let mut old_opts = VerifyOptions {
+        raw_px_sources: old_raw,
+        ..Default::default()
+    };
+    praxis::praxis::populate_artifacts_from_dir(&old_prog, base_dir, &mut old_opts);
+    let old_rep = praxis::praxis::verify_praxis_pure(&old_prog, &old_hist, &old_opts);
+
+    let by_ident: String = by_actor
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let by_ident = if by_ident.is_empty()
+        || !by_ident
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        format!("human_{by_ident}")
+    } else {
+        by_ident
+    };
+
+    let mut dec_num = old_prog.decisions.len() + 1;
+    let mut decide_id = format!("d_{ask_id}_{dec_num}");
+    while old_prog.decisions.iter().any(|d| d.id == decide_id) {
+        dec_num += 1;
+        decide_id = format!("d_{ask_id}_{dec_num}");
+    }
+
+    let full_decision = match why_text {
+        Some(ref why) if !why.trim().is_empty() => {
+            format!("{} (because: {})", decision_text.trim(), why.trim())
+        }
+        _ => decision_text.trim().to_string(),
+    };
+    let decide_line = format!(
+        "decide {} on {} by {} \"{}\"",
+        decide_id,
+        ask_id,
+        by_ident,
+        escape_str(&full_decision)
+    );
+
+    let write_path = target_file.unwrap_or_else(|| px_path.to_path_buf());
+    let orig_text = fs::read_to_string(&write_path)
+        .map_err(|e| CliErr::Error(format!("cannot read '{}': {e}", write_path.display())))?;
+    let mut updated_text = orig_text.clone();
+    if !updated_text.ends_with('\n') {
+        updated_text.push('\n');
+    }
+    updated_text.push_str(&decide_line);
+    updated_text.push('\n');
+
+    // Validate the resulting program before committing the write (fail-closed).
+    let tmp_validate_dir = std::env::temp_dir().join(format!(
+        "praxis_apply_dec_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_validate_dir);
+    let _ = fs::create_dir_all(&tmp_validate_dir);
+    let mut new_raw = BTreeMap::new();
+    let (_, _, _, mut existing_raw) = praxis::load_from_path_with_sources(px_path)?;
+    let write_canon = fs::canonicalize(&write_path).unwrap_or_else(|_| write_path.clone());
+    let entry_canon = fs::canonicalize(px_path).unwrap_or_else(|_| px_path.to_path_buf());
+    let entry_name = px_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "praxis.px".to_string());
+    let entry_key = praxis::module::normalize_module_key(&entry_name)?;
+    if write_canon == entry_canon {
+        existing_raw.insert(entry_key.clone(), updated_text.clone());
+    } else if let Ok(rel) = write_canon.strip_prefix(fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf())) {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        if let Ok(k) = praxis::module::normalize_module_key(&rel_s) {
+            existing_raw.insert(k, updated_text.clone());
+        }
+    }
+    new_raw.extend(existing_raw);
+    let _ = fs::remove_dir_all(&tmp_validate_dir);
+
+    let (new_prog, new_hist, _) = praxis::module::load_linked_pure(&entry_key, &new_raw)?;
+    let mut new_opts = VerifyOptions {
+        raw_px_sources: new_raw,
+        ..Default::default()
+    };
+    praxis::praxis::populate_artifacts_from_dir(&new_prog, base_dir, &mut new_opts);
+    let new_rep = praxis::praxis::verify_praxis_pure(&new_prog, &new_hist, &new_opts);
+    if !new_rep.is_valid() {
+        let msgs: Vec<String> = new_rep
+            .hard_violations
+            .iter()
+            .map(|v| format!("[{}] {}", v.code, v.message))
+            .collect();
+        return Err(CliErr::Error(format!(
+            "apply-decision aborted: resulting contract failed verification:\n{}",
+            msgs.join("\n")
+        )));
+    }
+
+    if !dry_run {
+        // Atomic write of the .px file ONLY — NEVER touches or auto-repins .pins!
+        let tmp_p = PathBuf::from(format!("{}.tmp.{}", write_path.display(), std::process::id()));
+        fs::write(&tmp_p, &updated_text)
+            .map_err(|e| CliErr::Error(format!("cannot write temp '{}': {e}", tmp_p.display())))?;
+        fs::rename(&tmp_p, &write_path)
+            .map_err(|e| CliErr::Error(format!("cannot rename temp to '{}': {e}", write_path.display())))?;
+    }
+
+    let diff_rep = diff_programs(&old_prog, &old_rep, &new_prog, &new_rep);
+    if as_json {
+        Ok(format!(
+            "{{\"applied\":{},\"dry_run\":{},\"pins_modified\":false,\"target\":{},\"decide_id\":{},\"decide_line\":{},\"diff\":{}}}",
+            !dry_run,
+            dry_run,
+            jstr(&write_path.display().to_string()),
+            jstr(&decide_id),
+            jstr(&decide_line),
+            diff_to_json(&diff_rep)
+        ))
+    } else {
+        Ok(format!(
+            "DECISION {} ({})\n  appended: {}\n  pins_modified: false (human owner must review semantic diff and run `praxis pin {}` explicitly)\n\n{}",
+            if dry_run { "PREVIEW (dry-run)" } else { "APPLIED" },
+            write_path.display(),
+            decide_line,
+            px_path.display(),
+            diff_to_text(&diff_rep)
+        ))
+    }
+}
+
 fn run(args: &[String]) -> Result<String, CliErr> {
     let cmd = args[0].as_str();
     if cmd == "diff" {
@@ -946,6 +1441,12 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     }
     if cmd == "doctor" {
         return run_doctor_cli(args);
+    }
+    if cmd == "draft" {
+        return run_draft(args);
+    }
+    if cmd == "apply-decision" {
+        return run_apply_decision(args);
     }
 
     let file = args
@@ -995,6 +1496,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut cwd_opt: Option<PathBuf> = None;
     let mut log_opt: Option<PathBuf> = None;
     let mut out_path_opt: Option<PathBuf> = None;
+    let mut step_limit: Option<usize> = None;
+    let mut accel_mode = AccelMode::Off;
+    let mut device_opt: Option<String> = None;
+    let mut metrics_file_opt: Option<PathBuf> = None;
+    let mut repeat_opt: Option<usize> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -1285,6 +1791,54 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         .ok_or_else(|| CliErr::Error("--out requires a file path".to_string()))?,
                 ));
             }
+            "--step-limit" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--step-limit requires a non-negative integer".to_string()))?;
+                step_limit = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| CliErr::Error(format!("invalid --step-limit '{v}'")))?,
+                );
+            }
+            "--accel" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--accel requires off|native|<path>".to_string()))?;
+                accel_mode = AccelMode::parse(raw).map_err(CliErr::Error)?;
+            }
+            "--device" => {
+                i += 1;
+                let d = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--device requires cpu|cuda|rocm|mps|gpu|any".to_string()))?;
+                if DeviceTarget::parse(d).is_none() {
+                    return Err(CliErr::Error(format!(
+                        "unknown --device '{d}' (expected cpu|cuda|rocm|mps|gpu|any)"
+                    )));
+                }
+                device_opt = Some(d.clone());
+            }
+            "--metrics-file" => {
+                i += 1;
+                metrics_file_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--metrics-file requires a file path".to_string()))?,
+                ));
+            }
+            "--repeat" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--repeat requires a positive integer".to_string()))?;
+                repeat_opt = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| CliErr::Error(format!("invalid --repeat '{v}' (must be >= 1)")))?,
+                );
+            }
             "--json" => {
                 as_json = true;
                 output_format = "json".to_string();
@@ -1311,9 +1865,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
         i += 1;
     }
 
-    let (prog, hist, _) = praxis::load_from_path(px_path)?;
+    let (prog, hist, _, raw_px_sources) = praxis::load_from_path_with_sources(px_path)?;
 
-    // For commands that verify practice claims (`check`, `handback`, `axioms`), verify pins/git-base/obs_log upfront.
+    // For commands that verify practice claims (`check`, `handback`, `axioms`, `explain`), verify pins/git-base/obs_log upfront.
     let build_report = |pin_status: String,
                         git_anchor_bypass: bool,
                         git_base_status: String|
@@ -1333,6 +1887,8 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             pin_status,
             obs_log_status,
             git_base_status,
+            raw_px_sources: raw_px_sources.clone(),
+            step_limit,
             ..Default::default()
         };
         praxis::praxis::populate_artifacts_from_dir(&prog, base_dir, &mut opts);
@@ -1345,6 +1901,92 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     };
 
     match cmd {
+        "explain" => {
+            let pin_status = if allow_spec_edit {
+                "bypassed(--allow-spec-edit)".to_string()
+            } else {
+                "not_checked".to_string()
+            };
+            let report = build_report(pin_status, false, "not_checked".to_string())?;
+            let vet_root = root_opt.as_deref().unwrap_or(base_dir);
+            let mut tmp_opts = VerifyOptions::default();
+            praxis::praxis::populate_artifacts_from_dir(&prog, vet_root, &mut tmp_opts);
+            let scope_files_by_subject: BTreeMap<String, BTreeSet<String>> = tmp_opts
+                .scope_snapshots
+                .iter()
+                .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
+                .collect();
+            let vet_opt = collect_repo_source_files_iterative(vet_root)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|repo_sources| {
+                    let (churn, cochange_history) =
+                        collect_git_history_metrics(vet_root, git_commits, cochange_commits);
+                    let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
+                    let obs_for_vet = load_obs_log_if_present(
+                        px_path,
+                        log_opt.as_deref(),
+                        slot_opt.as_deref(),
+                    )
+                    .ok()
+                    .and_then(|(log, _)| log);
+                    vet_program_deep_budgeted(
+                        &prog,
+                        &hist,
+                        &repo_sources,
+                        &scope_files_by_subject,
+                        &churn,
+                        obs_for_vet.as_deref(),
+                        &file_contents,
+                        &cochange_history,
+                        &raw_px_sources,
+                        step_limit,
+                    )
+                });
+            if let Some(ref v) = vet_opt {
+                if v.step_budget_exceeded {
+                    return Err(CliErr::Error(
+                        "E_STEP_LIMIT_EXCEEDED: explain/vet exceeded --step-limit budget".to_string(),
+                    ));
+                }
+            }
+            let book = build_contract_book(
+                file,
+                &prog,
+                &hist,
+                &report,
+                vet_opt.as_ref(),
+                &scope_files_by_subject,
+                &raw_px_sources,
+            );
+            let payload = if output_format == "html" {
+                render_contract_book_html(&book)
+            } else {
+                render_contract_book_text(&book)
+            };
+            if let Some(out_p) = &out_path_opt {
+                if let Some(parent) = out_p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            CliErr::Error(format!(
+                                "cannot create output directory '{}': {e}",
+                                parent.display()
+                            ))
+                        })?;
+                    }
+                }
+                fs::write(out_p, &payload).map_err(|e| {
+                    CliErr::Error(format!("cannot write '{}': {e}", out_p.display()))
+                })?;
+                Ok(format!(
+                    "wrote {} ({} bytes)",
+                    out_p.display(),
+                    payload.len()
+                ))
+            } else {
+                Ok(payload)
+            }
+        }
         "check" => {
             let pin_status = check_pins_if_present(
                 &prog,
@@ -1358,6 +2000,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 None => (false, "not_checked".to_string()),
             };
             let report = build_report(pin_status, git_anchor_bypass, git_base_status)?;
+            if accel_mode != AccelMode::Off {
+                for u in &prog.uses {
+                    run_accelerated_eval(&accel_mode, &prog, &hist, u).map_err(CliErr::Error)?;
+                }
+            }
             let has_violation = !report.is_valid();
             let has_strict_jargon = strict_jargon && !report.jargon_leaks.is_empty();
             if output_format == "sarif" {
@@ -1484,7 +2131,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                             .iter()
                             .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
                             .collect();
-                        vet_program_deep_pure(
+                        vet_program_deep_budgeted(
                             &prog,
                             &hist,
                             &repo_sources,
@@ -1493,6 +2140,8 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                             obs_for_vet.as_deref(),
                             &file_contents,
                             &cochange_history,
+                            &raw_px_sources,
+                            step_limit,
                         )
                     })
                 };
@@ -1553,6 +2202,8 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 obs_log,
                 obs_log_status,
                 require_slot: slot_opt.clone(),
+                raw_px_sources: raw_px_sources.clone(),
+                step_limit,
                 ..Default::default()
             };
             praxis::praxis::populate_artifacts_from_dir(&prog, base_dir, &mut opts);
@@ -1584,7 +2235,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 .iter()
                 .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
                 .collect();
-            let vrep = vet_program_deep_pure(
+            let vrep = vet_program_deep_budgeted(
                 &prog,
                 &hist,
                 &repo_sources,
@@ -1593,6 +2244,8 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 obs_log.as_deref(),
                 &file_contents,
                 &cochange_history,
+                &raw_px_sources,
+                step_limit,
             );
             let rendered = if output_format == "sarif" {
                 vet_report_to_sarif(file, &vrep)
@@ -1601,6 +2254,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             } else {
                 vet_to_text(&vrep, max_uncovered)
             };
+            if vrep.step_budget_exceeded {
+                return Err(CliErr::Error(format!(
+                    "E_STEP_LIMIT_EXCEEDED: vet exceeded --step-limit budget\n{rendered}"
+                )));
+            }
             if fail_on_blindspots && vrep.has_blindspots() {
                 if output_format == "sarif" {
                     return Err(CliErr::OutputWithCode {
@@ -1651,6 +2309,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 slot: slot_opt.clone(),
                 clean_env,
                 allow_env: allow_env.clone(),
+                device: device_opt.clone(),
+                metrics_file: metrics_file_opt.clone(),
+                repeat: repeat_opt,
             };
             mut_opts.slot = slot_opt.clone();
             mut_opts.clean_env = clean_env;
@@ -1952,19 +2613,52 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             }
         }
         "eval" => {
-            let results: Vec<UseEval> = match &use_filter {
+            let targets: Vec<&praxis::ir::UseSpec> = match &use_filter {
                 Some(name) => {
                     let u = prog
                         .use_spec(name)
                         .ok_or_else(|| CliErr::Error(format!("unknown use '{name}'")))?;
-                    vec![eval_use(&prog, &hist, u)]
+                    vec![u]
                 }
-                None => eval_all(&prog, &hist),
+                None => prog.uses.iter().collect(),
+            };
+            let mut accel_notes: Vec<String> = Vec::new();
+            if accel_mode != AccelMode::Off {
+                for u in &targets {
+                    if let Some(v) = run_accelerated_eval(&accel_mode, &prog, &hist, u).map_err(CliErr::Error)? {
+                        accel_notes.push(format!(
+                            "ACCEL_VERIFIED use={} backend={} status={} worlds={}",
+                            v.proposal.use_name,
+                            v.proposal.backend,
+                            v.proposal.status,
+                            v.proposal.surviving_worlds.len()
+                        ));
+                    }
+                }
+            }
+            let results: Vec<UseEval> = if let Some(limit) = step_limit {
+                let mut budget = StepBudget::new(limit);
+                let mut out = Vec::with_capacity(targets.len());
+                for u in targets {
+                    out.push(eval_use_budgeted(&prog, &hist, u, &mut budget).map_err(CliErr::Error)?);
+                }
+                out
+            } else if use_filter.is_some() {
+                vec![eval_use(&prog, &hist, targets[0])]
+            } else {
+                eval_all(&prog, &hist)
             };
             if as_json {
                 Ok(eval_to_json(&hist, &results))
             } else {
-                Ok(eval_to_text(&hist, &results))
+                let mut body = eval_to_text(&hist, &results);
+                if !accel_notes.is_empty() {
+                    if !body.ends_with('\n') {
+                        body.push('\n');
+                    }
+                    body.push_str(&accel_notes.join("\n"));
+                }
+                Ok(body)
             }
         }
         "inquire" => {
@@ -1974,13 +2668,45 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             let u = prog
                 .use_spec(name)
                 .ok_or_else(|| CliErr::Error(format!("unknown use '{name}'")))?;
+            let mut accel_note: Option<String> = None;
+            if accel_mode == AccelMode::Native {
+                let prop = native_parallel_probe_proposal(&prog, &hist, u);
+                accel_note = Some(format!(
+                    "ACCEL_PROBE_HINT use={} backend={} best_probe={}",
+                    prop.use_name,
+                    prop.backend,
+                    prop.best_probe.as_deref().unwrap_or("none")
+                ));
+            } else if let AccelMode::External(_) = accel_mode {
+                if let Some(v) = run_accelerated_eval(&accel_mode, &prog, &hist, u).map_err(CliErr::Error)? {
+                    accel_note = Some(format!(
+                        "ACCEL_VERIFIED use={} backend={} status={} worlds={}",
+                        v.proposal.use_name,
+                        v.proposal.backend,
+                        v.proposal.status,
+                        v.proposal.surviving_worlds.len()
+                    ));
+                }
+            }
             match mode.as_str() {
                 "adaptive" => {
-                    let plan = inquire_adaptive(&prog, &hist, u, strategy)?;
+                    let plan = if let Some(limit) = step_limit {
+                        let mut budget = StepBudget::new(limit);
+                        inquire_adaptive_budgeted(&prog, &hist, u, strategy, &mut budget)?
+                    } else {
+                        inquire_adaptive(&prog, &hist, u, strategy)?
+                    };
                     if as_json {
                         Ok(adaptive_to_json(&plan))
                     } else {
-                        Ok(adaptive_to_text(&plan))
+                        let mut body = adaptive_to_text(&plan);
+                        if let Some(note) = accel_note {
+                            if !body.ends_with('\n') {
+                                body.push('\n');
+                            }
+                            body.push_str(&note);
+                        }
+                        Ok(body)
                     }
                 }
                 "batch" => {
@@ -1988,7 +2714,14 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     if as_json {
                         Ok(batch_to_json(&plan))
                     } else {
-                        Ok(batch_to_text(&plan))
+                        let mut body = batch_to_text(&plan);
+                        if let Some(note) = accel_note {
+                            if !body.ends_with('\n') {
+                                body.push('\n');
+                            }
+                            body.push_str(&note);
+                        }
+                        Ok(body)
                     }
                 }
                 other => Err(CliErr::Error(format!(

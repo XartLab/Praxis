@@ -534,8 +534,8 @@ if [ "$QUICK" -eq 1 ]; then
   exit 0
 fi
 
-# Gate 9: Automated kernel soundness mutation suite (39/39 clean-compiling mutants must be KILLED).
-echo "[Gate 9/10] Running 39/39 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+# Gate 9: Automated kernel soundness mutation suite (44/44 clean-compiling mutants must be KILLED).
+echo "[Gate 9/10] Running 44/44 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 COLD_TARGET="/tmp/praxis_cold_budget_$$"
@@ -849,6 +849,42 @@ mutants = [
         'if false && three == b"===" {',
         ["-p", "praxis", "--test", "phase5_ts_go_mutate"],
     ),
+    # --- Phase 6 Kernel Soundness Mutants (M40..M44: Legibility, GPU/Numerics, StepBudget) ---
+    (
+        "M40_contract_deception_unicode_bypass",
+        "crates/praxis-kernel/src/vet.rs",
+        "if is_bidi && !reported_bidi {",
+        "if false && is_bidi && !reported_bidi {",
+        ["-p", "praxis", "--test", "phase6_legibility_gpu_accel"],
+    ),
+    (
+        "M41_contract_vacuous_run_bypass",
+        "crates/praxis-kernel/src/vet.rs",
+        "if norm_ws.ends_with(suffix) {",
+        "if false && norm_ws.ends_with(suffix) {",
+        ["-p", "praxis", "--test", "phase6_legibility_gpu_accel"],
+    ),
+    (
+        "M42_device_mismatch_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "if !device_requirement_satisfied(subj.device, rec) {",
+        "if false && !device_requirement_satisfied(subj.device, rec) {",
+        ["-p", "praxis", "--test", "phase6_legibility_gpu_accel"],
+    ),
+    (
+        "M43_numerical_nan_inf_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "if !numerical_nan_inf_clean(subj.forbid_nan, rec) {",
+        "if false && !numerical_nan_inf_clean(subj.forbid_nan, rec) {",
+        ["-p", "praxis", "--test", "phase6_legibility_gpu_accel"],
+    ),
+    (
+        "M44_step_budget_limit_bypass",
+        "crates/praxis-kernel/src/ir.rs",
+        "if self.used > self.limit {",
+        "if false && self.used > self.limit {",
+        ["-p", "praxis", "--test", "phase6_legibility_gpu_accel"],
+    ),
 ]
 
 killed = 0
@@ -949,4 +985,4 @@ print(
 )
 PY
 
-echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 39/39 mutants killed, E_* catalog synced, offline compile budget OK)."
+echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 44/44 mutants killed, E_* catalog synced, offline compile budget OK)."

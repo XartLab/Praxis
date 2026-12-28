@@ -15,10 +15,14 @@
 use praxis_kernel::eval::{eval_use, EvalStatus};
 use praxis_kernel::history::{sha256_hex, ResolvedHistory};
 use praxis_kernel::ir::{
-    ClaimVerdict, Determinacy, EventKind, Modality, Outcome, Program, SubjectKind,
+    ClaimVerdict, Determinacy, DeviceTarget, EventKind, Modality, Outcome, Program, StepBudget,
+    Subject, SubjectKind,
 };
-use praxis_kernel::obs::compute_scope_sha256;
-use praxis_kernel::praxis::{HonestTier, PraxisReport, RelationStatus, VerifyOptions};
+use praxis_kernel::obs::{compute_scope_sha256, ObservationRecord};
+use praxis_kernel::praxis::{
+    canonical_verify_step_cost, HonestTier, PraxisReport, RelationStatus, VerifyOptions,
+};
+use praxis_kernel::vet::{detect_vacuous_run_command, scan_unicode_deception};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Dedicated non-zero exit code for `praxis-core --cross-check` soundness disagreement.
@@ -51,6 +55,104 @@ fn oracle_is_noop(cmd: &str) -> bool {
             s.as_str(),
             "true" | ":" | "exit 0" | "/bin/true" | "/usr/bin/true" | "echo ok" | "echo pass"
         )
+}
+
+/// Clean-room independent check of Layer 1 GPU/numerical hardware gates on a matched observation record.
+fn oracle_check_hw_gates(
+    rel_id: &str,
+    subj: &Subject,
+    rec: &ObservationRecord,
+    violation_codes: &mut BTreeSet<&'static str>,
+    direct_taint: &mut BTreeSet<String>,
+) -> bool {
+    let mut ok = true;
+    if let Some(req_dev) = subj.device {
+        if req_dev != DeviceTarget::Any {
+            let dev_ok = rec
+                .hw_metrics
+                .as_ref()
+                .map(|m| req_dev.matches_observed(&m.observed_device))
+                .unwrap_or(false);
+            if !dev_ok {
+                violation_codes.insert("E_DEVICE_MISMATCH");
+                direct_taint.insert(rel_id.to_string());
+                ok = false;
+            }
+        }
+    }
+    if subj.forbid_nan {
+        let nan_ok = rec
+            .hw_metrics
+            .as_ref()
+            .map(|m| m.nan_count == 0 && m.inf_count == 0)
+            .unwrap_or(false);
+        if !nan_ok {
+            violation_codes.insert("E_NUMERICAL_NAN_INF");
+            direct_taint.insert(rel_id.to_string());
+            ok = false;
+        }
+    }
+    if subj.max_abs_err.is_some() || subj.max_rel_err.is_some() {
+        let le_str = |obs: &str, lim: &str| -> bool {
+            let Ok(o) = praxis_kernel::ir::Rational::parse_scientific_decimal(obs) else {
+                return false;
+            };
+            let Ok(l) = praxis_kernel::ir::Rational::parse_scientific_decimal(lim) else {
+                return false;
+            };
+            o <= l
+        };
+        let abs_ok = match subj.max_abs_err.as_deref() {
+            None => true,
+            Some(lim) => rec
+                .hw_metrics
+                .as_ref()
+                .filter(|m| !m.max_abs_err.trim().is_empty())
+                .map(|m| le_str(&m.max_abs_err, lim))
+                .unwrap_or(false),
+        };
+        let rel_ok = match subj.max_rel_err.as_deref() {
+            None => true,
+            Some(lim) => rec
+                .hw_metrics
+                .as_ref()
+                .filter(|m| !m.max_rel_err.trim().is_empty())
+                .map(|m| le_str(&m.max_rel_err, lim))
+                .unwrap_or(false),
+        };
+        if !(abs_ok && rel_ok) {
+            violation_codes.insert("E_NUMERICAL_TOLERANCE_EXCEEDED");
+            direct_taint.insert(rel_id.to_string());
+            ok = false;
+        }
+    }
+    if subj.forbid_oom {
+        let oom_ok = rec
+            .hw_metrics
+            .as_ref()
+            .map(|m| !m.oom_detected)
+            .unwrap_or(false);
+        if !oom_ok {
+            violation_codes.insert("E_RESOURCE_OOM_ABORT");
+            direct_taint.insert(rel_id.to_string());
+            ok = false;
+        }
+    }
+    if let Some(runs) = subj.deterministic_runs {
+        if runs > 1 {
+            let det_ok = rec
+                .hw_metrics
+                .as_ref()
+                .and_then(|m| m.determinism_ok)
+                .unwrap_or(false);
+            if !det_ok {
+                violation_codes.insert("E_NONDETERMINISTIC_RUN");
+                direct_taint.insert(rel_id.to_string());
+                ok = false;
+            }
+        }
+    }
+    ok
 }
 
 /// Independent Lean uncommented `sorry` detector (state-machine scan).
@@ -273,6 +375,50 @@ pub fn cross_check(
         violation_codes.insert("E_NO_RELATION");
     }
 
+    // 1b. Deterministic step budget parity.
+    if let Some(lim) = opts.step_limit {
+        let mut budget = StepBudget::new(lim);
+        if budget.tick(canonical_verify_step_cost(prog, hist)).is_err() {
+            violation_codes.insert("E_STEP_LIMIT_EXCEEDED");
+        }
+    }
+
+    // 1c. Unicode/BiDi/homoglyph/Tab-comment deception parity.
+    {
+        let mut hits = Vec::new();
+        for (path, raw_src) in &opts.raw_px_sources {
+            for (idx, raw_line) in raw_src.lines().enumerate() {
+                scan_unicode_deception(path, idx + 1, raw_line, &mut hits);
+                if !hits.is_empty() {
+                    break;
+                }
+            }
+            if !hits.is_empty() {
+                break;
+            }
+        }
+        if hits.is_empty() && opts.raw_px_sources.is_empty() {
+            let texts = prog
+                .tobes
+                .iter()
+                .map(|t| t.text.as_str())
+                .chain(prog.relations.iter().map(|r| r.statement.as_str()))
+                .chain(prog.relations.iter().map(|r| r.cancel.as_str()))
+                .chain(prog.subjects.iter().filter_map(|s| s.run.as_deref()))
+                .chain(prog.claims.iter().filter_map(|c| c.detail.as_deref()))
+                .chain(prog.asks.iter().map(|a| a.question.as_str()));
+            for txt in texts {
+                scan_unicode_deception("ast", 1, txt, &mut hits);
+                if !hits.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !hits.is_empty() {
+            violation_codes.insert("E_CONTRACT_DECEPTION_UNICODE");
+        }
+    }
+
     // 2. Tobe state & latest change seq.
     let mut tobe_latest_change: BTreeMap<&str, Option<usize>> = BTreeMap::new();
     for t in &prog.tobes {
@@ -422,6 +568,11 @@ pub fn cross_check(
                 if !real_run && !has_art {
                     violation_codes.insert("E_EMPTY_CHECK");
                     ok = false;
+                } else if let Some(cmd) = subj.run.as_deref() {
+                    if !oracle_is_noop(cmd) && detect_vacuous_run_command(cmd).is_some() {
+                        violation_codes.insert("E_CONTRACT_VACUOUS_RUN");
+                        ok = false;
+                    }
                 }
                 if bad_artifact_subj.contains(subj.id.as_str()) {
                     violation_codes.insert("E_EMPTY_ARTIFACT");
@@ -521,6 +672,16 @@ pub fn cross_check(
                                             ok = false;
                                             hy_ok = false;
                                         }
+                                        if !oracle_check_hw_gates(
+                                            &c.relation,
+                                            subj,
+                                            rec,
+                                            &mut violation_codes,
+                                            &mut direct_taint,
+                                        ) {
+                                            ok = false;
+                                            hy_ok = false;
+                                        }
                                         if hy_ok {
                                             log_verified_ids.insert(c.id.as_str());
                                         }
@@ -567,6 +728,16 @@ pub fn cross_check(
                                     {
                                         violation_codes.insert("E_UNCLEAN_ENV_OBSERVATION");
                                         direct_taint.insert(c.relation.clone());
+                                        ok = false;
+                                        hy_ok = false;
+                                    }
+                                    if !oracle_check_hw_gates(
+                                        &c.relation,
+                                        subj,
+                                        rec,
+                                        &mut violation_codes,
+                                        &mut direct_taint,
+                                    ) {
                                         ok = false;
                                         hy_ok = false;
                                     }
@@ -1087,6 +1258,8 @@ pub fn cross_check(
         "E_DEPENDENCY_CYCLE",
         "E_UNKNOWN_DEPENDENCY",
         "E_EMPTY_CHECK",
+        "E_CONTRACT_VACUOUS_RUN",
+        "E_CONTRACT_DECEPTION_UNICODE",
         "E_MODALITY_OVERCLAIM",
         "E_UNVERIFIED_CLAIM_LOG",
         "E_STALE_OBSERVATION",
@@ -1096,9 +1269,16 @@ pub fn cross_check(
         "E_NO_SEEN_GREEN",
         "E_LEAN_SORRY",
         "E_UNREADABLE_AS_HOLD",
+        "E_ZERO_TESTS_EXECUTED",
         "E_SLOT_CONTAMINATION",
         "E_INSUFFICIENT_KILL_RATIO",
         "E_UNCLEAN_ENV_OBSERVATION",
+        "E_DEVICE_MISMATCH",
+        "E_NUMERICAL_NAN_INF",
+        "E_NUMERICAL_TOLERANCE_EXCEEDED",
+        "E_RESOURCE_OOM_ABORT",
+        "E_NONDETERMINISTIC_RUN",
+        "E_STEP_LIMIT_EXCEEDED",
     ] {
         let k_has = kernel_codes.contains(critical);
         let o_has = violation_codes.contains(critical);

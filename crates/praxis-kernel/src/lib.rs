@@ -9,6 +9,7 @@
 
 pub mod diff;
 pub mod eval;
+pub mod explain;
 pub mod gate;
 pub mod history;
 pub mod inquire;

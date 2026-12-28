@@ -6,8 +6,9 @@
 
 use crate::ir::{
     AllowTerm, AskItem, AttrMap, BrokeEvent, Claim, ClaimVerdict, DecisionEvent, Determinacy,
-    Event, EventKind, ForbidRule, GlossaryDecl, ImportDecl, Modality, Outcome, Program, Rational,
-    Relation, Situation, Subject, SubjectKind, Tobe, TobeChange, UseSpec, Value, World,
+    DeviceTarget, Event, EventKind, ForbidRule, GlossaryDecl, ImportDecl, Modality, Outcome,
+    Program, Rational, Relation, Situation, Subject, SubjectKind, Tobe, TobeChange, UseSpec, Value,
+    World,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1017,6 +1018,83 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 let red = take_opt_str_rich(&mut fields, "red", &ctx, line)?;
                 let unreadable = take_opt_str_rich(&mut fields, "unreadable", &ctx, line)?;
                 let note = take_opt_str_rich(&mut fields, "note", &ctx, line)?;
+                let device = match take_opt_str_rich(&mut fields, "device", &ctx, line)? {
+                    Some(ds) => Some(DeviceTarget::parse(&ds).ok_or_else(|| {
+                        format!(
+                            "line {line}: subject '{id}' has unknown device '{ds}' (expected any|cpu|gpu|cuda|rocm|mps)"
+                        )
+                    })?),
+                    None => None,
+                };
+                let max_abs_err = match take_opt_str_rich(&mut fields, "max_abs_err", &ctx, line)? {
+                    Some(es) => {
+                        let r = Rational::parse_scientific_decimal(&es).map_err(|e| {
+                            format!("line {line}: subject '{id}' invalid max_abs_err '{es}': {e}")
+                        })?;
+                        if r.num < 0 {
+                            return Err(format!(
+                                "line {line}: subject '{id}' max_abs_err must be non-negative"
+                            ));
+                        }
+                        Some(es.trim().to_string())
+                    }
+                    None => None,
+                };
+                let max_rel_err = match take_opt_str_rich(&mut fields, "max_rel_err", &ctx, line)? {
+                    Some(es) => {
+                        let r = Rational::parse_scientific_decimal(&es).map_err(|e| {
+                            format!("line {line}: subject '{id}' invalid max_rel_err '{es}': {e}")
+                        })?;
+                        if r.num < 0 {
+                            return Err(format!(
+                                "line {line}: subject '{id}' max_rel_err must be non-negative"
+                            ));
+                        }
+                        Some(es.trim().to_string())
+                    }
+                    None => None,
+                };
+                let forbid_nan = match take_opt_str_rich(&mut fields, "forbid_nan", &ctx, line)? {
+                    Some(bs) => match bs.trim().to_ascii_lowercase().as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "line {line}: subject '{id}' forbid_nan expects true or false, got '{bs}'"
+                            ))
+                        }
+                    },
+                    None => false,
+                };
+                let forbid_oom = match take_opt_str_rich(&mut fields, "forbid_oom", &ctx, line)? {
+                    Some(bs) => match bs.trim().to_ascii_lowercase().as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "line {line}: subject '{id}' forbid_oom expects true or false, got '{bs}'"
+                            ))
+                        }
+                    },
+                    None => false,
+                };
+                let deterministic_runs =
+                    match take_opt_str_rich(&mut fields, "deterministic_runs", &ctx, line)? {
+                        Some(ns) => {
+                            let n: usize = ns.trim().parse().map_err(|_| {
+                                format!(
+                                    "line {line}: subject '{id}' deterministic_runs expects positive integer, got '{ns}'"
+                                )
+                            })?;
+                            if n == 0 {
+                                return Err(format!(
+                                    "line {line}: subject '{id}' deterministic_runs must be >= 1"
+                                ));
+                            }
+                            Some(n)
+                        }
+                        None => None,
+                    };
                 ensure_no_extra_fields_rich(&fields, &ctx, line)?;
                 prog.subjects.push(Subject {
                     id,
@@ -1030,6 +1108,12 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     red,
                     unreadable,
                     note,
+                    device,
+                    max_abs_err,
+                    max_rel_err,
+                    forbid_nan,
+                    forbid_oom,
+                    deterministic_runs,
                     line,
                 });
                 cur.expect_stmt_end(line)?;

@@ -55,3 +55,13 @@
 | `E_IMPORT_MISSING` | `module` | `import` 引用的 `.px` 模块文件在当前磁盘快照或 `--git-base` 基线提交中不存在 | 补齐缺失的 `.px` 模块文件或修正 `import` 路径，并同步提交到 Git 基线 |
 | `E_IMPORT_CYCLE` | `module` | 多文件 `.px` 模块间出现直接自环或传递循环导入（`a.px -> b.px -> a.px`；迭代 3 色 DFS 零递归检出） | 抽取公共 `tobe`/`relation`/`glossary` 到无环基础模块，拆断循环导入 |
 | `E_IMPORT_DUPLICATE_ID` | `module` | 不同导入模块声明了重名实体 ID（`tobe`/`relation`/`subject`/`situation`/`claim`/`forbids`/`glossary` 等） | 为各领域模块使用模块前缀命名实体 ID，确保跨模块全局唯一 |
+| `E_CONTRACT_DECEPTION_UNICODE` | `vet` / `praxis` | 契约 `.px` 源码包含隐藏 Unicode 双向控制符（BiDi Trojan Source）、零宽字符或跨脚本同形异义伪装字符 | 删除不可见控制符与伪装同形字符，使用纯可读明文契约后重新检查 |
+| `E_CONTRACT_VACUOUS_RUN` | `vet` / `praxis` | `subject.run` 使用 `\|\| true`、`; true`、`&& true` 或重定向吞错等构造强制返回 0，规避失败拦截 | 移除吞错后缀，使真实失败时命令按原样返回非零退出码 |
+| `E_CONTRACT_MODALITY_OVERCLAIM_TEXT` | `vet` | 关系正文或详情中出现“100% 保证/完全证明/永不失败”等绝对化措辞，但所绑定声明仅为样例或抽样模态（非 `necessary`） | 按真实证据上限改写为边界语言，或补齐形式证明提升模态 |
+| `E_DEVICE_MISMATCH` | `praxis` / `ref_oracle` | `subject` 声明了目标执行设备（如 `device="cuda"`/`"gpu"`/`"rocm"`/`"mps"`），但观测日志实际执行设备不匹配或被降级为 `cpu` | 在满足要求的真实目标硬件节点运行 `praxis observe --device <target>`，严禁在无显卡主机伪造通过 |
+| `E_NUMERICAL_NAN_INF` | `praxis` / `ref_oracle` | `subject` 开启 `forbid_nan=true`，但观测记录的数值指标中出现非零 `nan_count` 或 `inf_count` | 修复算子数值稳定性（如改用在线稳态 Softmax 或缩放保护），清零 NaN/Inf 后重测 |
+| `E_NUMERICAL_TOLERANCE_EXCEEDED` | `praxis` / `ref_oracle` | 观测记录的 `max_abs_err` 或 `max_rel_err` 超过契约声明的有理数容差上限（或指标缺失/无法解析） | 修复数值精度退化或由委托人审慎修订容差契约后重测 |
+| `E_RESOURCE_OOM_ABORT` | `praxis` / `ref_oracle` | `subject` 开启 `forbid_oom=true`，但观测执行发生显存/内存溢出（OOM）或栈溢出异常中止 | 优化批大小/分块策略或排查内存泄漏后重新运行观测 |
+| `E_NONDETERMINISTIC_RUN` | `praxis` / `ref_oracle` | `subject` 声明 `deterministic_runs >= 2`，但重复执行次数不足或多次执行的输出摘要/误差不一致 | 固定随机种子并消除非确定性归约顺序，使用 `praxis observe --repeat <N>` 复测通过 |
+| `E_ACCEL_VERIFY_MISMATCH` | `accel` | 外部或并行加速引擎提交的候选提案经 `praxis-kernel` 回验后与内核权威判定不一致（`advice/` 不可信提案被拒） | 排查或弃用该加速插件，以 `praxis-kernel` 权威判定为准并保留复现日志 |
+| `E_STEP_LIMIT_EXCEEDED` | `eval` / `inquire` / `vet` / `praxis` / `ref_oracle` | 确定性步数预算（`--step-limit`）耗尽，防止组合爆炸或恶意深层图导致校验挂起 | 拆分过大有限世界或依赖图，或在核查规模合理后提高 `--step-limit` 上限 |

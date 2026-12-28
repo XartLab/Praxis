@@ -719,3 +719,22 @@ pub fn sensitivity(prog: &Program, hist: &ResolvedHistory, u: &UseSpec) -> Vec<S
     }
     out
 }
+
+/// Deterministic step-budgeted wrapper around `eval_use` (Stage C, AnTT-style finite fuel).
+///
+/// Charges `worlds.len() + active_evidence.len() + 1` steps before running `eval_use` so
+/// large world/evidence tables cannot silently blow past an operator-imposed `--step-limit`.
+pub fn eval_use_budgeted(
+    prog: &Program,
+    hist: &ResolvedHistory,
+    u: &UseSpec,
+    budget: &mut crate::ir::StepBudget,
+) -> Result<UseEval, String> {
+    let cost = prog
+        .worlds
+        .len()
+        .saturating_add(hist.active_evidence.len())
+        .saturating_add(1);
+    budget.tick(cost)?;
+    Ok(eval_use(prog, hist, u))
+}
