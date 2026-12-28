@@ -76,6 +76,10 @@ impl SignatureCompat {
     pub fn is_breaking(self) -> bool {
         matches!(self, Self::Breaking)
     }
+
+    pub fn needs_review(self) -> bool {
+        matches!(self, Self::Review)
+    }
 }
 
 /// Per-anchor diff classification across two repository snapshots (`base` -> `head`).
@@ -1072,9 +1076,18 @@ pub fn compute_anchored_scope_sha256(
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ParamSurface {
+    name: String,
+    ty: String,
+    has_default: bool,
+    is_variadic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedSigSurface {
+    lang: &'static str,
     visibility: u8, // 0 = private, 1 = crate/internal, 2 = public/exported
-    params: Vec<(String, String)>, // (param_name, param_type)
+    params: Vec<ParamSurface>,
     return_type: String,
     is_callable: bool,
 }
@@ -1161,6 +1174,41 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
+fn split_top_level_eq(s: &str) -> Option<(&str, &str)> {
+    let mut depth_paren = 0usize;
+    let mut depth_angle = 0usize;
+    let mut depth_brack = 0usize;
+    let mut depth_brace = 0usize;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth_paren += 1,
+            b')' => depth_paren = depth_paren.saturating_sub(1),
+            b'<' => depth_angle += 1,
+            b'>' => depth_angle = depth_angle.saturating_sub(1),
+            b'[' => depth_brack += 1,
+            b']' => depth_brack = depth_brack.saturating_sub(1),
+            b'{' => depth_brace += 1,
+            b'}' => depth_brace = depth_brace.saturating_sub(1),
+            b'=' if depth_paren == 0
+                && depth_angle == 0
+                && depth_brack == 0
+                && depth_brace == 0 =>
+            {
+                let prev_is_eq = i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>');
+                let next_is_eq = i + 1 < bytes.len() && matches!(bytes[i + 1], b'=' | b'>');
+                if !prev_is_eq && !next_is_eq {
+                    return Some((&s[..i], &s[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn parse_sig_surface(rel_path: &str, sig: &str) -> ParsedSigSurface {
     let lang = lang_for_path(rel_path);
     let trimmed = sig.trim();
@@ -1220,6 +1268,7 @@ fn parse_sig_surface(rel_path: &str, sig: &str) -> ParsedSigSurface {
 
     let Some(rel_open) = trimmed[search_from..].find('(') else {
         return ParsedSigSurface {
+            lang,
             visibility,
             params: Vec::new(),
             return_type: String::new(),
@@ -1229,6 +1278,7 @@ fn parse_sig_surface(rel_path: &str, sig: &str) -> ParsedSigSurface {
     let open_idx = search_from + rel_open;
     let Some(close_idx) = find_matching_paren(trimmed, open_idx) else {
         return ParsedSigSurface {
+            lang,
             visibility,
             params: Vec::new(),
             return_type: String::new(),
@@ -1238,7 +1288,6 @@ fn parse_sig_surface(rel_path: &str, sig: &str) -> ParsedSigSurface {
 
     let raw_params = &trimmed[open_idx + 1..close_idx];
     let raw_ret = trimmed[close_idx + 1..].trim();
-    // Strip Rust `where ...` clause from return type comparison? Keep it normalized so changed bounds show up.
     let return_type = normalize_ws(
         raw_ret
             .strip_prefix("->")
@@ -1250,32 +1299,72 @@ fn parse_sig_surface(rel_path: &str, sig: &str) -> ParsedSigSurface {
     let mut params = Vec::new();
     for item in split_top_level_commas(raw_params) {
         let p = item.trim();
-        if p.is_empty() {
+        if p.is_empty() || p == "/" || p == "*" {
             continue;
         }
-        if lang == "go" {
-            let parts: Vec<&str> = p.split_whitespace().collect();
-            if parts.len() >= 2 {
-                params.push((parts[0].to_string(), normalize_ws(&parts[1..].join(" "))));
-            } else {
-                params.push((String::new(), normalize_ws(p)));
+        let (p_no_default, has_eq_default) = if matches!(lang, "python" | "tsjs") {
+            match split_top_level_eq(p) {
+                Some((lhs, _)) => (lhs.trim(), true),
+                None => (p, false),
             }
-        } else if let Some((lhs, rhs)) = p.split_once(':') {
-            let pname = lhs.trim().trim_start_matches("mut ").trim().to_string();
-            let ptype = normalize_ws(rhs);
-            params.push((pname, ptype));
         } else {
-            // Untyped parameter (e.g., Python `def f(x, y)` or JS `function f(a, b)` or Rust `&self`)
-            let norm_p = normalize_ws(p);
-            if norm_p == "self" || norm_p == "&self" || norm_p == "&mut self" {
-                params.push(("self".to_string(), norm_p));
+            (p, false)
+        };
+        let is_variadic = (lang == "python" && p_no_default.starts_with('*'))
+            || (lang == "tsjs" && p_no_default.starts_with("..."))
+            || (lang == "go" && p_no_default.contains("..."));
+        if lang == "go" {
+            let parts: Vec<&str> = p_no_default.split_whitespace().collect();
+            if parts.len() >= 2 {
+                params.push(ParamSurface {
+                    name: parts[0].to_string(),
+                    ty: normalize_ws(&parts[1..].join(" ")),
+                    has_default: false,
+                    is_variadic,
+                });
             } else {
-                params.push((norm_p, String::new()));
+                params.push(ParamSurface {
+                    name: String::new(),
+                    ty: normalize_ws(p_no_default),
+                    has_default: false,
+                    is_variadic,
+                });
+            }
+        } else if let Some((lhs, rhs)) = p_no_default.split_once(':') {
+            let raw_name = lhs.trim().trim_start_matches("mut ").trim();
+            let has_ts_opt = lang == "tsjs" && raw_name.ends_with('?');
+            let pname = raw_name.trim_end_matches('?').trim().to_string();
+            let ptype = normalize_ws(rhs);
+            params.push(ParamSurface {
+                name: pname,
+                ty: ptype,
+                has_default: has_eq_default || has_ts_opt || is_variadic,
+                is_variadic,
+            });
+        } else {
+            let norm_p = normalize_ws(p_no_default);
+            let has_ts_opt = lang == "tsjs" && norm_p.ends_with('?');
+            let clean_name = norm_p.trim_end_matches('?').trim().to_string();
+            if clean_name == "self" || clean_name == "&self" || clean_name == "&mut self" {
+                params.push(ParamSurface {
+                    name: "self".to_string(),
+                    ty: clean_name,
+                    has_default: false,
+                    is_variadic: false,
+                });
+            } else {
+                params.push(ParamSurface {
+                    name: clean_name,
+                    ty: String::new(),
+                    has_default: has_eq_default || has_ts_opt || is_variadic,
+                    is_variadic,
+                });
             }
         }
     }
 
     ParsedSigSurface {
+        lang,
         visibility,
         params,
         return_type,
@@ -1291,7 +1380,7 @@ pub fn classify_signature_compat(
     match (old, new) {
         (Some(_), None) => (
             SignatureCompat::Breaking,
-            "anchored symbol or @px-label removed".to_string(),
+            "breaks existing callers: anchored symbol or @px-label removed".to_string(),
         ),
         (None, Some(_)) => (SignatureCompat::Review, "new anchor added".to_string()),
         (None, None) => (
@@ -1320,46 +1409,136 @@ pub fn classify_signature_compat(
                 return (
                     SignatureCompat::Breaking,
                     format!(
-                        "symbol visibility narrowed ({} -> {})",
+                        "breaks existing callers: symbol visibility narrowed ({} -> {})",
                         o.signature, n.signature
                     ),
                 );
             }
 
             if os.is_callable && ns.is_callable {
-                if os.params.len() != ns.params.len() {
+                if os.return_type != ns.return_type {
                     return (
                         SignatureCompat::Breaking,
                         format!(
-                            "parameter arity changed ({} -> {})",
+                            "breaks existing callers: return type changed ('{}' -> '{}')",
+                            os.return_type, ns.return_type
+                        ),
+                    );
+                }
+
+                let supports_optional_params = matches!(ns.lang, "python" | "tsjs");
+                let shared = os.params.len().min(ns.params.len());
+                for idx in 0..shared {
+                    let op = &os.params[idx];
+                    let np = &ns.params[idx];
+                    if op.ty != np.ty {
+                        return (
+                            SignatureCompat::Breaking,
+                            format!(
+                                "breaks existing callers: parameter #{} ('{}') type changed ('{}' -> '{}')",
+                                idx + 1,
+                                np.name,
+                                op.ty,
+                                np.ty
+                            ),
+                        );
+                    }
+                    if supports_optional_params && op.has_default && !np.has_default {
+                        return (
+                            SignatureCompat::Breaking,
+                            format!(
+                                "breaks existing callers: optional parameter #{} ('{}') became required",
+                                idx + 1,
+                                np.name
+                            ),
+                        );
+                    }
+                }
+
+                if ns.params.len() < os.params.len() {
+                    let removed: Vec<&str> = os.params[ns.params.len()..]
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .filter(|n| !n.is_empty())
+                        .collect();
+                    let rem_note = if removed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (removed: {})", removed.join(", "))
+                    };
+                    return (
+                        SignatureCompat::Breaking,
+                        format!(
+                            "breaks existing callers: parameter arity decreased ({} -> {}){rem_note}",
                             os.params.len(),
                             ns.params.len()
                         ),
                     );
                 }
-                for (idx, ((_, ot), (_, nt))) in os.params.iter().zip(ns.params.iter()).enumerate()
-                {
-                    if ot != nt {
+
+                if ns.params.len() > os.params.len() {
+                    let added = &ns.params[os.params.len()..];
+                    if supports_optional_params && added.iter().all(|p| p.has_default || p.is_variadic)
+                    {
+                        let names: Vec<&str> = added
+                            .iter()
+                            .map(|p| p.name.as_str())
+                            .filter(|n| !n.is_empty())
+                            .collect();
                         return (
-                            SignatureCompat::Breaking,
-                            format!("parameter #{} type changed ('{}' -> '{}')", idx + 1, ot, nt),
+                            SignatureCompat::Review,
+                            format!(
+                                "caller-compatible addition: appended optional parameter(s) [{}] with default/variadic (arity {} -> {}); verify keyword callers",
+                                names.join(", "),
+                                os.params.len(),
+                                ns.params.len()
+                            ),
                         );
                     }
-                }
-                if os.return_type != ns.return_type {
+                    let req_added: Vec<&str> = added
+                        .iter()
+                        .filter(|p| !p.has_default && !p.is_variadic)
+                        .map(|p| p.name.as_str())
+                        .filter(|n| !n.is_empty())
+                        .collect();
+                    let req_note = if req_added.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (new required: {})", req_added.join(", "))
+                    };
                     return (
                         SignatureCompat::Breaking,
                         format!(
-                            "return type changed ('{}' -> '{}')",
-                            os.return_type, ns.return_type
+                            "breaks existing callers: parameter arity changed ({} -> {}){req_note}",
+                            os.params.len(),
+                            ns.params.len()
                         ),
                     );
                 }
+
                 // Same arity, parameter types, return type, and visibility >= old:
-                // parameter rename or visibility widening -> Review.
+                // parameter rename, default-value addition, or visibility widening -> Review.
+                if ns.lang == "python" {
+                    let renamed: Vec<String> = os
+                        .params
+                        .iter()
+                        .zip(ns.params.iter())
+                        .filter(|(a, b)| a.name != b.name)
+                        .map(|(a, b)| format!("'{}'->'{}'", a.name, b.name))
+                        .collect();
+                    if !renamed.is_empty() {
+                        return (
+                            SignatureCompat::Review,
+                            format!(
+                                "Python parameter renamed ({}); positional callers stay compatible but keyword callers may break",
+                                renamed.join(", ")
+                            ),
+                        );
+                    }
+                }
                 return (
                     SignatureCompat::Review,
-                    "non-breaking signature update (parameter rename or visibility widening)"
+                    "non-breaking signature update (parameter rename, default addition, or visibility widening)"
                         .to_string(),
                 );
             }
@@ -1379,7 +1558,7 @@ pub fn classify_signature_compat(
             (
                 SignatureCompat::Breaking,
                 format!(
-                    "declaration signature changed ('{}' -> '{}')",
+                    "breaks existing callers: declaration signature changed ('{}' -> '{}')",
                     o.signature, n.signature
                 ),
             )
@@ -1420,25 +1599,26 @@ pub fn diff_subject_anchors(
 }
 
 /// Extract up to `limit` top-level symbol anchors (`<rel_path>::<kind> <ident>`) from a source file
-/// for `praxis onboard` starter generation (strictly iterative).
+/// for `praxis onboard` starter generation (strictly iterative, public/exported symbols first).
 pub fn extract_candidate_anchors_for_file(
     rel_path: &str,
     source: &str,
     limit: usize,
 ) -> Vec<String> {
-    let mut out = Vec::new();
     if limit == 0 {
-        return out;
+        return Vec::new();
     }
     let lang = lang_for_path(rel_path);
     let mut bc_depth = 0usize;
     let mut seen = BTreeSet::new();
+    let mut public_out = Vec::new();
+    let mut private_out = Vec::new();
 
     for line in normalize_newlines(source).lines() {
-        if out.len() >= limit {
+        if public_out.len() >= limit {
             break;
         }
-        let candidate: Option<(&str, String)> = match lang {
+        let candidate: Option<(bool, &str, String)> = match lang {
             "python" => {
                 if line.starts_with(' ') || line.starts_with('\t') {
                     None
@@ -1451,8 +1631,8 @@ pub fn extract_candidate_anchors_for_file(
                             .chars()
                             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .collect();
-                        if is_valid_ident(&name) && !name.starts_with('_') {
-                            Some(("def", name))
+                        if is_valid_ident(&name) {
+                            Some((!name.starts_with('_'), "def", name))
                         } else {
                             None
                         }
@@ -1462,8 +1642,8 @@ pub fn extract_candidate_anchors_for_file(
                             .chars()
                             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .collect();
-                        if is_valid_ident(&name) && !name.starts_with('_') {
-                            Some(("class", name))
+                        if is_valid_ident(&name) {
+                            Some((!name.starts_with('_'), "class", name))
                         } else {
                             None
                         }
@@ -1478,106 +1658,133 @@ pub fn extract_candidate_anchors_for_file(
                     None
                 } else {
                     let t = stripped.trim();
-                    if !t.starts_with("pub ") && !t.starts_with("fn ") {
-                        None
-                    } else {
-                        let body = strip_rust_vis_prefix(t);
-                        let mut found = None;
-                        for kw in ["fn", "struct", "enum", "trait"] {
-                            if let Some(after) = body.strip_prefix(kw) {
-                                if after
+                    let is_pub = t.starts_with("pub ") || t.starts_with("pub(");
+                    let body = strip_rust_vis_prefix(t);
+                    let mut found = None;
+                    for kw in ["fn", "struct", "enum", "trait"] {
+                        if let Some(after) = body.strip_prefix(kw) {
+                            if after
+                                .chars()
+                                .next()
+                                .map(|c| c.is_whitespace())
+                                .unwrap_or(false)
+                            {
+                                let name: String = after
+                                    .trim_start()
                                     .chars()
-                                    .next()
-                                    .map(|c| c.is_whitespace())
-                                    .unwrap_or(false)
-                                {
-                                    let name: String = after
-                                        .trim_start()
-                                        .chars()
-                                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                                        .collect();
-                                    if is_valid_ident(&name) {
-                                        found = Some((kw, name));
-                                        break;
-                                    }
+                                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                    .collect();
+                                if is_valid_ident(&name) {
+                                    found = Some((is_pub, kw, name));
+                                    break;
                                 }
                             }
                         }
-                        found
                     }
+                    found
                 }
             }
             "tsjs" => {
                 let stripped = strip_line_comments_stateful(line, false, &mut bc_depth);
-                let t = stripped.trim();
-                let body = strip_tsjs_prefix(t);
-                let mut found = None;
-                for kw in ["function", "class", "interface", "type"] {
-                    if let Some(after) = body.strip_prefix(kw) {
-                        if after
-                            .chars()
-                            .next()
-                            .map(|c| c.is_whitespace())
-                            .unwrap_or(false)
-                        {
-                            let name: String = after
-                                .trim_start()
+                if line.starts_with(' ') || line.starts_with('\t') {
+                    None
+                } else {
+                    let t = stripped.trim();
+                    let is_pub = t.starts_with("export ");
+                    let body = strip_tsjs_prefix(t);
+                    let mut found = None;
+                    for kw in ["function", "class", "interface", "type"] {
+                        if let Some(after) = body.strip_prefix(kw) {
+                            if after
                                 .chars()
-                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                                .collect();
-                            if is_valid_ident(&name) {
-                                found = Some((kw, name));
-                                break;
+                                .next()
+                                .map(|c| c.is_whitespace())
+                                .unwrap_or(false)
+                            {
+                                let name: String = after
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                    .collect();
+                                if is_valid_ident(&name) {
+                                    found = Some((is_pub, kw, name));
+                                    break;
+                                }
                             }
                         }
                     }
+                    found
                 }
-                found
             }
             "go" => {
                 let stripped = strip_line_comments_stateful(line, false, &mut bc_depth);
-                let t = stripped.trim();
-                if let Some(after) = t.strip_prefix("func ") {
-                    let mut rest = after.trim_start();
-                    if rest.starts_with('(') {
-                        if let Some(close) = rest.find(')') {
-                            rest = rest[close + 1..].trim_start();
-                        }
-                    }
-                    let name: String = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if is_valid_ident(&name) {
-                        Some(("func", name))
-                    } else {
-                        None
-                    }
-                } else if let Some(after) = t.strip_prefix("type ") {
-                    let name: String = after
-                        .trim_start()
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if is_valid_ident(&name) {
-                        Some(("type", name))
-                    } else {
-                        None
-                    }
-                } else {
+                if line.starts_with(' ') || line.starts_with('\t') {
                     None
+                } else {
+                    let t = stripped.trim();
+                    if let Some(after) = t.strip_prefix("func ") {
+                        let mut rest = after.trim_start();
+                        if rest.starts_with('(') {
+                            if let Some(close) = rest.find(')') {
+                                rest = rest[close + 1..].trim_start();
+                            }
+                        }
+                        let name: String = rest
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if is_valid_ident(&name) {
+                            let is_pub = name
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_uppercase())
+                                .unwrap_or(false);
+                            Some((is_pub, "func", name))
+                        } else {
+                            None
+                        }
+                    } else if let Some(after) = t.strip_prefix("type ") {
+                        let name: String = after
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if is_valid_ident(&name) {
+                            let is_pub = name
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_uppercase())
+                                .unwrap_or(false);
+                            Some((is_pub, "type", name))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
             }
             _ => None,
         };
 
-        if let Some((kw, name)) = candidate {
+        if let Some((is_pub, kw, name)) = candidate {
             let spec = format!("{rel_path}::{kw} {name}");
             if seen.insert(spec.clone()) {
-                out.push(spec);
+                if is_pub {
+                    public_out.push(spec);
+                } else if private_out.len() < limit {
+                    private_out.push(spec);
+                }
             }
         }
     }
 
+    let mut out = public_out;
+    for priv_spec in private_out {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(priv_spec);
+    }
     out
 }

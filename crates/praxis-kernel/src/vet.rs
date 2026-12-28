@@ -20,6 +20,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct UncoveredFile {
     pub path: String,
     pub churn: usize,
+    pub suggested_subject: Option<String>,
+}
+
+/// One resolved local intra-repository import edge (`src -> target`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ImportEdge {
+    pub target: String,
+    pub type_only: bool,
 }
 
 /// Multiple active subjects sharing the exact same `(run, scope_files)` signature.
@@ -75,6 +83,9 @@ pub struct VetReport {
     pub total_source_files: usize,
     pub covered_source_files: usize,
     pub scope_coverage_pct: usize,
+    pub intra_import_edges: usize,
+    pub cross_import_edges: usize,
+    pub cohesion_pct: usize,
     pub uncovered_files: Vec<UncoveredFile>,
     pub orphan_subjects: Vec<String>,
     pub empty_scope_subjects: Vec<String>,
@@ -345,8 +356,12 @@ pub fn is_vettable_source_path(rel_path: &str) -> bool {
         || lower.ends_with(".py")
         || lower.ends_with(".ts")
         || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
         || lower.ends_with(".js")
         || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
         || lower.ends_with(".go")
         || lower.ends_with(".c")
         || lower.ends_with(".h")
@@ -652,65 +667,308 @@ fn resolve_python_module(
     None
 }
 
-fn extract_python_imports(
+/// Record a resolved local import edge into a per-target `type_only` map.
+/// Conservative merge: if a target is imported at runtime anywhere in the file (`type_only = false`),
+/// it remains runtime (`false`) even if also imported via `import type` / `TYPE_CHECKING`.
+fn record_import_edge(
+    edges: &mut BTreeMap<String, bool>,
     src_file: &str,
-    content: &str,
-    repo_files: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut targets = BTreeSet::new();
-    let cur_dir = parent_dir(src_file);
+    target: String,
+    type_only: bool,
+) {
+    if target == src_file {
+        return;
+    }
+    edges
+        .entry(target)
+        .and_modify(|existing_type_only| {
+            if !type_only {
+                *existing_type_only = false;
+            }
+        })
+        .or_insert(type_only);
+}
 
-    for raw in content.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+/// Returns true if `top_mod` is a Python 3 standard-library top-level module name,
+/// preventing false-positive local matches (e.g. `import logging` matching `pkg/logging.py`).
+pub fn is_python_stdlib_module(top_mod: &str) -> bool {
+    const PYTHON_STDLIB_TOP: &[&str] = &[
+        "__future__", "_thread", "abc", "argparse", "array", "ast", "asyncio", "atexit",
+        "base64", "bdb", "binascii", "bisect", "builtins", "bz2", "cProfile", "calendar",
+        "cmath", "cmd", "code", "codecs", "codeop", "collections", "colorsys", "compileall",
+        "concurrent", "configparser", "contextlib", "contextvars", "copy", "copyreg", "csv",
+        "ctypes", "curses", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis",
+        "doctest", "email", "encodings", "enum", "errno", "faulthandler", "fcntl", "filecmp",
+        "fileinput", "fnmatch", "fractions", "ftplib", "functools", "gc", "getopt", "getpass",
+        "gettext", "glob", "graphlib", "grp", "gzip", "hashlib", "heapq", "hmac", "html",
+        "http", "imaplib", "importlib", "inspect", "io", "ipaddress", "itertools", "json",
+        "keyword", "linecache", "locale", "logging", "lzma", "mailbox", "marshal", "math",
+        "mimetypes", "mmap", "modulefinder", "multiprocessing", "netrc", "numbers", "operator",
+        "optparse", "os", "pathlib", "pdb", "pickle", "pickletools", "pkgutil", "platform",
+        "plistlib", "poplib", "posix", "posixpath", "pprint", "profile", "pstats", "pty",
+        "pwd", "py_compile", "pyclbr", "pydoc", "queue", "quopri", "random", "re", "readline",
+        "reprlib", "resource", "rlcompleter", "runpy", "sched", "secrets", "select",
+        "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket",
+        "socketserver", "sqlite3", "ssl", "stat", "statistics", "string", "stringprep",
+        "struct", "subprocess", "sys", "sysconfig", "syslog", "tabnanny", "tarfile",
+        "tempfile", "termios", "test", "textwrap", "threading", "time", "timeit", "tkinter",
+        "token", "tokenize", "tomllib", "trace", "traceback", "tracemalloc", "tty", "turtle",
+        "types", "typing", "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings",
+        "wave", "weakref", "webbrowser", "wsgiref", "xml", "xmlrpc", "zipapp", "zipfile",
+        "zipimport", "zlib", "zoneinfo",
+    ];
+    PYTHON_STDLIB_TOP.binary_search(&top_mod).is_ok()
+}
+
+/// Extract a single- or double-quoted string literal starting at `s` (after trimming leading whitespace).
+fn parse_leading_quoted_literal(s: &str) -> Option<(String, &str)> {
+    let trimmed = s.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let quote = bytes[0];
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1usize;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            out.push(b as char);
+            escaped = false;
+            i += 1;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("from ") {
-            let Some((mod_part, imp_part)) = rest.split_once(" import ") else {
-                continue;
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            return Some((out, &trimmed[i + 1..]));
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    None
+}
+
+/// Scan a Python line for literal `importlib.import_module("...")`, `import_module("...")`,
+/// or `__import__("...")` calls (anti-bypass enforcement under `forbids` and `unscoped_imports`).
+fn extract_python_dynamic_import_specs(line: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let patterns = ["importlib.import_module(", "import_module(", "__import__("];
+    for pat in patterns {
+        let mut search_from = 0usize;
+        while search_from < line.len() {
+            let Some(rel_idx) = line[search_from..].find(pat) else {
+                break;
             };
-            let mod_spec = mod_part.trim();
-            let dots = mod_spec.bytes().take_while(|&b| b == b'.').count();
-            let tail = &mod_spec[dots..];
-            let tail_parts: Vec<&str> = tail
+            let idx = search_from + rel_idx;
+            search_from = idx + pat.len();
+            // Prevent matching `my_import_module(` or `foo__import__(` unless preceded by `.` for importlib.
+            if idx > 0 {
+                let prev = bytes[idx - 1];
+                if is_ident_char(prev) || (pat == "import_module(" && prev == b'.') {
+                    continue;
+                }
+            }
+            let after_open = &line[idx + pat.len()..];
+            // Support optional `name=` keyword argument.
+            let arg1_src = after_open
+                .trim_start()
+                .strip_prefix("name=")
+                .unwrap_or(after_open);
+            if let Some((mod_lit, rest)) = parse_leading_quoted_literal(arg1_src) {
+                let mut pkg_lit = None;
+                let rest_trim = rest.trim_start();
+                if let Some(after_comma) = rest_trim.strip_prefix(',') {
+                    let arg2_src = after_comma
+                        .trim_start()
+                        .strip_prefix("package=")
+                        .unwrap_or(after_comma);
+                    if let Some((pkg, _)) = parse_leading_quoted_literal(arg2_src) {
+                        pkg_lit = Some(pkg);
+                    }
+                }
+                if !mod_lit.is_empty() {
+                    out.push((mod_lit, pkg_lit));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_python_dynamic_spec(
+    src_file: &str,
+    cur_dir: &str,
+    mod_spec: &str,
+    pkg_spec: Option<&str>,
+    repo_files: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut hits = Vec::new();
+    let trimmed = mod_spec.trim();
+    if trimmed.is_empty() {
+        return hits;
+    }
+    let dots = trimmed.bytes().take_while(|&b| b == b'.').count();
+    let tail = &trimmed[dots..];
+    let tail_parts: Vec<&str> = tail
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(is_ident_char))
+        .collect();
+    if tail_parts.is_empty() {
+        return hits;
+    }
+    if dots == 0 {
+        if is_python_stdlib_module(tail_parts[0]) {
+            return hits;
+        }
+        for base in [String::new(), "src".to_string(), cur_dir.to_string()] {
+            if let Some(hit) = resolve_python_module(&base, &tail_parts, repo_files) {
+                if hit != src_file && !hits.contains(&hit) {
+                    hits.push(hit);
+                }
+            }
+        }
+    } else {
+        let mut base = if let Some(pkg) = pkg_spec {
+            let pkg_parts: Vec<&str> = pkg
                 .split('.')
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && s.bytes().all(is_ident_char))
                 .collect();
-
-            let mut search_bases: Vec<String> = Vec::new();
-            if dots > 0 {
-                let mut rel_base = cur_dir.clone();
-                for _ in 1..dots {
-                    rel_base = parent_dir(&rel_base);
-                }
-                search_bases.push(rel_base);
+            if pkg_parts.is_empty() {
+                cur_dir.to_string()
             } else {
-                search_bases.push(String::new());
-                if !cur_dir.is_empty() {
-                    search_bases.push(cur_dir.clone());
-                }
-                search_bases.push("src".to_string());
+                pkg_parts.join("/")
             }
-
-            // First try resolving `mod_spec` itself.
-            for base in &search_bases {
-                if let Some(hit) = resolve_python_module(base, &tail_parts, repo_files) {
-                    if hit != src_file {
-                        targets.insert(hit);
-                    }
+        } else {
+            cur_dir.to_string()
+        };
+        for _ in 1..dots {
+            base = parent_dir(&base);
+        }
+        for cand_base in [base.clone(), join_rel("src", &base)] {
+            if let Some(hit) = resolve_python_module(&cand_base, &tail_parts, repo_files) {
+                if hit != src_file && !hits.contains(&hit) {
+                    hits.push(hit);
                 }
-                // Also try `from pkg import submod` -> `pkg/submod.py`.
-                for item in imp_part.trim_matches(|c| c == '(' || c == ')').split(',') {
-                    let name = item.split(" as ").next().unwrap_or(item).trim();
-                    if name.is_empty() || !name.bytes().all(is_ident_char) {
-                        continue;
+            }
+        }
+    }
+    hits
+}
+
+fn strip_python_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'#' && !in_single && !in_double {
+            return &raw[..i];
+        }
+    }
+    raw
+}
+
+fn extract_python_imports(
+    src_file: &str,
+    content: &str,
+    repo_files: &BTreeSet<String>,
+) -> Vec<ImportEdge> {
+    let mut edges: BTreeMap<String, bool> = BTreeMap::new();
+    let cur_dir = parent_dir(src_file);
+    let mut type_checking_indent: Option<usize> = None;
+
+    for raw in content.lines() {
+        let code = strip_python_comment(raw);
+        let indent = code.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let line = code.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(tc_ind) = type_checking_indent {
+            if indent <= tc_ind {
+                type_checking_indent = None;
+            }
+        }
+        if (line.starts_with("if TYPE_CHECKING") || line.starts_with("if typing.TYPE_CHECKING"))
+            && line.ends_with(':')
+        {
+            type_checking_indent = Some(indent);
+            continue;
+        }
+        let in_type_checking = type_checking_indent.is_some();
+
+        if let Some(rest) = line.strip_prefix("from ") {
+            if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
+                let mod_spec = mod_part.trim();
+                let dots = mod_spec.bytes().take_while(|&b| b == b'.').count();
+                let tail = &mod_spec[dots..];
+                let tail_parts: Vec<&str> = tail
+                    .split('.')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.bytes().all(is_ident_char))
+                    .collect();
+
+                // Skip Python standard-library absolute imports to prevent local-name false positives.
+                if dots == 0
+                    && tail_parts
+                        .first()
+                        .map(|m| is_python_stdlib_module(m))
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+
+                let mut search_bases: Vec<String> = Vec::new();
+                if dots > 0 {
+                    let mut rel_base = cur_dir.clone();
+                    for _ in 1..dots {
+                        rel_base = parent_dir(&rel_base);
                     }
-                    let mut combined = tail_parts.clone();
-                    combined.push(name);
-                    if let Some(hit) = resolve_python_module(base, &combined, repo_files) {
-                        if hit != src_file {
-                            targets.insert(hit);
+                    search_bases.push(rel_base);
+                } else {
+                    search_bases.push(String::new());
+                    if !cur_dir.is_empty() {
+                        search_bases.push(cur_dir.clone());
+                    }
+                    search_bases.push("src".to_string());
+                }
+
+                for base in &search_bases {
+                    if let Some(hit) = resolve_python_module(base, &tail_parts, repo_files) {
+                        record_import_edge(&mut edges, src_file, hit, in_type_checking);
+                    }
+                    for item in imp_part.trim_matches(|c| c == '(' || c == ')').split(',') {
+                        let name = item.split(" as ").next().unwrap_or(item).trim();
+                        if name.is_empty() || !name.bytes().all(is_ident_char) {
+                            continue;
+                        }
+                        let mut combined = tail_parts.clone();
+                        combined.push(name);
+                        if let Some(hit) = resolve_python_module(base, &combined, repo_files) {
+                            record_import_edge(&mut edges, src_file, hit, in_type_checking);
                         }
                     }
                 }
@@ -723,40 +981,447 @@ fn extract_python_imports(
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && s.bytes().all(is_ident_char))
                     .collect();
+                if parts.is_empty() || is_python_stdlib_module(parts[0]) {
+                    continue;
+                }
                 for base in [String::new(), cur_dir.clone(), "src".to_string()] {
                     if let Some(hit) = resolve_python_module(&base, &parts, repo_files) {
-                        if hit != src_file {
-                            targets.insert(hit);
+                        record_import_edge(&mut edges, src_file, hit, in_type_checking);
+                    }
+                }
+            }
+        }
+
+        // Dynamic literal imports: `importlib.import_module("...")` / `__import__("...")`.
+        for (mod_lit, pkg_lit) in extract_python_dynamic_import_specs(line) {
+            for hit in resolve_python_dynamic_spec(
+                src_file,
+                &cur_dir,
+                &mod_lit,
+                pkg_lit.as_deref(),
+                repo_files,
+            ) {
+                record_import_edge(&mut edges, src_file, hit, in_type_checking);
+            }
+        }
+    }
+
+    edges
+        .into_iter()
+        .map(|(target, type_only)| ImportEdge { target, type_only })
+        .collect()
+}
+
+/// Strip `//` and `/* ... */` comments from a JS/TS/Go line while tracking block-comment state
+/// and respecting quoted string literals (strictly iterative).
+fn strip_c_style_comments_stateful(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+fn resolve_tsjs_specifier(
+    cur_dir: &str,
+    spec: &str,
+    repo_files: &BTreeSet<String>,
+) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate_base = if trimmed.starts_with("./") || trimmed.starts_with("../") {
+        join_rel(cur_dir, trimmed)
+    } else if trimmed.starts_with("src/") {
+        normalize_rel_path(trimmed)
+    } else {
+        return None;
+    };
+    if repo_files.contains(&candidate_base) {
+        return Some(candidate_base);
+    }
+    // NodeNext / ESM TypeScript convention: `./foo.js` -> `./foo.ts` / `./foo.tsx`
+    let stem_base = candidate_base
+        .strip_suffix(".js")
+        .or_else(|| candidate_base.strip_suffix(".jsx"))
+        .or_else(|| candidate_base.strip_suffix(".mjs"))
+        .or_else(|| candidate_base.strip_suffix(".cjs"))
+        .unwrap_or(&candidate_base);
+    for ext in [
+        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+    ] {
+        let cand = format!("{stem_base}{ext}");
+        if repo_files.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    for idx in [
+        "/index.ts",
+        "/index.tsx",
+        "/index.mts",
+        "/index.js",
+        "/index.jsx",
+    ] {
+        let cand = format!("{stem_base}{idx}");
+        if repo_files.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Check if an `import { type A, type B } from ...` clause consists exclusively of inline `type` specifiers.
+fn is_all_inline_type_specifiers(clause_before_from: &str) -> bool {
+    let trimmed = clause_before_from.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut count = 0usize;
+    for part in inner.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        count += 1;
+        if !p.starts_with("type ") && !p.starts_with("type\t") {
+            return false;
+        }
+    }
+    count > 0
+}
+
+fn extract_tsjs_imports(
+    src_file: &str,
+    content: &str,
+    repo_files: &BTreeSet<String>,
+) -> Vec<ImportEdge> {
+    let mut edges: BTreeMap<String, bool> = BTreeMap::new();
+    let cur_dir = parent_dir(src_file);
+    let mut in_bc = false;
+
+    for raw in content.lines() {
+        let clean = strip_c_style_comments_stateful(raw, &mut in_bc);
+        let line = clean.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // 1. Static ES `import` / `export ... from` statements.
+        if let Some(after_imp) = line.strip_prefix("import") {
+            let next_ch = after_imp.chars().next();
+            if next_ch.map(|c| c.is_whitespace() || c == '{' || c == '*' || c == '"' || c == '\'').unwrap_or(false) {
+                let rest = after_imp.trim_start();
+                if let Some((spec, _)) = parse_leading_quoted_literal(rest) {
+                    if let Some(hit) = resolve_tsjs_specifier(&cur_dir, &spec, repo_files) {
+                        record_import_edge(&mut edges, src_file, hit, false);
+                    }
+                } else if let Some((clause, after_from)) = rest.rsplit_once("from") {
+                    if let Some((spec, _)) = parse_leading_quoted_literal(after_from) {
+                        let clause_t = clause.trim();
+                        let type_only = clause_t.starts_with("type ")
+                            || clause_t.starts_with("type{")
+                            || clause_t.starts_with("type*")
+                            || is_all_inline_type_specifiers(clause_t);
+                        if let Some(hit) = resolve_tsjs_specifier(&cur_dir, &spec, repo_files) {
+                            record_import_edge(&mut edges, src_file, hit, type_only);
+                        }
+                    }
+                }
+            }
+        } else if let Some(after_exp) = line.strip_prefix("export") {
+            if after_exp.chars().next().map(|c| c.is_whitespace() || c == '{' || c == '*').unwrap_or(false) {
+                let rest = after_exp.trim_start();
+                if let Some((clause, after_from)) = rest.rsplit_once("from") {
+                    if let Some((spec, _)) = parse_leading_quoted_literal(after_from) {
+                        let clause_t = clause.trim();
+                        let type_only = clause_t.starts_with("type ")
+                            || clause_t.starts_with("type{")
+                            || clause_t.starts_with("type*")
+                            || is_all_inline_type_specifiers(clause_t);
+                        if let Some(hit) = resolve_tsjs_specifier(&cur_dir, &spec, repo_files) {
+                            record_import_edge(&mut edges, src_file, hit, type_only);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Runtime `require("...")` and dynamic `import("...")` expressions anywhere on the line.
+        let bytes = line.as_bytes();
+        for pat in ["require(", "import("] {
+            let mut pos = 0usize;
+            while pos < line.len() {
+                let Some(rel) = line[pos..].find(pat) else {
+                    break;
+                };
+                let idx = pos + rel;
+                pos = idx + pat.len();
+                if idx > 0 {
+                    let prev = bytes[idx - 1];
+                    if is_ident_char(prev) || prev == b'.' {
+                        continue;
+                    }
+                }
+                if let Some((spec, _)) = parse_leading_quoted_literal(&line[idx + pat.len()..]) {
+                    if let Some(hit) = resolve_tsjs_specifier(&cur_dir, &spec, repo_files) {
+                        record_import_edge(&mut edges, src_file, hit, false);
+                    }
+                }
+            }
+        }
+    }
+
+    edges
+        .into_iter()
+        .map(|(target, type_only)| ImportEdge { target, type_only })
+        .collect()
+}
+
+fn resolve_go_import_dir(
+    cur_dir: &str,
+    imp_path: &str,
+    go_files_by_dir: &BTreeMap<String, Vec<String>>,
+) -> Option<String> {
+    let trimmed = imp_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("./") || trimmed.starts_with("../") {
+        let dir = join_rel(cur_dir, trimmed);
+        if go_files_by_dir.contains_key(&dir) {
+            return Some(dir);
+        }
+        return None;
+    }
+    // Only consider module-qualified import paths (domain dot in first segment) or multi-segment
+    // local packages to avoid matching Go stdlib (`fmt`, `net/http`, `os`, `sync`).
+    let first_seg = trimmed.split('/').next().unwrap_or("");
+    let has_domain_dot = first_seg.contains('.');
+    if !has_domain_dot {
+        // Direct match only if the full path itself is a local repo directory with `.go` files.
+        if go_files_by_dir.contains_key(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    for start in 1..segs.len() {
+        let suffix = segs[start..].join("/");
+        if go_files_by_dir.contains_key(&suffix) {
+            return Some(suffix);
+        }
+    }
+    None
+}
+
+fn extract_go_imports(
+    src_file: &str,
+    content: &str,
+    repo_files: &BTreeSet<String>,
+) -> Vec<ImportEdge> {
+    let mut go_files_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in repo_files {
+        let lower = f.to_ascii_lowercase();
+        if lower.ends_with(".go") && !lower.ends_with("_test.go") {
+            go_files_by_dir
+                .entry(parent_dir(f))
+                .or_default()
+                .push(f.clone());
+        }
+    }
+    if go_files_by_dir.is_empty() {
+        return Vec::new();
+    }
+
+    let cur_dir = parent_dir(src_file);
+    let mut edges: BTreeMap<String, bool> = BTreeMap::new();
+    let mut in_bc = false;
+    let mut in_import_block = false;
+
+    for raw in content.lines() {
+        let clean = strip_c_style_comments_stateful(raw, &mut in_bc);
+        let line = clean.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_import_block {
+            if line.starts_with(')') {
+                in_import_block = false;
+                continue;
+            }
+            if let Some(q_idx) = line.find('"') {
+                if let Some((imp_path, _)) = parse_leading_quoted_literal(&line[q_idx..]) {
+                    if let Some(dir) = resolve_go_import_dir(&cur_dir, &imp_path, &go_files_by_dir) {
+                        if dir != cur_dir {
+                            if let Some(targets) = go_files_by_dir.get(&dir) {
+                                for t in targets {
+                                    record_import_edge(&mut edges, src_file, t.clone(), false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if line.contains(')') {
+                in_import_block = false;
+            }
+            continue;
+        }
+        if let Some(after) = line.strip_prefix("import") {
+            let next_ok = after
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace() || c == '(' || c == '"')
+                .unwrap_or(false);
+            if !next_ok {
+                continue;
+            }
+            let rest = after.trim();
+            if rest.starts_with('(') {
+                if let Some(q_idx) = rest.find('"') {
+                    if let Some((imp_path, _)) = parse_leading_quoted_literal(&rest[q_idx..]) {
+                        if let Some(dir) = resolve_go_import_dir(&cur_dir, &imp_path, &go_files_by_dir) {
+                            if dir != cur_dir {
+                                if let Some(targets) = go_files_by_dir.get(&dir) {
+                                    for t in targets {
+                                        record_import_edge(&mut edges, src_file, t.clone(), false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !rest.contains(')') {
+                    in_import_block = true;
+                }
+            } else if let Some(q_idx) = rest.find('"') {
+                if let Some((imp_path, _)) = parse_leading_quoted_literal(&rest[q_idx..]) {
+                    if let Some(dir) = resolve_go_import_dir(&cur_dir, &imp_path, &go_files_by_dir) {
+                        if dir != cur_dir {
+                            if let Some(targets) = go_files_by_dir.get(&dir) {
+                                for t in targets {
+                                    record_import_edge(&mut edges, src_file, t.clone(), false);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
-    targets
+
+    edges
+        .into_iter()
+        .map(|(target, type_only)| ImportEdge { target, type_only })
+        .collect()
 }
 
-/// Extract pure local intra-repository import edges (`src_file -> {imported_repo_files}`)
-/// across Rust (`.rs`) and Python (`.py`) files. Zero I/O, zero recursion.
-pub fn extract_local_imports_pure(
+/// Extract typed local intra-repository import edges for a single source file.
+/// Supports Rust (`.rs`), Python (`.py`, incl. stdlib filtering + `importlib.import_module`/`__import__` + `TYPE_CHECKING`),
+/// TypeScript/JavaScript (`.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.jsx`/`.mjs`/`.cjs`, incl. `import type`/`export type` vs runtime),
+/// and Go (`.go`). Zero I/O, zero recursion.
+pub fn extract_file_import_edges_pure(
+    src_file: &str,
+    content: &str,
+    repo_source_files: &BTreeSet<String>,
+) -> Vec<ImportEdge> {
+    let lower = src_file.to_ascii_lowercase();
+    if lower.ends_with(".rs") {
+        extract_rust_imports(src_file, content, repo_source_files)
+            .into_iter()
+            .map(|target| ImportEdge {
+                target,
+                type_only: false,
+            })
+            .collect()
+    } else if lower.ends_with(".py") {
+        extract_python_imports(src_file, content, repo_source_files)
+    } else if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+    {
+        extract_tsjs_imports(src_file, content, repo_source_files)
+    } else if lower.ends_with(".go") {
+        extract_go_imports(src_file, content, repo_source_files)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Extract typed pure local intra-repository import edges (`src_file -> Vec<ImportEdge>`)
+/// across Rust, Python, TypeScript/JavaScript, and Go files. Zero I/O, zero recursion.
+pub fn extract_local_import_edges_pure(
     repo_source_files: &BTreeSet<String>,
     file_contents: &BTreeMap<String, String>,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+) -> BTreeMap<String, Vec<ImportEdge>> {
+    let mut graph: BTreeMap<String, Vec<ImportEdge>> = BTreeMap::new();
     for (path, content) in file_contents {
-        let lower = path.to_ascii_lowercase();
-        let deps = if lower.ends_with(".rs") {
-            extract_rust_imports(path, content, repo_source_files)
-        } else if lower.ends_with(".py") {
-            extract_python_imports(path, content, repo_source_files)
-        } else {
-            BTreeSet::new()
-        };
+        let deps = extract_file_import_edges_pure(path, content, repo_source_files);
         if !deps.is_empty() {
             graph.insert(path.clone(), deps);
         }
     }
     graph
+}
+
+/// Extract pure local intra-repository import edges (`src_file -> {imported_repo_files}`)
+/// across Rust, Python, TypeScript/JavaScript, and Go files. Zero I/O, zero recursion.
+pub fn extract_local_imports_pure(
+    repo_source_files: &BTreeSet<String>,
+    file_contents: &BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    extract_local_import_edges_pure(repo_source_files, file_contents)
+        .into_iter()
+        .map(|(src, edges)| (src, edges.into_iter().map(|e| e.target).collect()))
+        .collect()
 }
 
 /// Iterative glob/prefix matcher for `forbids` rules (`*` matches within one segment,
@@ -850,22 +1515,118 @@ pub fn vet_program_pure(
     )
 }
 
-/// Full Phase 5 `#15` zero-I/O, zero-recursion repository contract vetting including:
-/// - Uncovered files ranked by Git churn
-/// - Transitive local import closure (Rust + Python) exposing unscoped imported dependencies
-/// - Git cochange blindspot ranking (uncovered files co-changed with covered files)
-/// - Architectural `forbids` boundary rule enforcement
+fn common_dir_prefix_depth(a: &str, b: &str) -> usize {
+    let da = parent_dir(a);
+    let db = parent_dir(b);
+    if da.is_empty() || db.is_empty() {
+        return 0;
+    }
+    let sa: Vec<&str> = da.split('/').collect();
+    let sb: Vec<&str> = db.split('/').collect();
+    let mut depth = 0usize;
+    for (x, y) in sa.iter().zip(sb.iter()) {
+        if x == y {
+            depth += 1;
+        } else {
+            break;
+        }
+    }
+    depth
+}
+
+fn suggest_subject_for_uncovered(
+    uncovered_path: &str,
+    subjects_by_file: &BTreeMap<String, BTreeSet<String>>,
+    import_graph: &BTreeMap<String, Vec<ImportEdge>>,
+    reverse_imports: &BTreeMap<String, Vec<String>>,
+    subject_dirs: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    // 1. Prefer an active subject whose files directly import or are imported by `uncovered_path`.
+    let mut neighbor_votes: BTreeMap<&str, usize> = BTreeMap::new();
+    if let Some(out_edges) = import_graph.get(uncovered_path) {
+        for e in out_edges {
+            if let Some(subjs) = subjects_by_file.get(&e.target) {
+                for sid in subjs {
+                    *neighbor_votes.entry(sid.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    if let Some(in_srcs) = reverse_imports.get(uncovered_path) {
+        for src in in_srcs {
+            if let Some(subjs) = subjects_by_file.get(src) {
+                for sid in subjs {
+                    *neighbor_votes.entry(sid.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    if let Some((best_sid, _)) = neighbor_votes
+        .into_iter()
+        .max_by(|(sa, ca), (sb, cb)| ca.cmp(cb).then_with(|| sb.cmp(sa)))
+    {
+        return Some(best_sid.to_string());
+    }
+
+    // 2. Fallback: active subject with deepest shared directory prefix.
+    let mut best: Option<(usize, &str)> = None;
+    for (sid, dirs) in subject_dirs {
+        let mut max_d = 0usize;
+        for sample_file in dirs {
+            let d = common_dir_prefix_depth(uncovered_path, sample_file);
+            if d > max_d {
+                max_d = d;
+            }
+        }
+        if max_d > 0 {
+            match best {
+                None => best = Some((max_d, sid.as_str())),
+                Some((bd, bsid)) => {
+                    if max_d > bd || (max_d == bd && sid.as_str() < bsid) {
+                        best = Some((max_d, sid.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, sid)| sid.to_string())
+}
+
+/// Full Phase 5/8 zero-I/O, zero-recursion repository contract vetting using a precomputed
+/// (or freshly extracted) typed local import graph (`src_file -> Vec<ImportEdge>`).
+///
+/// Enables warm cache reuse on the host side while preserving byte-identical parity with
+/// `--no-cache` and keeping `praxis-kernel` 100% I/O-free.
 #[allow(clippy::too_many_arguments)]
-pub fn vet_program_deep_pure(
+pub fn vet_program_deep_with_graph(
     prog: &Program,
     hist: &ResolvedHistory,
     repo_source_files: &BTreeSet<String>,
     scope_files_by_subject: &BTreeMap<String, BTreeSet<String>>,
     git_churn_counts: &BTreeMap<String, usize>,
     obs_log: Option<&[ObservationRecord]>,
-    file_contents: &BTreeMap<String, String>,
+    import_graph: &BTreeMap<String, Vec<ImportEdge>>,
     cochange_commits: &[BTreeSet<String>],
+    raw_px_sources: &BTreeMap<String, String>,
+    step_limit: Option<usize>,
 ) -> VetReport {
+    let mut budget = step_limit.map(crate::ir::StepBudget::new);
+    let mut step_budget_exceeded = false;
+    let estimated_steps = prog
+        .subjects
+        .len()
+        .saturating_add(prog.relations.len())
+        .saturating_add(prog.claims.len())
+        .saturating_add(repo_source_files.len())
+        .saturating_add(import_graph.len())
+        .saturating_add(cochange_commits.len())
+        .saturating_add(raw_px_sources.len());
+    if let Some(b) = budget.as_mut() {
+        if b.tick(estimated_steps).is_err() {
+            step_budget_exceeded = true;
+        }
+    }
+
     let active_claims: Vec<_> = prog
         .claims
         .iter()
@@ -889,9 +1650,11 @@ pub fn vet_program_deep_pure(
         .collect();
     orphan_subjects.sort();
 
-    // 2. Covered source file set (union of resolved scopes across active referenced subjects)
-    //    + empty scope detection + duplicate `(run, scope_files)` subject grouping.
+    // 2. Covered source file set (union of resolved scopes across active referenced subjects),
+    //    per-file active subject ownership map, empty scope detection, and duplicate grouping.
     let mut covered_set: BTreeSet<String> = BTreeSet::new();
+    let mut subjects_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut subject_sample_dirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut empty_scope_subjects: Vec<String> = Vec::new();
     let mut by_sig: BTreeMap<(String, Vec<String>), Vec<String>> = BTreeMap::new();
 
@@ -902,8 +1665,18 @@ pub fn vet_program_deep_pure(
         }
         if referenced_subjects.contains(s.id.as_str()) {
             if let Some(fset) = files {
+                let dir_rep = subject_sample_dirs.entry(s.id.clone()).or_default();
+                let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
                 for f in fset {
                     covered_set.insert(f.clone());
+                    subjects_by_file
+                        .entry(f.clone())
+                        .or_default()
+                        .insert(s.id.clone());
+                    let d = parent_dir(f);
+                    if seen_dirs.insert(d) {
+                        dir_rep.insert(f.clone());
+                    }
                 }
             }
         }
@@ -932,15 +1705,51 @@ pub fn vet_program_deep_pure(
         }
     }
 
-    // 3. Uncovered source blind spots ranked descending by Git churn, then ascending by path.
+    // Build reverse import adjacency once for ownership hints & compute module cohesion.
+    let mut reverse_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut intra_import_edges = 0usize;
+    let mut cross_import_edges = 0usize;
+    for (src, edges) in import_graph {
+        let src_subjs = subjects_by_file.get(src);
+        for edge in edges {
+            reverse_imports
+                .entry(edge.target.clone())
+                .or_default()
+                .push(src.clone());
+            if let (Some(ss), Some(ds)) = (src_subjs, subjects_by_file.get(&edge.target)) {
+                if ss.is_disjoint(ds) {
+                    cross_import_edges = cross_import_edges.saturating_add(1);
+                } else {
+                    intra_import_edges = intra_import_edges.saturating_add(1);
+                }
+            }
+        }
+    }
+    let total_covered_edges = intra_import_edges.saturating_add(cross_import_edges);
+    let cohesion_pct = if total_covered_edges == 0 {
+        100
+    } else {
+        intra_import_edges.saturating_mul(100) / total_covered_edges
+    };
+
+    // 3. Uncovered source blind spots ranked descending by Git churn, then ascending by path,
+    //    enriched with deterministic ownership hints (`suggested_subject`).
     let mut uncovered_files: Vec<UncoveredFile> = Vec::new();
     let mut covered_source_files = 0usize;
     for path in repo_source_files {
         if !covered_set.contains(path) {
             let churn = git_churn_counts.get(path).copied().unwrap_or(0);
+            let suggested_subject = suggest_subject_for_uncovered(
+                path,
+                &subjects_by_file,
+                import_graph,
+                &reverse_imports,
+                &subject_sample_dirs,
+            );
             uncovered_files.push(UncoveredFile {
                 path: path.clone(),
                 churn,
+                suggested_subject,
             });
         } else {
             covered_source_files += 1;
@@ -993,8 +1802,7 @@ pub fn vet_program_deep_pure(
     }
     dormant_relations.sort();
 
-    // 5. Local import graph extraction + iterative BFS unscoped transitive import closure.
-    let import_graph = extract_local_imports_pure(repo_source_files, file_contents);
+    // 5. Iterative BFS unscoped transitive import closure over `import_graph`.
     let mut depth_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut parents_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
@@ -1003,8 +1811,9 @@ pub fn vet_program_deep_pure(
         queue.push_back((cov.clone(), 0));
     }
     while let Some((node, d)) = queue.pop_front() {
-        if let Some(deps) = import_graph.get(&node) {
-            for dep in deps {
+        if let Some(edges) = import_graph.get(&node) {
+            for edge in edges {
+                let dep = &edge.target;
                 let next_d = d.saturating_add(1);
                 if !covered_set.contains(dep) {
                     parents_map
@@ -1088,15 +1897,20 @@ pub fn vet_program_deep_pure(
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    // 7. Architectural `forbids` boundary rule enforcement across all local import edges.
+    // 7. Architectural `forbids` boundary rule enforcement across all local import edges
+    //    (respecting per-rule `allow_type_imports` for TS `import type` / Python `TYPE_CHECKING`).
     let mut forbid_violations: Vec<ForbidViolation> = Vec::new();
     for rule in &prog.forbids {
-        for (src, deps) in &import_graph {
+        for (src, edges) in import_graph {
             let matches_from = rule.from.iter().any(|p| path_matches_rule_pattern(src, p));
             if !matches_from {
                 continue;
             }
-            for dst in deps {
+            for edge in edges {
+                if edge.type_only && rule.allow_type_imports {
+                    continue;
+                }
+                let dst = &edge.target;
                 let matches_to = rule.to.iter().any(|p| path_matches_rule_pattern(dst, p));
                 if matches_to {
                     forbid_violations.push(ForbidViolation {
@@ -1117,12 +1931,15 @@ pub fn vet_program_deep_pure(
             .then_with(|| a.to_file.cmp(&b.to_file))
     });
 
-    let deception_findings = audit_program_deception_pure(prog, hist, &BTreeMap::new());
+    let deception_findings = audit_program_deception_pure(prog, hist, raw_px_sources);
 
     VetReport {
         total_source_files,
         covered_source_files,
         scope_coverage_pct,
+        intra_import_edges,
+        cross_import_edges,
+        cohesion_pct,
         uncovered_files,
         orphan_subjects,
         empty_scope_subjects,
@@ -1132,15 +1949,38 @@ pub fn vet_program_deep_pure(
         cochange_blindspots,
         forbid_violations,
         deception_findings,
-        step_budget_exceeded: false,
+        step_budget_exceeded,
     }
 }
 
+/// Full Phase 5/8 zero-I/O, zero-recursion repository contract vetting from in-memory file contents.
+#[allow(clippy::too_many_arguments)]
+pub fn vet_program_deep_pure(
+    prog: &Program,
+    hist: &ResolvedHistory,
+    repo_source_files: &BTreeSet<String>,
+    scope_files_by_subject: &BTreeMap<String, BTreeSet<String>>,
+    git_churn_counts: &BTreeMap<String, usize>,
+    obs_log: Option<&[ObservationRecord]>,
+    file_contents: &BTreeMap<String, String>,
+    cochange_commits: &[BTreeSet<String>],
+) -> VetReport {
+    let import_graph = extract_local_import_edges_pure(repo_source_files, file_contents);
+    vet_program_deep_with_graph(
+        prog,
+        hist,
+        repo_source_files,
+        scope_files_by_subject,
+        git_churn_counts,
+        obs_log,
+        &import_graph,
+        cochange_commits,
+        &BTreeMap::new(),
+        None,
+    )
+}
+
 /// Budgeted + raw-source-aware variant of `vet_program_deep_pure` (Stage A/C).
-///
-/// Scans `raw_px_sources` for invisible Unicode/BiDi/homoglyph/Tab-comment disguises
-/// (`E_CONTRACT_DECEPTION_UNICODE`) in addition to parsed AST text, and enforces an
-/// optional deterministic `StepBudget` (`E_STEP_LIMIT_EXCEEDED`).
 #[allow(clippy::too_many_arguments)]
 pub fn vet_program_deep_budgeted(
     prog: &Program,
@@ -1154,46 +1994,32 @@ pub fn vet_program_deep_budgeted(
     raw_px_sources: &BTreeMap<String, String>,
     step_limit: Option<usize>,
 ) -> VetReport {
-    let mut budget = step_limit.map(crate::ir::StepBudget::new);
-    let mut step_budget_exceeded = false;
-    let estimated_steps = prog
-        .subjects
-        .len()
-        .saturating_add(prog.relations.len())
-        .saturating_add(prog.claims.len())
-        .saturating_add(repo_source_files.len())
-        .saturating_add(file_contents.len())
-        .saturating_add(cochange_commits.len())
-        .saturating_add(raw_px_sources.len());
-    if let Some(b) = budget.as_mut() {
-        if b.tick(estimated_steps).is_err() {
-            step_budget_exceeded = true;
-        }
-    }
-
-    let mut report = vet_program_deep_pure(
+    let import_graph = extract_local_import_edges_pure(repo_source_files, file_contents);
+    vet_program_deep_with_graph(
         prog,
         hist,
         repo_source_files,
         scope_files_by_subject,
         git_churn_counts,
         obs_log,
-        file_contents,
+        &import_graph,
         cochange_commits,
-    );
-    report.deception_findings = audit_program_deception_pure(prog, hist, raw_px_sources);
-    report.step_budget_exceeded = step_budget_exceeded;
-    report
+        raw_px_sources,
+        step_limit,
+    )
 }
 
-/// Human-readable summary of a `VetReport`.
+/// Human-readable findings-first summary of a `VetReport`.
 pub fn vet_to_text(r: &VetReport, max_uncovered: usize) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "PRAXIS VET — scope coverage: {}/{} ({}%) | uncovered: {} | unscoped_imports: {} | cochange_blindspots: {} | forbid_violations: {} | deception: {} | orphans: {} | empty_scopes: {} | duplicates: {} | dormant_relations: {}{}\n",
+        "PRAXIS VET — scope coverage: {}/{} ({}%) | cohesion: {}% ({}/{}) | uncovered: {} | unscoped_imports: {} | cochange_blindspots: {} | forbid_violations: {} | deception: {} | orphans: {} | empty_scopes: {} | duplicates: {} | dormant_relations: {}{}\n",
         r.covered_source_files,
         r.total_source_files,
         r.scope_coverage_pct,
+        r.cohesion_pct,
+        r.intra_import_edges,
+        r.intra_import_edges.saturating_add(r.cross_import_edges),
         r.uncovered_files.len(),
         r.unscoped_imports.len(),
         r.cochange_blindspots.len(),
@@ -1265,7 +2091,14 @@ pub fn vet_to_text(r: &VetReport, max_uncovered: usize) -> String {
             max_uncovered.min(r.uncovered_files.len())
         };
         for uf in &r.uncovered_files[..limit] {
-            out.push_str(&format!("  - {} (churn={})\n", uf.path, uf.churn));
+            if let Some(hint) = &uf.suggested_subject {
+                out.push_str(&format!(
+                    "  - {} (churn={}, suggest_subject={})\n",
+                    uf.path, uf.churn, hint
+                ));
+            } else {
+                out.push_str(&format!("  - {} (churn={})\n", uf.path, uf.churn));
+            }
         }
         if r.uncovered_files.len() > limit {
             out.push_str(&format!(
@@ -1312,10 +2145,15 @@ pub fn vet_to_json(r: &VetReport) -> String {
         .uncovered_files
         .iter()
         .map(|u| {
+            let hint_json = match &u.suggested_subject {
+                Some(h) => format!("\"{}\"", escape_str(h)),
+                None => "null".to_string(),
+            };
             format!(
-                "{{\"path\":\"{}\",\"churn\":{}}}",
+                "{{\"path\":\"{}\",\"churn\":{},\"suggested_subject\":{}}}",
                 escape_str(&u.path),
-                u.churn
+                u.churn,
+                hint_json
             )
         })
         .collect();
@@ -1421,10 +2259,13 @@ pub fn vet_to_json(r: &VetReport) -> String {
         .map(|s| format!("\"{}\"", escape_str(s)))
         .collect();
     format!(
-        "{{\"total_source_files\":{},\"covered_source_files\":{},\"scope_coverage_pct\":{},\"has_blindspots\":{},\"step_budget_exceeded\":{},\"uncovered_files\":[{}],\"unscoped_imports\":[{}],\"cochange_blindspots\":[{}],\"forbid_violations\":[{}],\"deception_findings\":[{}],\"orphan_subjects\":[{}],\"empty_scope_subjects\":[{}],\"duplicate_subjects\":[{}],\"dormant_relations\":[{}]}}",
+        "{{\"total_source_files\":{},\"covered_source_files\":{},\"scope_coverage_pct\":{},\"intra_import_edges\":{},\"cross_import_edges\":{},\"cohesion_pct\":{},\"has_blindspots\":{},\"step_budget_exceeded\":{},\"uncovered_files\":[{}],\"unscoped_imports\":[{}],\"cochange_blindspots\":[{}],\"forbid_violations\":[{}],\"deception_findings\":[{}],\"orphan_subjects\":[{}],\"empty_scope_subjects\":[{}],\"duplicate_subjects\":[{}],\"dormant_relations\":[{}]}}",
         r.total_source_files,
         r.covered_source_files,
         r.scope_coverage_pct,
+        r.intra_import_edges,
+        r.cross_import_edges,
+        r.cohesion_pct,
         r.has_blindspots(),
         r.step_budget_exceeded,
         unc.join(","),

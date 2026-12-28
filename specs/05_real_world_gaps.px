@@ -37,6 +37,14 @@ relation r_phase7_ael_ablation "二十四项跨范式消融与两千文件扩展
     source="docs/experiments/phase7-ael-ablation/PHASE7_ABLATION_REPORT.md"
 }
 
+relation r_phase8_hardening_perf "跨平台换行规范化、四门语言动态依赖与类型边防绕过、调用方兼容分级、变更影响定位及大仓库索引提速均经受控实证" {
+    under=g_real_world,
+    cancel="不同系统换行触发误报、动态加载或类型导入绕过隔离、可选参数被误判为破坏变更，或大仓库与慢磁盘巡检缺乏实证提速",
+    depends=[r_phase7_ael_ablation],
+    source="docs/experiments/phase8-hardening-perf/PHASE8_HARDENING_PERF_REPORT.md",
+    rejected_alternatives=["仅靠放宽文本比对而不保护二进制字节会导致静默漏检", "在独立复核内核中读取本地缓存会引入缓存投毒信任边界"]
+}
+
 # 唯一尚未关闭的真实缺口：诚实留白，绝不伪绿
 relation r_first_glance_blind "未参与开发的独立委托人仅看交还内容时，虚假把握率显著低于干活方汇报与纯文字摘要" {
     under=g_real_world,
@@ -46,8 +54,8 @@ relation r_first_glance_blind "未参与开发的独立委托人仅看交还内�
 
 subject s_phase3_ablation_verified {
     kind=cases,
-    scope=["docs/experiments/pr-01/replay.sh", "docs/experiments/use-02/replay.rs", "docs/experiments/phase3-ablation/run_ablation.py", "docs/experiments/phase3-ablation/data/ablation_summary.csv", "docs/experiments/phase3-ablation/data/mutation_engine_ablation.csv", "docs/experiments/phase3-ablation/data/parallel_scaling.csv", "docs/experiments/phase3-ablation/ABLATION_REPORT.md"],
-    run="sh -n docs/experiments/pr-01/replay.sh && test -s docs/experiments/use-02/replay.rs && python3 -c \"import csv; s={r['config_id']:r for r in csv.DictReader(open('docs/experiments/phase3-ablation/data/ablation_summary.csv'))}; assert int(s['C2']['TP'])==28 and int(s['C2']['FP'])==0 and all(int(s[f'C{i}']['delta_catch_vs_C2'])>=2 for i in range(3,10)) and all(int(r['oracle_disagreements'])==0 for r in s.values()); p=list(csv.DictReader(open('docs/experiments/phase3-ablation/data/parallel_scaling.csv'))); assert len(p)==6 and all(int(r['schedule_oracle_identical'])==1 for r in p)\"",
+    scope=["docs/experiments/pr-01/replay.sh", "docs/experiments/use-02/replay.rs", "docs/experiments/use-02/materials.cjs", "docs/experiments/phase3-ablation/run_ablation.py", "docs/experiments/phase3-ablation/data/ablation_summary.csv", "docs/experiments/phase3-ablation/data/mutation_engine_ablation.csv", "docs/experiments/phase3-ablation/data/parallel_scaling.csv", "docs/experiments/phase3-ablation/ABLATION_REPORT.md"],
+    run="sh -n docs/experiments/pr-01/replay.sh && test -s docs/experiments/use-02/replay.rs && test -s docs/experiments/use-02/materials.cjs && python3 -c \"import csv; s={r['config_id']:r for r in csv.DictReader(open('docs/experiments/phase3-ablation/data/ablation_summary.csv'))}; assert int(s['C2']['TP'])==28 and int(s['C2']['FP'])==0 and all(int(s[f'C{i}']['delta_catch_vs_C2'])>=2 for i in range(3,10)) and all(int(r['oracle_disagreements'])==0 for r in s.values()); p=list(csv.DictReader(open('docs/experiments/phase3-ablation/data/parallel_scaling.csv'))); assert len(p)==6 and all(int(r['schedule_oracle_identical'])==1 for r in p)\"",
     probe_fail="python3 -c \"import csv, sys; s={r['config_id']:r for r in csv.DictReader(open('docs/experiments/phase3-ablation/data/ablation_summary.csv'))}; sys.exit(0 if int(s['C0']['TP'])==28 else 1)\""
 }
 
@@ -79,13 +87,20 @@ subject s_phase7_ael_ablation {
     probe_fail="python3 -c \"import csv, sys; s={r['config_id']:r for r in csv.DictReader(open('docs/experiments/phase7-ael-ablation/data/e1_paradigm_ablation_summary.csv'))}; sys.exit(0 if int(s['P4_ael_static_only']['tp'])==16 else 1)\""
 }
 
+subject s_phase8_hardening_perf {
+    kind=cases,
+    scope=["tests/phase8_hardening_and_perf.rs", "docs/experiments/phase8-hardening-perf/run_phase8_benchmark.py", "docs/experiments/phase8-hardening-perf/PHASE8_HARDENING_PERF_REPORT.md", "docs/experiments/phase8-hardening-perf/data/p8_e1_antibypass_matrix.csv", "docs/experiments/phase8-hardening-perf/data/p8_e2_large_repo_scaling.csv", "docs/experiments/phase8-hardening-perf/data/p8_e3_fuse_self_repo_before_after.csv"],
+    run="cargo test --offline --test phase8_hardening_and_perf && python3 -c \"import csv; e1=list(csv.DictReader(open('docs/experiments/phase8-hardening-perf/data/p8_e1_antibypass_matrix.csv'))); assert len(e1)==12 and all(int(r['passed'])==1 and int(r['oracle_disagreement'])==0 for r in e1); e2=list(csv.DictReader(open('docs/experiments/phase8-hardening-perf/data/p8_e2_large_repo_scaling.csv'))); assert len(e2)==11 and all(int(r['byte_parity'])==1 and int(r['edit_invalidation_parity'])==1 for r in e2); e3={r['metric']:r for r in csv.DictReader(open('docs/experiments/phase8-hardening-perf/data/p8_e3_fuse_self_repo_before_after.csv'))}; assert int(e3['self_repo_vet_byte_parity']['p8_value'])==1 and float(e3['self_repo_vet_warm_ms']['speedup_vs_p7_x'])>=5.0 and int(e3['external_crates']['p8_value'])==0\"",
+    probe_fail="python3 -c \"import csv, sys; e1=list(csv.DictReader(open('docs/experiments/phase8-hardening-perf/data/p8_e1_antibypass_matrix.csv'))); sys.exit(0 if any(int(r['passed'])==0 for r in e1) else 1)\""
+}
+
 claim c_phase3_ablation_verified for r_phase3_ablation_verified {
     modality=cases,
     subject=s_phase3_ablation_verified,
     outcome=green,
-    obs_hash="d70ede3dcbf9",
-    seen_red="d285f6a5566c",
-    rev="0.5.0-hardened-p5c"
+    obs_hash="e8ace9b51e9e",
+    seen_red="5b0b60ebcfa3",
+    rev="0.5.0-hardened-p8"
 }
 
 claim c_phase4_benchmarks_verified for r_phase4_benchmarks_verified {
@@ -122,6 +137,15 @@ claim c_phase7_ael_ablation for r_phase7_ael_ablation {
     rev="working-tree",
     obs_hash="58e1c30855fe",
     seen_red="e93de4e2a7bf"
+}
+
+claim c_phase8_hardening_perf for r_phase8_hardening_perf {
+    modality=cases,
+    subject=s_phase8_hardening_perf,
+    outcome=green,
+    rev="0.5.0-hardened-p8",
+    obs_hash="71647dc58865",
+    seen_red="3e497a6549c4"
 }
 
 claim c_gap_blind_eval for r_first_glance_blind {

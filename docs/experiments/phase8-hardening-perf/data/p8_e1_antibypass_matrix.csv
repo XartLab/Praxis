@@ -1,0 +1,13 @@
+case_id,category,pre_p8_outcome,p8_expected,p8_observed,passed,oracle_disagreement
+B01_crlf_text_no_false_stale,cross_platform_hash,false_stale_fail,pass_no_stale,"praxis_rc=0,core_rc=0",1,0
+B02_binary_crlf_preserved,cross_platform_hash,pass_detected,stale_detected,"praxis_rc=1,core_rc=1",1,0
+B03_py_stdlib_no_false_import,python_import_precision,false_unscoped_matching_other_json_py,unscoped_imports=0,unscoped_imports=0,1,0
+B04_py_importlib_dynamic_bypass,python_dynamic_bypass,missed_bypass_0_violations,forbid_violations=1,forbid_violations=1,1,0
+B05_py_dunder_import_bypass,python_dynamic_bypass,missed_bypass_0_violations,forbid_violations=1,forbid_violations=1,1,0
+B06_py_type_checking_allow_type,type_only_edge_precision,no_type_only_distinction,"allow=0,strict=1","allow=0,strict=1",1,0
+B07_ts_import_type_vs_esm_runtime,ts_esm_precision,missed_esm_js_to_ts_and_no_type_only,"type_only=0,runtime_esm=1","type_only=0,runtime_esm=1",1,0
+B08_ts_dynamic_import_mts_bypass,ts_esm_precision,missed_mts_and_dynamic_import,forbid_violations=1,forbid_violations=1,1,0
+B09_go_local_repo_pkg_forbid,go_import_precision,missed_go_import_0_violations,forbid_violations=1,forbid_violations=1,1,0
+B10_caller_impact_sig_compat,signature_compat_precision,optional_param_misclassified_as_breaking,"opt_brk=0,opt_rev!=0,req_brk!=0","opt_brk=0,opt_rev=1,req_brk=1",1,0
+B11_public_first_anchors_4lang,onboarding_precision,first_lines_selected_private_helpers,public_hits=4/4,public_hits=4/4,1,0
+B12_vet_ownership_cohesion_impact,change_impact_and_cohesion,no_hints_no_cohesion_no_impact_cmd,"hint=1,cohesion=1,impact=1","hint=1,cohesion=1,impact=1",1,0

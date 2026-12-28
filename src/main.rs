@@ -2,7 +2,10 @@
 
 use praxis::accel::{native_parallel_probe_proposal, run_accelerated_eval, AccelMode};
 use praxis::anchor::{anchor_referenced_files, diff_subject_anchors, AnchorDiffEntry};
-use praxis::diff::{diff_programs, diff_to_json, diff_to_text};
+use praxis::diff::{
+    compute_change_impact_pure, diff_programs, diff_to_json, diff_to_text, impact_to_json,
+    impact_to_text,
+};
 use praxis::doctor::run_doctor;
 use praxis::eval::{
     eval_all, eval_use, eval_use_budgeted, sensitivity, CommitStatus, EvalStatus, UseEval,
@@ -24,13 +27,11 @@ use praxis::pin::{
     EXIT_SPEC_TAMPER,
 };
 use praxis::praxis::{
-    contract_for_file, contract_to_json, contract_to_text, PraxisReport, RelationStatus,
-    VerifyOptions,
+    contract_for_file, contract_to_json, contract_to_text, expand_scope_paths_for_program,
+    PraxisReport, RelationStatus, VerifyOptions,
 };
 use praxis::render::{render_handback, render_handback_html, render_handback_verified};
-use praxis::repo_cache::{
-    collect_repo_vettable_files_pruned, load_source_contents_parallel, scan_repo_index,
-};
+use praxis::repo_cache::scan_repo_index;
 use praxis::review::{
     build_pr_review, render_pr_review_html, render_pr_review_json, render_pr_review_text,
     ReviewVerdict,
@@ -49,7 +50,7 @@ use praxis::skill::{
     install_skills, list_skills_output, show_skill_output, verify_installed_skills,
 };
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
-use praxis::vet::{vet_program_deep_budgeted, vet_to_json, vet_to_text};
+use praxis::vet::{vet_program_deep_with_graph, vet_to_json, vet_to_text};
 use praxis::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -70,7 +71,7 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, anchored scope hashing & signature compat, controlled --sync-claims, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, large-repo parallel index cache, onboard hotspot tiering, PR review sheet, Git/Claude hook manager, contract legibility book, dual-layer GPU/numerical verification, pure-Rust accelerator protocol, deterministic step limits, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, CRLF-normalized scope hashing, 4-lang import graph & type-import rules, anchored caller-impact signature compat, controlled --sync-claims, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, large-repo parallel index cache, onboard hotspot tiering, change-impact blast radius, PR review sheet, Git/Claude hook manager, contract legibility book, dual-layer GPU/numerical verification, pure-Rust accelerator protocol, deterministic step limits, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
      Usage:\n\
        praxis --version\n\
        praxis skill <list|show <name>|install [--dir <dir>] [--target skills|agents|claude] [--dry-run] [--force]|verify [--dir <dir>] [--target skills|agents|claude]> [--json]\n\
@@ -78,17 +79,18 @@ fn usage_text() -> &'static str {
        praxis init [--lang rust|python|generic] [--dir <dir>] [--force]\n\
        praxis onboard [--dir <dir>] [--top <N>] [--git-commits <N>] [--out <file.px>] [--no-cache] [--jobs <N>] [--json]\n\
        praxis review <file.px> [--base <git-rev>] [--root <dir>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--format text|json|html] [--out <file>] [--no-cache] [--jobs <N>] [--fail-on-block] [--json]\n\
+       praxis impact <file.px> [--base <git-rev>] [--files <a,b>] [--root <dir>] [--fail-on breaking|review-required] [--json]\n\
        praxis draft --tobe <text> --promise <text> --cancel <text> --run <cmd> [--kind <kind>] [--scope <glob>]... [--device cpu|cuda|rocm|mps|gpu] [--max-abs-err <val>] [--max-rel-err <val>] [--forbid-nan] [--forbid-oom] [--deterministic-runs <N>] [--source <text>] [--out <file.px>] [--explain-html <file.html>]\n\
-       praxis explain <file.px> [--root <dir>] [--format text|html] [--out <file>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--step-limit <N>]\n\
+       praxis explain <file.px> [--root <dir>] [--format text|html] [--out <file>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--step-limit <N>] [--no-cache]\n\
        praxis apply-decision <file.px> --ask <id> --by <actor> --decision <text> [--why <text>] [--target <file.px>] [--dry-run] [--json]\n\
        praxis doctor [file.px] [--root <dir>] [--git-base <rev>] [--slot <without-holes|with-holes>] [--json]\n\
        praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--accel off|native|<bin>] [--verdict-axioms <file>] [--format text|json|sarif] [--json]\n\
-       praxis handback <file.px> [--full] [--format text|json|html] [--out <file>] [--root <dir>] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--verdict-axioms <file>] [--json]\n\
+       praxis handback <file.px> [--full] [--format text|json|html] [--out <file>] [--root <dir>] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--no-cache] [--verdict-axioms <file>] [--json]\n\
        praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--step-limit <N>] [--verdict-axioms <file>] [--json]\n\
        praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--json]\n\
-       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--step-limit <N>] [--no-cache] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
-       praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
-       praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening] [--json]\n\
+       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--step-limit <N>] [--no-cache] [--jobs <N>] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
+       praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening|review-required] [--json]\n\
+       praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening|review-required] [--json]\n\
        praxis pin <file.px> [--pins <file.pins>]\n\
        praxis observe <file.px> --subject <id> [--sync-claims] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--format text|json|sarif] [--json]\n\
        praxis observe <file.px> --all [--in-part] [--sync-claims] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
@@ -99,7 +101,7 @@ fn usage_text() -> &'static str {
        praxis trace <file.px> [--json]\n\n\
      Exit codes:\n\
        0  OK\n\
-       1  Verification, parse, diff/vet/doctor/review/hook gate, handback Net, step budget, accelerator mismatch, or runtime error\n\
+       1  Verification, parse, diff/impact/vet/doctor/review/hook gate, handback Net, step budget, accelerator mismatch, or runtime error\n\
        3  Unauthorized spec, artifact, Git anchor, scope self-modification, --sync-claims pin drift, or observation-log tampering\n"
 }
 
@@ -183,10 +185,6 @@ fn default_slot_log_path(px_file: &Path, slot: &str) -> PathBuf {
         .join("slots")
         .join(slot)
         .join(format!("{fname}.obs.jsonl"))
-}
-
-fn collect_repo_source_files_iterative(root_dir: &Path) -> Result<BTreeSet<String>, CliErr> {
-    collect_repo_vettable_files_pruned(root_dir).map_err(CliErr::Error)
 }
 
 fn collect_git_history_metrics(
@@ -276,27 +274,6 @@ fn collect_git_history_metrics(
         commits.push(cur_set);
     }
     (churn, commits)
-}
-
-fn collect_vet_file_contents(
-    root_dir: &Path,
-    repo_sources: &BTreeSet<String>,
-) -> BTreeMap<String, String> {
-    let mut eligible = BTreeSet::new();
-    for rel in repo_sources {
-        let lower = rel.to_ascii_lowercase();
-        if !lower.ends_with(".rs") && !lower.ends_with(".py") {
-            continue;
-        }
-        let p = root_dir.join(rel);
-        if let Ok(meta) = fs::metadata(&p) {
-            if meta.len() > 1_048_576 {
-                continue;
-            }
-        }
-        eligible.insert(rel.clone());
-    }
-    load_source_contents_parallel(root_dir, &eligible, None)
 }
 
 fn write_verdict_axioms_atomic(path: &Path, content: &str) -> Result<(), CliErr> {
@@ -662,7 +639,10 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
                 fail_on = Some(
                     args.get(i)
                         .ok_or_else(|| {
-                            CliErr::Error("--fail-on requires 'breaking' or 'weakening'".to_string())
+                            CliErr::Error(
+                                "--fail-on requires 'breaking', 'weakening', or 'review-required'"
+                                    .to_string(),
+                            )
                         })?
                         .clone(),
                 );
@@ -756,14 +736,16 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
         Vec::new()
     };
     let has_anchor_breaking = anchor_diffs.iter().any(|a| a.compat.is_breaking());
+    let has_anchor_review = anchor_diffs.iter().any(|a| a.compat.needs_review());
 
     let rendered = if as_json {
         let mut base_j = diff_to_json(&diff_rep);
         if !anchor_diffs.is_empty() && base_j.ends_with('}') {
             base_j.pop();
             base_j.push_str(&format!(
-                ",\"has_anchor_breaking\":{},\"anchor_diffs\":{}}}",
+                ",\"has_anchor_breaking\":{},\"has_anchor_review\":{},\"anchor_diffs\":{}}}",
                 has_anchor_breaking,
+                has_anchor_review,
                 anchor_diffs_to_json(&anchor_diffs)
             ));
         }
@@ -797,10 +779,194 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
                     "diff gate failed (--fail-on weakening):\n{rendered}"
                 )));
             }
-            "breaking" | "weakening" => {}
+            "review-required"
+                if diff_rep.has_breaking
+                    || diff_rep.has_weakening
+                    || has_anchor_breaking
+                    || has_anchor_review =>
+            {
+                return Err(CliErr::Error(format!(
+                    "diff gate failed (--fail-on review-required):\n{rendered}"
+                )));
+            }
+            "breaking" | "weakening" | "review-required" => {}
             other => {
                 return Err(CliErr::Error(format!(
-                    "unknown --fail-on value '{other}' (expected breaking|weakening)"
+                    "unknown --fail-on value '{other}' (expected breaking|weakening|review-required)"
+                )));
+            }
+        }
+    }
+
+    Ok(rendered)
+}
+
+fn run_impact(args: &[String]) -> Result<String, CliErr> {
+    let file = args
+        .get(1)
+        .ok_or_else(|| CliErr::Error("impact requires <file.px>".to_string()))?;
+    let px_path = Path::new(file);
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut base_rev = "HEAD".to_string();
+    let mut explicit_files: Vec<String> = Vec::new();
+    let mut root_opt: Option<PathBuf> = None;
+    let mut fail_on: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" => {
+                i += 1;
+                base_rev = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--base requires a git revision".to_string()))?
+                    .clone();
+            }
+            "--files" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--files requires comma-separated paths".to_string()))?;
+                for part in raw.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        explicit_files.push(t.to_string());
+                    }
+                }
+            }
+            "--root" => {
+                i += 1;
+                root_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--root requires a directory".to_string()))?,
+                ));
+            }
+            "--fail-on" => {
+                i += 1;
+                fail_on = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            CliErr::Error(
+                                "--fail-on requires 'breaking' or 'review-required'".to_string(),
+                            )
+                        })?
+                        .clone(),
+                );
+            }
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis impact`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let (prog, hist, _) = praxis::load_from_path(px_path)?;
+    let impact_root = root_opt.as_deref().unwrap_or(base_dir);
+    let scope_files_by_subject = expand_scope_paths_for_program(&prog, impact_root);
+
+    let changed_set: BTreeSet<String> = if !explicit_files.is_empty() {
+        explicit_files.into_iter().collect()
+    } else {
+        collect_git_changed_files(impact_root, &base_rev)
+            .into_iter()
+            .collect()
+    };
+
+    // Load old/new bytes only for anchor-referenced files touched by this change set.
+    let mut old_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut new_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut all_anchors = Vec::new();
+    for s in &prog.subjects {
+        all_anchors.extend(s.anchors.iter().cloned());
+    }
+    let ref_files = anchor_referenced_files(&all_anchors);
+    let touched_anchors: Vec<String> = ref_files
+        .into_iter()
+        .filter(|rel| changed_set.contains(rel))
+        .collect();
+    if !touched_anchors.is_empty() {
+        let top_out = Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(impact_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success());
+        let (repo_root, pref_slash) = if let Some(o) = top_out {
+            let rr_raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let rr = fs::canonicalize(&rr_raw).unwrap_or_else(|_| PathBuf::from(&rr_raw));
+            let cb = fs::canonicalize(impact_root).unwrap_or_else(|_| impact_root.to_path_buf());
+            let rp = cb
+                .strip_prefix(&rr)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let ps = if rp.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", rp.trim_end_matches('/'))
+            };
+            (Some(rr), ps)
+        } else {
+            (None, String::new())
+        };
+        for rel in &touched_anchors {
+            if let Ok(bytes) = fs::read(impact_root.join(rel)) {
+                new_files.insert(rel.clone(), bytes);
+            }
+            if let Some(rr) = &repo_root {
+                let git_spec = format!("{base_rev}:{pref_slash}{rel}");
+                if let Ok(o) = Command::new("git")
+                    .args(["show", &git_spec])
+                    .current_dir(rr)
+                    .output()
+                {
+                    if o.status.success() {
+                        old_files.insert(rel.clone(), o.stdout);
+                    }
+                }
+            }
+        }
+    }
+
+    let rep = compute_change_impact_pure(
+        &prog,
+        &hist,
+        &scope_files_by_subject,
+        &changed_set,
+        &old_files,
+        &new_files,
+        file,
+    );
+    let rendered = if as_json {
+        impact_to_json(&rep)
+    } else {
+        impact_to_text(&rep)
+    };
+
+    if let Some(level) = fail_on.as_deref() {
+        match level {
+            "breaking" if rep.has_breaking_anchor => {
+                return Err(CliErr::Error(format!(
+                    "impact gate failed (--fail-on breaking):\n{rendered}"
+                )));
+            }
+            "review-required" if rep.has_breaking_anchor || rep.has_review_anchor => {
+                return Err(CliErr::Error(format!(
+                    "impact gate failed (--fail-on review-required):\n{rendered}"
+                )));
+            }
+            "breaking" | "review-required" => {}
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown --fail-on value '{other}' (expected breaking|review-required)"
                 )));
             }
         }
@@ -1814,7 +1980,14 @@ fn run_review(args: &[String]) -> Result<String, CliErr> {
             match praxis::load_from_git(&repo_root, &base_rev, file) {
                 Ok((op, oh, _)) => {
                     let mut oopts = VerifyOptions::default();
-                    praxis::praxis::populate_artifacts_from_dir(&op, base_dir, &mut oopts);
+                    if op.subjects == prog.subjects {
+                        oopts.artifacts = opts.artifacts.clone();
+                        oopts.missing_artifacts = opts.missing_artifacts.clone();
+                        oopts.scope_snapshots = opts.scope_snapshots.clone();
+                        oopts.scope_errors = opts.scope_errors.clone();
+                    } else {
+                        praxis::praxis::populate_artifacts_from_dir(&op, base_dir, &mut oopts);
+                    }
                     let or = praxis::praxis::verify_praxis_pure(&op, &oh, &oopts);
                     (op, or)
                 }
@@ -1837,16 +2010,16 @@ fn run_review(args: &[String]) -> Result<String, CliErr> {
     let scan = scan_repo_index(vet_root, !no_cache, jobs).ok();
     let vet_opt = scan.map(|sc| {
         let repo_sources = sc.file_set();
+        let import_graph = sc.to_vet_import_graph();
         let (churn, cochange_history) = collect_git_history_metrics(vet_root, 200, 200);
-        let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
-        vet_program_deep_budgeted(
+        vet_program_deep_with_graph(
             &prog,
             &hist,
             &repo_sources,
             &scope_files_by_subject,
             &churn,
             obs_log.as_deref(),
-            &file_contents,
+            &import_graph,
             &cochange_history,
             &raw_px_sources,
             None,
@@ -2015,6 +2188,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     if cmd == "review" {
         return run_review(args);
     }
+    if cmd == "impact" {
+        return run_impact(args);
+    }
     if cmd == "doctor" {
         return run_doctor_cli(args);
     }
@@ -2060,6 +2236,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut observe_all = false;
     let mut in_part = false;
     let mut mut_opts = MutateWitnessOptions::default();
+    let mut jobs_opt: Option<usize> = None;
     let mut fail_cmd_opt: Option<String> = None;
     let mut git_base_opt: Option<String> = None;
     let mut target_file_opt: Option<String> = None;
@@ -2250,11 +2427,13 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| CliErr::Error("--jobs requires a positive integer".to_string()))?;
-                mut_opts.jobs = v
+                let parsed_jobs = v
                     .parse::<usize>()
                     .ok()
                     .filter(|&n| n >= 1)
                     .ok_or_else(|| CliErr::Error(format!("invalid --jobs '{v}' (must be >= 1)")))?;
+                mut_opts.jobs = parsed_jobs;
+                jobs_opt = Some(parsed_jobs);
             }
             "--mutant-timeout" => {
                 i += 1;
@@ -2489,20 +2668,15 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             };
             let report = build_report(pin_status, false, "not_checked".to_string())?;
             let vet_root = root_opt.as_deref().unwrap_or(base_dir);
-            let mut tmp_opts = VerifyOptions::default();
-            praxis::praxis::populate_artifacts_from_dir(&prog, vet_root, &mut tmp_opts);
-            let scope_files_by_subject: BTreeMap<String, BTreeSet<String>> = tmp_opts
-                .scope_snapshots
-                .iter()
-                .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
-                .collect();
-            let vet_opt = collect_repo_source_files_iterative(vet_root)
+            let scope_files_by_subject = expand_scope_paths_for_program(&prog, vet_root);
+            let vet_opt = scan_repo_index(vet_root, !no_cache, jobs_opt)
                 .ok()
-                .filter(|s| !s.is_empty())
-                .map(|repo_sources| {
+                .filter(|sc| !sc.files.is_empty())
+                .map(|sc| {
+                    let repo_sources = sc.file_set();
+                    let import_graph = sc.to_vet_import_graph();
                     let (churn, cochange_history) =
                         collect_git_history_metrics(vet_root, git_commits, cochange_commits);
-                    let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
                     let obs_for_vet = load_obs_log_if_present(
                         px_path,
                         log_opt.as_deref(),
@@ -2510,14 +2684,14 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     )
                     .ok()
                     .and_then(|(log, _)| log);
-                    vet_program_deep_budgeted(
+                    vet_program_deep_with_graph(
                         &prog,
                         &hist,
                         &repo_sources,
                         &scope_files_by_subject,
                         &churn,
                         obs_for_vet.as_deref(),
-                        &file_contents,
+                        &import_graph,
                         &cochange_history,
                         &raw_px_sources,
                         step_limit,
@@ -2693,10 +2867,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             let payload = if output_format == "html" {
                 let vet_opt = {
                     let vet_root = root_opt.as_deref().unwrap_or(base_dir);
-                    collect_repo_source_files_iterative(vet_root).ok().map(|repo_sources| {
+                    scan_repo_index(vet_root, !no_cache, jobs_opt).ok().map(|sc| {
+                        let repo_sources = sc.file_set();
+                        let import_graph = sc.to_vet_import_graph();
                         let (churn, cochange_history) =
                             collect_git_history_metrics(vet_root, git_commits, cochange_commits);
-                        let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
                         let obs_for_vet = load_obs_log_if_present(
                             px_path,
                             log_opt.as_deref(),
@@ -2704,21 +2879,16 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         )
                         .ok()
                         .and_then(|(log, _)| log);
-                        let mut tmp_opts = VerifyOptions::default();
-                        praxis::praxis::populate_artifacts_from_dir(&prog, vet_root, &mut tmp_opts);
-                        let scope_files_by_subject: BTreeMap<String, BTreeSet<String>> = tmp_opts
-                            .scope_snapshots
-                            .iter()
-                            .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
-                            .collect();
-                        vet_program_deep_budgeted(
+                        let scope_files_by_subject =
+                            expand_scope_paths_for_program(&prog, vet_root);
+                        vet_program_deep_with_graph(
                             &prog,
                             &hist,
                             &repo_sources,
                             &scope_files_by_subject,
                             &churn,
                             obs_for_vet.as_deref(),
-                            &file_contents,
+                            &import_graph,
                             &cochange_history,
                             &raw_px_sources,
                             step_limit,
@@ -2802,29 +2972,22 @@ fn run(args: &[String]) -> Result<String, CliErr> {
         }
         "vet" => {
             let vet_root = root_opt.as_deref().unwrap_or(base_dir);
-            let repo_sources = scan_repo_index(vet_root, !no_cache, None)
-                .map_err(CliErr::Error)?
-                .file_set();
+            let scan = scan_repo_index(vet_root, !no_cache, jobs_opt).map_err(CliErr::Error)?;
+            let repo_sources = scan.file_set();
+            let import_graph = scan.to_vet_import_graph();
             let (churn, cochange_history) =
                 collect_git_history_metrics(vet_root, git_commits, cochange_commits);
-            let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
             let (obs_log, _) =
                 load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
-            let mut tmp_opts = VerifyOptions::default();
-            praxis::praxis::populate_artifacts_from_dir(&prog, vet_root, &mut tmp_opts);
-            let scope_files_by_subject: BTreeMap<String, BTreeSet<String>> = tmp_opts
-                .scope_snapshots
-                .iter()
-                .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
-                .collect();
-            let vrep = vet_program_deep_budgeted(
+            let scope_files_by_subject = expand_scope_paths_for_program(&prog, vet_root);
+            let vrep = vet_program_deep_with_graph(
                 &prog,
                 &hist,
                 &repo_sources,
                 &scope_files_by_subject,
                 &churn,
                 obs_log.as_deref(),
-                &file_contents,
+                &import_graph,
                 &cochange_history,
                 &raw_px_sources,
                 step_limit,

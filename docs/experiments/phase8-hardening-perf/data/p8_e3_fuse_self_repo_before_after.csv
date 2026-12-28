@@ -1,0 +1,16 @@
+metric,p7_baseline,p8_value,speedup_vs_p7_x,unit
+self_repo_vet_cold_ms,9790.75,4757.74,2.06,ms
+self_repo_vet_warm_ms,9790.75,1721.89,5.69,ms
+self_repo_vet_nocache_ms,9790.75,4351.79,2.25,ms
+self_repo_vet_byte_parity,1,1,,bool
+self_repo_review_cold_ms,9638.4,7972.38,1.21,ms
+self_repo_review_warm_ms,9638.4,5386.14,1.79,ms
+self_repo_onboard_cold_ms,1308.98,3859.83,0.34,ms
+self_repo_onboard_warm_ms,1308.98,1275.85,1.03,ms
+self_repo_impact_cold_ms,,266.5,,ms
+self_repo_impact_warm_ms,,265.67,,ms
+kernel_loc,20558,21933,,LOC
+core_loc,2145,2145,,LOC
+host_cli_loc,9982,10291,,LOC
+tests_loc,8531,9458,,LOC
+external_crates,0,0,,count

@@ -1400,6 +1400,23 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                 let mut fields = cur.parse_kv_block_rich(&ctx, line)?;
                 let from = take_opt_list_rich(&mut fields, "from");
                 let to = take_opt_list_rich(&mut fields, "to");
+                let allow_type_imports = match take_opt_str_rich(
+                    &mut fields,
+                    "allow_type_imports",
+                    &ctx,
+                    line,
+                )? {
+                    Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                        "true" | "yes" | "1" => true,
+                        "false" | "no" | "0" => false,
+                        other => {
+                            return Err(format!(
+                                "line {line}: forbids '{id}' invalid allow_type_imports '{other}' (expected true|false)"
+                            ));
+                        }
+                    },
+                    None => false,
+                };
                 ensure_no_extra_fields_rich(&fields, &ctx, line)?;
                 if from.is_empty() {
                     return Err(format!(
@@ -1416,6 +1433,7 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     reason,
                     from,
                     to,
+                    allow_type_imports,
                     line,
                 });
                 cur.expect_stmt_end(line)?;

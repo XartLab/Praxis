@@ -176,9 +176,9 @@ claim c_circumspection_html for r_circumspection_handback_html {
     modality=cases,
     subject=s_circumspection_html,
     outcome=green,
-    obs_hash="d1e40b31cccf",
-    seen_red="2f4ecf1ac7b0",
-    rev="0.5.0-hardened-p7"
+    obs_hash="a8d5b7f06b89",
+    seen_red="5d5b29216dc6",
+    rev="0.5.0-hardened-p8"
 }
 
 claim c_phase5_skill_ci_sarif for r_phase5_skill_ci_sarif {
@@ -203,8 +203,8 @@ claim c_phase7_ael_p0_usability for r_phase7_ael_p0_usability {
     modality=cases,
     subject=s_phase7_ael_p0_usability,
     outcome=green,
-    rev="0.5.0-hardened-p7",
-    obs_hash="01a7f33f138b",
-    seen_red="2fbb80ad242e"
+    rev="0.5.0-hardened-p8",
+    obs_hash="7802f44a6ba2",
+    seen_red="b9890a4fb1c6"
 }
 

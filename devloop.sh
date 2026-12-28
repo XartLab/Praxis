@@ -534,8 +534,8 @@ if [ "$QUICK" -eq 1 ]; then
   exit 0
 fi
 
-# Gate 9: Automated kernel soundness mutation suite (48/48 clean-compiling mutants must be KILLED).
-echo "[Gate 9/10] Running 48/48 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+# Gate 9: Automated kernel soundness mutation suite (52/52 clean-compiling mutants must be KILLED).
+echo "[Gate 9/10] Running 52/52 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 COLD_TARGET="/tmp/praxis_cold_budget_$$"
@@ -903,9 +903,9 @@ mutants = [
     (
         "M47_signature_breaking_downgrade_bypass",
         "crates/praxis-kernel/src/anchor.rs",
-        "if os.params.len() != ns.params.len() {\n                    return (\n                        SignatureCompat::Breaking,",
-        "if false && os.params.len() != ns.params.len() {\n                    return (\n                        SignatureCompat::Breaking,",
-        ["-p", "praxis", "--test", "phase7_ael_p0_usability"],
+        "if ns.params.len() > os.params.len() {",
+        "if false && ns.params.len() > os.params.len() {",
+        ["-p", "praxis", "--test", "phase7_ael_p0_usability", "--test", "phase8_hardening_and_perf"],
     ),
     (
         "M48_sync_claims_pin_guard_bypass",
@@ -913,6 +913,35 @@ mutants = [
         "if old_pins == new_pins {",
         "if old_pins == new_pins || old_pins.len() != usize::MAX {",
         ["-p", "praxis", "--test", "phase7_ael_p0_usability"],
+    ),
+    # --- Phase 8 Kernel Soundness Mutants (M49..M52: CRLF Norm, Python importlib, allow_type_imports, Caller-Impact Optional Params) ---
+    (
+        "M49_crlf_text_hash_normalization_disabled",
+        "crates/praxis-kernel/src/history.rs",
+        "if !data.contains(&0) && std::str::from_utf8(data).is_ok() {",
+        "if false && !data.contains(&0) && std::str::from_utf8(data).is_ok() {",
+        ["-p", "praxis", "--test", "phase8_hardening_and_perf"],
+    ),
+    (
+        "M50_python_importlib_dynamic_import_bypass",
+        "crates/praxis-kernel/src/vet.rs",
+        "let patterns = [\"importlib.import_module(\", \"import_module(\", \"__import__(\"];",
+        "let patterns: [&str; 0] = [];",
+        ["-p", "praxis", "--test", "phase8_hardening_and_perf"],
+    ),
+    (
+        "M51_forbids_allow_type_imports_always_skip",
+        "crates/praxis-kernel/src/vet.rs",
+        "if edge.type_only && rule.allow_type_imports {",
+        "if edge.type_only || rule.allow_type_imports {",
+        ["-p", "praxis", "--test", "phase8_hardening_and_perf"],
+    ),
+    (
+        "M52_signature_optional_param_misclassified_breaking",
+        "crates/praxis-kernel/src/anchor.rs",
+        "if supports_optional_params && added.iter().all(|p| p.has_default || p.is_variadic)",
+        "if false && supports_optional_params && added.iter().all(|p| p.has_default || p.is_variadic)",
+        ["-p", "praxis", "--test", "phase8_hardening_and_perf"],
     ),
 ]
 
@@ -1014,4 +1043,4 @@ print(
 )
 PY
 
-echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 48/48 mutants killed, E_* catalog synced, offline compile budget OK)."
+echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 52/52 mutants killed, E_* catalog synced, offline compile budget OK)."

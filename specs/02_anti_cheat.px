@@ -127,18 +127,18 @@ claim c_mut_iv for r_anti_circular {
     modality=general,
     subject=s_mut_iv_and_oracle,
     outcome=green,
-    obs_hash="9d98b6d150ef",
-    seen_red="9f7d4debca06",
-    rev="0.5.0-hardened-p6"
+    obs_hash="fba01c125056",
+    seen_red="9659f916363e",
+    rev="0.5.0-hardened-p8"
 }
 
 claim c_taint_vague_diff for r_taint_vague_diff {
     modality=cases,
     subject=s_taint_vague_diff,
     outcome=green,
-    obs_hash="f4e067100644",
-    seen_red="5c9df217f2f5",
-    rev="0.5.0-hardened-p7"
+    obs_hash="dc3e79e30284",
+    seen_red="2bdc19542beb",
+    rev="0.5.0-hardened-p8"
 }
 
 claim c_seen_red_dual for r_seen_red_dual {
@@ -154,7 +154,7 @@ claim c_phase5_p0_zero_test_and_sync for r_phase5_p0_zero_test_and_sync {
     modality=cases,
     subject=s_phase5_p0_zero_test_and_sync,
     outcome=green,
-    obs_hash="ae3f55f9ded0",
-    seen_red="27b5025e566d",
-    rev="0.5.0-hardened-p7"
+    obs_hash="3fc4617a932d",
+    seen_red="33cd47bc8354",
+    rev="0.5.0-hardened-p8"
 }

@@ -82,25 +82,25 @@ claim c_phase4_vet_and_compile_budget for r_phase4_vet_and_compile_budget {
     modality=cases,
     subject=s_phase4_vet_and_compile_budget,
     outcome=green,
-    obs_hash="ccf602b15d0a",
-    seen_red="69e913445433",
-    rev="0.5.0-hardened-p7"
+    obs_hash="c8c434e3b04f",
+    seen_red="20fbb829cc55",
+    rev="0.5.0-hardened-p8"
 }
 
 claim c_phase5_vet_deep for r_phase5_vet_deep {
     modality=cases,
     subject=s_phase5_vet_deep,
     outcome=green,
-    obs_hash="190eb622b0ed",
-    seen_red="9ccbbf9c6bd4",
-    rev="0.5.0-hardened-p7"
+    obs_hash="79229a6a3cef",
+    seen_red="055279e51d02",
+    rev="0.5.0-hardened-p8"
 }
 
 claim c_phase5_modular_glossary for r_phase5_modular_glossary {
     modality=cases,
     subject=s_phase5_modular_glossary,
     outcome=green,
-    obs_hash="7885e80cb174",
-    seen_red="328beb03e193",
-    rev="0.5.0-hardened-p7"
+    obs_hash="611dbd104f50",
+    seen_red="d4bf9ac32557",
+    rev="0.5.0-hardened-p8"
 }

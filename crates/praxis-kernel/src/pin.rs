@@ -145,13 +145,16 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
         pins.insert(format!("probe:{attr}"), sha256_hex(canon.as_bytes()));
     }
     for f in &prog.forbids {
-        let canon = format!(
+        let mut canon = format!(
             "forbids|{}|from={}|to={}|reason={}",
             f.id,
             f.from.join(","),
             f.to.join(","),
             f.reason
         );
+        if f.allow_type_imports {
+            canon.push_str("|allow_type_imports=true");
+        }
         pins.insert(format!("forbids:{}", f.id), sha256_hex(canon.as_bytes()));
     }
     for ch in &prog.changes {

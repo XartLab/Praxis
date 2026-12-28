@@ -786,12 +786,15 @@ pub struct DecisionEvent {
 
 /// Optional architectural boundary rule enforced by `praxis vet` and locked in `.pins` / `--git-base`.
 /// Example: `forbids f_kernel_io "内核禁止依赖 CLI" { from="crates/praxis-kernel/**", to="src/**" }`
+/// Optional `allow_type_imports = true` permits explicit TypeScript `import type` / `export type`
+/// references across the boundary while still blocking runtime value imports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForbidRule {
     pub id: String,
     pub reason: String,
     pub from: Vec<String>,
     pub to: Vec<String>,
+    pub allow_type_imports: bool,
     pub line: usize,
 }
 

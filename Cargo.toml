@@ -24,5 +24,8 @@ path = "src/lib.rs"
 name = "praxis"
 path = "src/main.rs"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 overflow-checks = true

@@ -389,6 +389,30 @@ fn fingerprint_from_hashes<'a>(hashes: impl Iterator<Item = &'a str>) -> String 
     sha256_hex(joined.join("|").as_bytes())
 }
 
+/// Deterministic SHA-256 normalizing CRLF (`\r\n`) to LF (`\n`) for valid UTF-8 text files
+/// (matching cross-platform Git checkouts), while hashing binary / non-UTF-8 or NUL-containing
+/// files over their exact raw bytes. Zero allocation on already-LF text files.
+pub fn sha256_normalized_text_or_raw(data: &[u8]) -> String {
+    if !data.contains(&0) && std::str::from_utf8(data).is_ok() {
+        let has_crlf = data.windows(2).any(|w| w == b"\r\n");
+        if has_crlf {
+            let mut normalized = Vec::with_capacity(data.len());
+            let mut i = 0usize;
+            while i < data.len() {
+                if data[i] == b'\r' && i + 1 < data.len() && data[i + 1] == b'\n' {
+                    normalized.push(b'\n');
+                    i += 2;
+                } else {
+                    normalized.push(data[i]);
+                    i += 1;
+                }
+            }
+            return sha256_hex(&normalized);
+        }
+    }
+    sha256_hex(data)
+}
+
 /// Zero-dependency FIPS 180-4 SHA-256 implementation.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [

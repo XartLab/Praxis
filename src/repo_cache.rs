@@ -12,9 +12,9 @@
 //!   and `--no-cache` produces byte-identical results to warm cached runs.
 
 use praxis_kernel::anchor::extract_candidate_anchors_for_file;
-use praxis_kernel::history::sha256_hex;
+use praxis_kernel::history::{sha256_hex, sha256_normalized_text_or_raw};
 use praxis_kernel::onboard::{extract_local_imports_hint, OnboardFileInput};
-use praxis_kernel::vet::is_vettable_source_path;
+use praxis_kernel::vet::{extract_file_import_edges_pure, is_vettable_source_path, ImportEdge};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use std::thread;
 use std::time::UNIX_EPOCH;
 
 pub const REPO_INDEX_CACHE_REL: &str = ".praxis/repo_index.v1.tsv";
-const CACHE_HEADER: &str = "#praxis_repo_index_v1";
+const CACHE_HEADER: &str = "#praxis_repo_index_v2";
 const PARALLEL_THRESHOLD: usize = 64;
 
 /// Directory names pruned during large-repository traversal.
@@ -59,6 +59,7 @@ pub struct RepoFileMeta {
     pub line_count: usize,
     pub local_imports: Vec<String>,
     pub candidate_anchors: Vec<String>,
+    pub vet_imports: Vec<ImportEdge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +85,19 @@ impl RepoIndexScan {
                 suggested_anchors: m.candidate_anchors.clone(),
             })
             .collect()
+    }
+
+    /// Build the exact typed local import graph (`src_file -> Vec<ImportEdge>`) directly from
+    /// the cached/scanned repository index, eliminating redundant file reads on warm `vet` runs
+    /// while preserving byte-identical parity with `--no-cache`.
+    pub fn to_vet_import_graph(&self) -> BTreeMap<String, Vec<ImportEdge>> {
+        let mut graph = BTreeMap::new();
+        for (path, meta) in &self.files {
+            if !meta.vet_imports.is_empty() {
+                graph.insert(path.clone(), meta.vet_imports.clone());
+            }
+        }
+        graph
     }
 }
 
@@ -180,6 +194,43 @@ fn decode_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn encode_vet_imports(edges: &[ImportEdge]) -> String {
+    edges
+        .iter()
+        .map(|e| {
+            let prefix = if e.type_only { "T:" } else { "V:" };
+            escape_tsv_field(&format!("{prefix}{}", e.target.replace('\x1f', " ")))
+        })
+        .collect::<Vec<_>>()
+        .join("\x1f")
+}
+
+fn decode_vet_imports(raw: &str) -> Vec<ImportEdge> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in raw.split('\x1f') {
+        let dec = unescape_tsv_field(item);
+        if let Some(target) = dec.strip_prefix("T:") {
+            if !target.is_empty() {
+                out.push(ImportEdge {
+                    target: target.to_string(),
+                    type_only: true,
+                });
+            }
+        } else if let Some(target) = dec.strip_prefix("V:") {
+            if !target.is_empty() {
+                out.push(ImportEdge {
+                    target: target.to_string(),
+                    type_only: false,
+                });
+            }
+        }
+    }
+    out
+}
+
 fn compute_path_set_digest(all_files: &BTreeSet<String>) -> String {
     let mut buf = String::new();
     for f in all_files {
@@ -207,7 +258,7 @@ fn load_cache_tsv(cache_path: &Path, expected_path_digest: &str) -> BTreeMap<Str
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != 8 {
+        if cols.len() != 9 {
             continue;
         }
         let rel_path = unescape_tsv_field(cols[0]);
@@ -229,6 +280,7 @@ fn load_cache_tsv(cache_path: &Path, expected_path_digest: &str) -> BTreeMap<Str
         };
         let local_imports = decode_list(cols[6]);
         let candidate_anchors = decode_list(cols[7]);
+        let vet_imports = decode_vet_imports(cols[8]);
         map.insert(
             rel_path.clone(),
             RepoFileMeta {
@@ -240,6 +292,7 @@ fn load_cache_tsv(cache_path: &Path, expected_path_digest: &str) -> BTreeMap<Str
                 line_count,
                 local_imports,
                 candidate_anchors,
+                vet_imports,
             },
         );
     }
@@ -255,7 +308,7 @@ fn save_cache_tsv_atomic(
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create cache dir '{}': {e}", parent.display()))?;
     }
-    let mut out = String::with_capacity(files.len() * 128 + 128);
+    let mut out = String::with_capacity(files.len() * 160 + 128);
     out.push_str(CACHE_HEADER);
     out.push('\t');
     out.push_str(path_digest);
@@ -276,6 +329,8 @@ fn save_cache_tsv_atomic(
         out.push_str(&encode_list(&m.local_imports));
         out.push('\t');
         out.push_str(&encode_list(&m.candidate_anchors));
+        out.push('\t');
+        out.push_str(&encode_vet_imports(&m.vet_imports));
         out.push('\n');
     }
     let tmp_path = PathBuf::from(format!(
@@ -300,11 +355,12 @@ fn index_one_file(
 ) -> Option<RepoFileMeta> {
     let full = root_dir.join(rel_path);
     let bytes = fs::read(&full).ok()?;
-    let sha256 = sha256_hex(&bytes);
+    let sha256 = sha256_normalized_text_or_raw(&bytes);
     let text = String::from_utf8_lossy(&bytes);
     let line_count = text.lines().count();
     let local_imports = extract_local_imports_hint(rel_path, &text, all_files);
     let candidate_anchors = extract_candidate_anchors_for_file(rel_path, &text, 6);
+    let vet_imports = extract_file_import_edges_pure(rel_path, &text, all_files);
     Some(RepoFileMeta {
         rel_path: rel_path.to_string(),
         size,
@@ -314,6 +370,7 @@ fn index_one_file(
         line_count,
         local_imports,
         candidate_anchors,
+        vet_imports,
     })
 }
 

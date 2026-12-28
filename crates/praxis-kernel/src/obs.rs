@@ -294,7 +294,8 @@ impl std::fmt::Display for ObsChainError {
     }
 }
 
-/// Deterministic SHA-256 fingerprint over a sorted map of `(normalized_rel_path -> raw_bytes)`.
+/// Deterministic SHA-256 fingerprint over a sorted map of `(normalized_rel_path -> bytes)`.
+/// Normalizes CRLF to LF for UTF-8 text files while preserving exact raw byte digests for binaries.
 /// Returns empty string when the scope map is empty.
 pub fn compute_scope_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
     if files.is_empty() {
@@ -304,7 +305,7 @@ pub fn compute_scope_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
     for (rel_path, bytes) in files {
         manifest.push_str(rel_path);
         manifest.push('=');
-        manifest.push_str(&sha256_hex(bytes));
+        manifest.push_str(&crate::history::sha256_normalized_text_or_raw(bytes));
         manifest.push('\n');
     }
     sha256_hex(manifest.as_bytes())

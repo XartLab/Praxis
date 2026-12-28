@@ -641,3 +641,281 @@ pub fn diff_to_json(rep: &DiffReport) -> String {
         items.join(",")
     )
 }
+
+/// One subject impacted by a set of changed repository files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImpactedSubject {
+    pub subject_id: String,
+    pub matched_files: Vec<String>,
+    pub anchor_changes: Vec<crate::anchor::AnchorDiffEntry>,
+    pub run_command: Option<String>,
+}
+
+/// Pure deterministic change-impact report (`praxis impact`) mapping changed files
+/// to affected subjects, symbol anchors, directly/transitively impacted relations, and parent `tobe`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImpactReport {
+    pub changed_files: Vec<String>,
+    pub uncovered_changed_files: Vec<String>,
+    pub impacted_subjects: Vec<ImpactedSubject>,
+    pub directly_impacted_relations: Vec<String>,
+    pub transitively_impacted_relations: Vec<String>,
+    pub impacted_tobes: Vec<String>,
+    pub has_breaking_anchor: bool,
+    pub has_review_anchor: bool,
+    pub suggested_observe_commands: Vec<String>,
+}
+
+fn norm_impact_path(p: &str) -> String {
+    let s = p.trim().replace('\\', "/");
+    s.strip_prefix("./").unwrap_or(&s).to_string()
+}
+
+/// Pure zero-I/O computation of contract impact for a set of changed workspace files.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_change_impact_pure(
+    prog: &Program,
+    hist: &crate::history::ResolvedHistory,
+    scope_files_by_subject: &BTreeMap<String, BTreeSet<String>>,
+    changed_files: &BTreeSet<String>,
+    old_files: &BTreeMap<String, Vec<u8>>,
+    new_files: &BTreeMap<String, Vec<u8>>,
+    px_file_display: &str,
+) -> ImpactReport {
+    let norm_changed: BTreeSet<String> = changed_files
+        .iter()
+        .map(|p| norm_impact_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    let active_claims: Vec<_> = prog
+        .claims
+        .iter()
+        .filter(|c| !hist.retracted_claims.contains_key(&c.id))
+        .collect();
+    let referenced_subjects: BTreeSet<&str> = active_claims
+        .iter()
+        .filter_map(|c| c.subject.as_deref())
+        .collect();
+
+    let all_anchor_diffs = if !old_files.is_empty() || !new_files.is_empty() {
+        crate::anchor::diff_subject_anchors(prog, old_files, new_files)
+    } else {
+        Vec::new()
+    };
+
+    let mut covered_changed: BTreeSet<String> = BTreeSet::new();
+    let mut impacted_subjects: Vec<ImpactedSubject> = Vec::new();
+    let mut impacted_subject_ids: BTreeSet<String> = BTreeSet::new();
+    let mut has_breaking_anchor = false;
+    let mut has_review_anchor = false;
+
+    for s in &prog.subjects {
+        let mut s_files: BTreeSet<String> = scope_files_by_subject
+            .get(&s.id)
+            .cloned()
+            .unwrap_or_default();
+        for rel in crate::anchor::anchor_referenced_files(&s.anchors) {
+            s_files.insert(norm_impact_path(&rel));
+        }
+        if let Some(art) = &s.artifact {
+            s_files.insert(norm_impact_path(art));
+        }
+        let matched: Vec<String> = norm_changed
+            .iter()
+            .filter(|f| s_files.contains(f.as_str()))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        if referenced_subjects.contains(s.id.as_str()) {
+            for mf in &matched {
+                covered_changed.insert(mf.clone());
+            }
+        }
+        let mut anchor_changes = Vec::new();
+        for ad in &all_anchor_diffs {
+            if ad.subject_id == s.id {
+                if ad.compat.is_breaking() {
+                    has_breaking_anchor = true;
+                }
+                if ad.compat.needs_review() {
+                    has_review_anchor = true;
+                }
+                if ad.compat != crate::anchor::SignatureCompat::Compatible {
+                    anchor_changes.push(ad.clone());
+                }
+            }
+        }
+        impacted_subject_ids.insert(s.id.clone());
+        impacted_subjects.push(ImpactedSubject {
+            subject_id: s.id.clone(),
+            matched_files: matched,
+            anchor_changes,
+            run_command: s.run.clone(),
+        });
+    }
+    impacted_subjects.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
+
+    let mut direct_rels: BTreeSet<String> = BTreeSet::new();
+    for c in &active_claims {
+        if let Some(sid) = c.subject.as_deref() {
+            if impacted_subject_ids.contains(sid) {
+                direct_rels.insert(c.relation.clone());
+            }
+        }
+    }
+    let mut transitive_rels: BTreeSet<String> = direct_rels.clone();
+    for rid in &direct_rels {
+        for dep in downstream_dependents(prog, rid) {
+            transitive_rels.insert(dep);
+        }
+    }
+
+    let mut impacted_tobes: BTreeSet<String> = BTreeSet::new();
+    for r in &prog.relations {
+        if transitive_rels.contains(&r.id) {
+            impacted_tobes.insert(r.under.clone());
+        }
+    }
+
+    let uncovered_changed_files: Vec<String> = norm_changed
+        .iter()
+        .filter(|f| crate::vet::is_vettable_source_path(f) && !covered_changed.contains(f.as_str()))
+        .cloned()
+        .collect();
+
+    let mut suggested_observe_commands = Vec::new();
+    for isub in &impacted_subjects {
+        if isub.run_command.is_some() {
+            suggested_observe_commands.push(format!(
+                "praxis observe {} --subject {} --sync-claims",
+                px_file_display, isub.subject_id
+            ));
+        }
+    }
+
+    ImpactReport {
+        changed_files: norm_changed.into_iter().collect(),
+        uncovered_changed_files,
+        impacted_subjects,
+        directly_impacted_relations: direct_rels.into_iter().collect(),
+        transitively_impacted_relations: transitive_rels.into_iter().collect(),
+        impacted_tobes: impacted_tobes.into_iter().collect(),
+        has_breaking_anchor,
+        has_review_anchor,
+        suggested_observe_commands,
+    }
+}
+
+/// Human-readable summary of an `ImpactReport`.
+pub fn impact_to_text(rep: &ImpactReport) -> String {
+    let mut lines = vec![format!(
+        "PRAXIS IMPACT — changed_files: {} | impacted_subjects: {} | direct_relations: {} | transitive_relations: {} | uncovered_changed: {} | anchor_breaking={} | anchor_review={}",
+        rep.changed_files.len(),
+        rep.impacted_subjects.len(),
+        rep.directly_impacted_relations.len(),
+        rep.transitively_impacted_relations.len(),
+        rep.uncovered_changed_files.len(),
+        rep.has_breaking_anchor,
+        rep.has_review_anchor,
+    )];
+    if !rep.impacted_subjects.is_empty() {
+        lines.push("Impacted subjects:".to_string());
+        for s in &rep.impacted_subjects {
+            lines.push(format!(
+                "  - {} (files: [{}])",
+                s.subject_id,
+                s.matched_files.join(", ")
+            ));
+            for ad in &s.anchor_changes {
+                lines.push(format!(
+                    "      anchor [{}] {}: {}",
+                    ad.compat.as_str(),
+                    ad.anchor,
+                    ad.reason
+                ));
+            }
+        }
+    }
+    if !rep.transitively_impacted_relations.is_empty() {
+        lines.push(format!(
+            "Impacted relations (direct={}, total_transitive={}): {}",
+            rep.directly_impacted_relations.len(),
+            rep.transitively_impacted_relations.len(),
+            rep.transitively_impacted_relations.join(", ")
+        ));
+    }
+    if !rep.impacted_tobes.is_empty() {
+        lines.push(format!(
+            "Impacted tobes: {}",
+            rep.impacted_tobes.join(", ")
+        ));
+    }
+    if !rep.uncovered_changed_files.is_empty() {
+        lines.push(format!(
+            "Uncovered changed source files: {}",
+            rep.uncovered_changed_files.join(", ")
+        ));
+    }
+    if !rep.suggested_observe_commands.is_empty() {
+        lines.push("Suggested re-observation commands:".to_string());
+        for cmd in &rep.suggested_observe_commands {
+            lines.push(format!("  {cmd}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Deterministic zero-dependency JSON serialization of an `ImpactReport`.
+pub fn impact_to_json(rep: &ImpactReport) -> String {
+    let qlist = |items: &[String]| -> String {
+        items
+            .iter()
+            .map(|s| format!("\"{}\"", escape_str(s)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let subjs: Vec<String> = rep
+        .impacted_subjects
+        .iter()
+        .map(|s| {
+            let acs: Vec<String> = s
+                .anchor_changes
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{{\"anchor\":\"{}\",\"compat\":\"{}\",\"reason\":\"{}\"}}",
+                        escape_str(&a.anchor),
+                        escape_str(a.compat.as_str()),
+                        escape_str(&a.reason)
+                    )
+                })
+                .collect();
+            let run_json = match &s.run_command {
+                Some(r) => format!("\"{}\"", escape_str(r)),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"subject_id\":\"{}\",\"matched_files\":[{}],\"anchor_changes\":[{}],\"run_command\":{}}}",
+                escape_str(&s.subject_id),
+                qlist(&s.matched_files),
+                acs.join(","),
+                run_json
+            )
+        })
+        .collect();
+    format!(
+        "{{\"changed_files\":[{}],\"uncovered_changed_files\":[{}],\"impacted_subjects\":[{}],\"directly_impacted_relations\":[{}],\"transitively_impacted_relations\":[{}],\"impacted_tobes\":[{}],\"has_breaking_anchor\":{},\"has_review_anchor\":{},\"suggested_observe_commands\":[{}]}}",
+        qlist(&rep.changed_files),
+        qlist(&rep.uncovered_changed_files),
+        subjs.join(","),
+        qlist(&rep.directly_impacted_relations),
+        qlist(&rep.transitively_impacted_relations),
+        qlist(&rep.impacted_tobes),
+        rep.has_breaking_anchor,
+        rep.has_review_anchor,
+        qlist(&rep.suggested_observe_commands),
+    )
+}
