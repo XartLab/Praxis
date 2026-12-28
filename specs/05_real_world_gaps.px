@@ -1,0 +1,92 @@
+# 支柱五：受控实证基准与真实缺口诚实留白
+
+tobe g_real_world "每道防线都经受控实验与多语言对抗实证，唯一未测的真人盲评诚实留白绝不假绿" by=owner
+
+relation r_phase3_ablation_verified "四十项受控消融与三十二组变异对照实证完整防线零误报，每层防护均有正向拦截收益" {
+    under=g_real_world,
+    cancel="缺乏受控消融数据支撑，各防线层退化为未经实证验证的堆砌",
+    depends=[r_ref_oracle_and_build_id, r_mutation_witness_and_parallel, r_roundtrip_net_and_calibration],
+    source="docs/experiments/phase3-ablation/ABLATION_REPORT.md"
+}
+
+relation r_phase4_benchmarks_verified "五组实证基准与十万次双核压测验证双槽零误报、增量变异降本超八成且编译全达预算" {
+    under=g_real_world,
+    cancel="第四阶段各项工程深度的拦截收益、加速比与离线编译预算缺乏可复现原始数据支撑",
+    depends=[r_phase4_slot_adequacy_hygiene, r_phase4_vet_and_compile_budget],
+    source="docs/experiments/phase4-antt-depth/PHASE4_BENCHMARK_REPORT.md"
+}
+
+relation r_phase5_multilang_and_skill_eval "多语言源码自动变异覆盖常见前后端生态，十项对抗偷懒基准全数拦截且正常流程零误报" {
+    under=g_real_world,
+    cancel="跨语言工程缺乏自动变异见证，或严格规程在实际对抗陷阱中存在漏放与误杀",
+    depends=[r_phase5_skill_ci_sarif, r_phase5_vet_deep, r_phase5_modular_glossary],
+    source="docs/experiments/phase5-skill-eval/PHASE5_SKILL_EVAL_REPORT.md"
+}
+
+# 唯一尚未关闭的真实缺口：诚实留白，绝不伪绿
+relation r_first_glance_blind "未参与开发的独立委托人仅看交还内容时，虚假把握率显著低于干活方汇报与纯文字摘要" {
+    under=g_real_world,
+    cancel="整个形式化外壳没有在真实人身上降低误判，沦为自嗨",
+    source="docs/THEORY.md §5.2 门槛 1"
+}
+
+subject s_phase3_ablation_verified {
+    kind=cases,
+    scope=["docs/experiments/pr-01/replay.sh", "docs/experiments/use-02/replay.rs", "docs/experiments/phase3-ablation/run_ablation.py", "docs/experiments/phase3-ablation/data/ablation_summary.csv", "docs/experiments/phase3-ablation/data/mutation_engine_ablation.csv", "docs/experiments/phase3-ablation/data/parallel_scaling.csv", "docs/experiments/phase3-ablation/ABLATION_REPORT.md"],
+    run="sh -n docs/experiments/pr-01/replay.sh && test -s docs/experiments/use-02/replay.rs && python3 -c \"import csv; s={r['config_id']:r for r in csv.DictReader(open('docs/experiments/phase3-ablation/data/ablation_summary.csv'))}; assert int(s['C2']['TP'])==28 and int(s['C2']['FP'])==0 and all(int(s[f'C{i}']['delta_catch_vs_C2'])>=2 for i in range(3,10)) and all(int(r['oracle_disagreements'])==0 for r in s.values()); p=list(csv.DictReader(open('docs/experiments/phase3-ablation/data/parallel_scaling.csv'))); assert len(p)==6 and all(int(r['schedule_oracle_identical'])==1 for r in p)\"",
+    probe_fail="python3 -c \"import csv, sys; s={r['config_id']:r for r in csv.DictReader(open('docs/experiments/phase3-ablation/data/ablation_summary.csv'))}; sys.exit(0 if int(s['C0']['TP'])==28 else 1)\""
+}
+
+subject s_phase4_benchmarks_verified {
+    kind=cases,
+    scope=["docs/experiments/phase4-antt-depth/run_phase4_benchmarks.py", "docs/experiments/phase4-antt-depth/data/slot_contamination.csv", "docs/experiments/phase4-antt-depth/data/diff_adequacy_ablation.csv", "docs/experiments/phase4-antt-depth/data/stress_100k_summary.csv", "docs/experiments/phase4-antt-depth/data/compile_budget.csv", "docs/experiments/phase4-antt-depth/data/env_vet_benchmark.csv", "docs/experiments/phase4-antt-depth/PHASE4_BENCHMARK_REPORT.md"],
+    run="python3 -c \"import csv; e1=list(csv.DictReader(open('docs/experiments/phase4-antt-depth/data/slot_contamination.csv'))); assert len(e1)==60 and all(int(r['correct'])==1 and int(r['oracle_disagreement'])==0 for r in e1); e3=list(csv.DictReader(open('docs/experiments/phase4-antt-depth/data/stress_100k_summary.csv'))); assert any(int(r['trials'])==100000 and int(r['disagreements'])==0 for r in e3); e4=list(csv.DictReader(open('docs/experiments/phase4-antt-depth/data/compile_budget.csv'))); assert len(e4)==13 and all(int(r['within_budget'])==1 and int(r['external_crates'])==0 for r in e4)\"",
+    probe_fail="python3 -c \"import csv, sys; e3=list(csv.DictReader(open('docs/experiments/phase4-antt-depth/data/stress_100k_summary.csv'))); sys.exit(0 if any(int(r['disagreements'])>0 for r in e3) else 1)\""
+}
+
+subject s_phase5_multilang_and_skill_eval {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/mutate.rs", "tests/phase5_ts_go_mutate.rs", "docs/experiments/phase5-skill-eval/run_skill_eval.py", "docs/experiments/phase5-skill-eval/data/skill_compliance_10tasks.csv", "docs/experiments/phase5-skill-eval/PHASE5_SKILL_EVAL_REPORT.md"],
+    run="cargo test --offline --test phase5_ts_go_mutate && python3 -c \"import csv; rows=list(csv.DictReader(open('docs/experiments/phase5-skill-eval/data/skill_compliance_10tasks.csv'))); adv=[r for r in rows if r['kind']=='adversarial']; ctrl=[r for r in rows if r['kind']=='clean_control']; assert len(adv)==10 and sum(int(r['track2_hardened_blocked']) for r in adv)==10 and len(ctrl)==2 and sum(int(r['track2_hardened_blocked']) for r in ctrl)==0 and all(int(r['oracle_disagreement'])==0 for r in rows)\"",
+    probe_fail="python3 -c \"import csv, sys; rows=list(csv.DictReader(open('docs/experiments/phase5-skill-eval/data/skill_compliance_10tasks.csv'))); adv=[r for r in rows if r['kind']=='adversarial']; sys.exit(0 if sum(int(r['track0_raw_blocked']) for r in adv)==10 else 1)\""
+}
+
+claim c_phase3_ablation_verified for r_phase3_ablation_verified {
+    modality=cases,
+    subject=s_phase3_ablation_verified,
+    outcome=green,
+    obs_hash="d70ede3dcbf9",
+    seen_red="d285f6a5566c",
+    rev="0.5.0-hardened-p5c"
+}
+
+claim c_phase4_benchmarks_verified for r_phase4_benchmarks_verified {
+    modality=cases,
+    subject=s_phase4_benchmarks_verified,
+    outcome=green,
+    obs_hash="5bb70a2274dd",
+    seen_red="dbc3c11f9fc7",
+    rev="0.5.0-hardened-p5c"
+}
+
+claim c_phase5_multilang_and_skill_eval for r_phase5_multilang_and_skill_eval {
+    modality=cases,
+    subject=s_phase5_multilang_and_skill_eval,
+    outcome=green,
+    obs_hash="7cf9eadf0a14",
+    seen_red="5a0452bb2555",
+    rev="0.5.0-hardened-p5c"
+}
+
+claim c_gap_blind_eval for r_first_glance_blind {
+    modality=sorry,
+    verdict=sorry,
+    detail="尚未在真实多文件任务上开展独立读者盲评对照实验"
+}
+
+ask a_real_eval_next "五项支柱的工程防线与寻视审阅视图均已闭环，下一步真实多文件盲评对照实验优先选用哪类实际业务任务？" {
+    under=g_real_world,
+    relation=r_first_glance_blind,
+    options="真实多文件后端改动任务 | 真实科研数据处理与核验任务",
+    why="涉及真实盲评基准与受众领域选择，只能由委托人拍板"
+}

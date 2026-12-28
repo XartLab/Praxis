@@ -1,0 +1,106 @@
+# 支柱一：架构洁净与最小可信内核隔离
+
+tobe g_arch "核心核验引擎保持小而洁净、离线秒级可复核，外围代码改动无法污染核心" by=owner
+
+# 人类锁定的三层架构禁越红线（由 praxis vet 静态拦截，并受 .pins 与 --git-base 锁定）
+forbids f_kernel_no_cli "最小可信内核禁止依赖外围命令行实现" {
+    from="crates/praxis-kernel/**",
+    to="src/**"
+}
+forbids f_kernel_no_core "最小可信内核禁止反向依赖独立只读复核器" {
+    from="crates/praxis-kernel/**",
+    to="crates/praxis-core/**"
+}
+forbids f_core_no_cli "独立只读复核器禁止依赖外围命令行实现" {
+    from="crates/praxis-core/**",
+    to="src/**"
+}
+
+relation r_ref_oracle_and_build_id "独立无污染参照裁决与内核结论完全一致，且每条核验记录均绑定内核自身身份指纹" {
+    under=g_arch,
+    cancel="内核与独立参照裁决出现不一致结论，或换用不同内核构建产出旧日志而未被察觉",
+    source="PX 0.5 第三阶段加固 A1/A2/A7"
+}
+
+relation r_phase4_vet_and_compile_budget "离线仓级体检能按改动活跃度暴露未受管源码盲点，且十道离线门禁锁死零外部依赖与秒级复核" {
+    under=g_arch,
+    cancel="新增或高频改动的核心源码长期游离在契约范围之外，或引入外部依赖拖垮离线秒级复核优势",
+    source="PX 0.5 第四阶段加固 I26/I28 与门禁 10"
+}
+
+relation r_phase5_vet_deep "仓级体检可静态识别漏管本地引用、高频共改盲点与人类锁定的架构禁越边界" {
+    under=g_arch,
+    cancel="高频共改源码或跨模块越界依赖长期游离在契约范围之外而未被发现",
+    depends=[r_phase4_vet_and_compile_budget],
+    source="PX 0.5 第五阶段加固 #14"
+}
+
+relation r_phase5_modular_glossary "大型规格可拆分为无环多文件模块并统一锁定，受控术语豁免须经委托人批准防暗渡" {
+    under=g_arch,
+    cancel="规格文件膨胀难维护，或代理擅自塞入未批准的术语豁免与循环依赖",
+    source="PX 0.5 第五阶段加固 #16"
+}
+
+subject s_ref_oracle_and_build_id {
+    kind=property,
+    scope=["crates/praxis-kernel/build.rs", "crates/praxis-kernel/src/lib.rs", "crates/praxis-core/src/lib.rs", "crates/praxis-core/src/ref_oracle.rs", "crates/praxis-core/src/main.rs", "crates/praxis-core/tests/algebraic_laws_and_oracle.rs"],
+    run="cargo test --offline -p praxis-core --test algebraic_laws_and_oracle",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, depends=[r], cancel=\"z\" }\n' > \"$f\" && cargo run --offline --quiet -p praxis-core --bin praxis-core -- \"$f\" --cross-check; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
+subject s_phase4_vet_and_compile_budget {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/vet.rs", "src/main.rs", "devloop.sh", "tests/phase4_antt_depth.rs"],
+    run="cargo test --offline --test phase4_antt_depth i28_offline_repository_contract_vetting_pure_and_cli",
+    probe_fail="d=$(mktemp -d /tmp/px_pf_XXXXXX) && printf 'fn uncovered() {}\n' > \"$d/u.rs\" && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && cargo run --offline --quiet --bin praxis -- vet \"$d/a.px\" --root \"$d\" --fail-on-blindspots; rc=$?; rm -rf \"$d\"; exit $rc"
+}
+
+subject s_phase5_vet_deep {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/vet.rs", "src/doctor.rs", "tests/phase5_vet_deep.rs"],
+    run="cargo test --offline --test phase5_vet_deep",
+    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); os.makedirs(d+'/src/kernel'); os.makedirs(d+'/src/ui'); open(d+'/src/kernel/a.py','w').write('import ui.b\\n'); open(d+'/src/ui/b.py','w').write('X=1\\n'); q=chr(34); px=f'tobe g {q}x{q}\\nforbids f1 {{ from={q}src/kernel/**{q}, to={q}src/ui/**{q}, reason={q}no ui{q} }}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\nsubject s {{ kind=cases, scope=[{q}src/kernel/a.py{q},{q}src/ui/b.py{q}], run={q}test 1 -eq 1{q} }}\\n'; open(d+'/a.px','w').write(px); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; rc=subprocess.run([b,'vet',d+'/a.px','--root',d,'--fail-on-blindspots'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
+}
+
+subject s_phase5_modular_glossary {
+    kind=cases,
+    scope=["crates/praxis-kernel/src/module.rs", "crates/praxis-kernel/src/pin.rs", "crates/praxis-kernel/src/parser.rs", "crates/praxis-kernel/src/ir.rs", "tests/phase5_modular_glossary.rs"],
+    run="cargo test --offline --test phase5_modular_glossary",
+    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); q=chr(34); open(d+'/a.px','w').write(f'import {q}b.px{q}\\ntobe g {q}x{q}\\n'); open(d+'/b.px','w').write(f'import {q}a.px{q}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\n'); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; rc=subprocess.run([b,'check',d+'/a.px'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
+}
+
+claim c_ref_oracle_and_build_id for r_ref_oracle_and_build_id {
+    modality=general,
+    subject=s_ref_oracle_and_build_id,
+    outcome=green,
+    obs_hash="491a185f213e",
+    seen_red="86858b6d52a7",
+    rev="0.5.0-hardened-p5c"
+}
+
+claim c_phase4_vet_and_compile_budget for r_phase4_vet_and_compile_budget {
+    modality=cases,
+    subject=s_phase4_vet_and_compile_budget,
+    outcome=green,
+    obs_hash="2eb587980fcd",
+    seen_red="54c609b2db79",
+    rev="0.5.0-hardened-p5c"
+}
+
+claim c_phase5_vet_deep for r_phase5_vet_deep {
+    modality=cases,
+    subject=s_phase5_vet_deep,
+    outcome=green,
+    obs_hash="4c645acf25b4",
+    seen_red="60a13d03d37d",
+    rev="0.5.0-hardened-p5c"
+}
+
+claim c_phase5_modular_glossary for r_phase5_modular_glossary {
+    modality=cases,
+    subject=s_phase5_modular_glossary,
+    outcome=green,
+    obs_hash="7b60959bfe10",
+    seen_red="e10e7d6b8e7a",
+    rev="0.5.0-hardened-p5c"
+}

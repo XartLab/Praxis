@@ -733,7 +733,7 @@ def main():
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = list(rows[0].keys())
     with OUT_CSV.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
 

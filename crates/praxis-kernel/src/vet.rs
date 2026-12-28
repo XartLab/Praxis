@@ -268,19 +268,35 @@ fn extract_rust_imports(
                     }
                 }
             } else if let Some((first_crate, rest_path)) = stmt.split_once("::") {
-                // Workspace local crate match: e.g., `crates/<crate-name>/src/<mod>.rs`
-                let crate_dash = first_crate.trim().replace('_', "-");
-                let crate_under = first_crate.trim();
-                for cand_root in [
+                let first = first_crate.trim();
+                if matches!(first, "std" | "core" | "alloc") {
+                    continue;
+                }
+                // Workspace local crate match: prefer `crates/<crate-name>/src` when present;
+                // only fall back to root `src/` when no dedicated workspace member crate exists.
+                let crate_dash = first.replace('_', "-");
+                let member_roots = [
                     format!("crates/{crate_dash}/src"),
-                    format!("crates/{crate_under}/src"),
-                    "src".to_string(),
-                ] {
-                    if !repo_files.contains(&format!("{cand_root}/lib.rs"))
-                        && !repo_files.contains(&format!("{cand_root}/main.rs"))
+                    format!("crates/{first}/src"),
+                ];
+                let mut matched_member_root = false;
+                let mut candidate_roots: Vec<String> = Vec::new();
+                for mr in &member_roots {
+                    if repo_files.contains(&format!("{mr}/lib.rs"))
+                        || repo_files.contains(&format!("{mr}/main.rs"))
                     {
-                        continue;
+                        matched_member_root = true;
+                        if !candidate_roots.contains(mr) {
+                            candidate_roots.push(mr.clone());
+                        }
                     }
+                }
+                if !matched_member_root
+                    && (repo_files.contains("src/lib.rs") || repo_files.contains("src/main.rs"))
+                {
+                    candidate_roots.push("src".to_string());
+                }
+                for cand_root in candidate_roots {
                     for segs in expand_rust_use_paths(rest_path) {
                         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
                         if let Some(hit) = resolve_rust_segments(&cand_root, &refs, repo_files) {

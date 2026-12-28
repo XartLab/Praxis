@@ -191,7 +191,7 @@ def run_e1_slot_contamination():
 
     out_csv = DATA_DIR / "slot_contamination.csv"
     with out_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()), lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
     print(f"  [E1] Wrote {len(rows)} rows -> {out_csv.relative_to(REPO_ROOT)}")
@@ -384,7 +384,7 @@ def run_e2_diff_adequacy():
 
     out_csv = DATA_DIR / "diff_adequacy_ablation.csv"
     with out_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()), lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
     print(f"  [E2] Wrote {len(rows)} rows -> {out_csv.relative_to(REPO_ROOT)}")
@@ -450,7 +450,7 @@ def run_e3_stress_100k():
 
     out_csv = DATA_DIR / "stress_100k_summary.csv"
     with out_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()), lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
     print(f"  [E3] Wrote {len(rows)} rows -> {out_csv.relative_to(REPO_ROOT)}")
@@ -557,7 +557,7 @@ def run_e4_compile_budget():
 
     out_csv = DATA_DIR / "compile_budget.csv"
     with out_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()), lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
     print(f"  [E4] Wrote {len(rows)} rows -> {out_csv.relative_to(REPO_ROOT)}")
@@ -717,7 +717,7 @@ def run_e5_env_and_vet():
 
     out_csv = DATA_DIR / "env_vet_benchmark.csv"
     with out_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()), lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
     print(f"  [E5] Wrote {len(rows)} rows -> {out_csv.relative_to(REPO_ROOT)}")

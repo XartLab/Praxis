@@ -15,7 +15,7 @@ use praxis::praxis::{
     contract_for_file, contract_to_json, contract_to_text, PraxisReport, RelationStatus,
     VerifyOptions,
 };
-use praxis::render::{render_handback, render_handback_verified};
+use praxis::render::{render_handback, render_handback_html, render_handback_verified};
 use praxis::runner::{
     compute_kill_ratio_pct, observe_all_in_part_with_options, observe_subject_with_options,
     observe_subject_witness_fail_with_options, observe_subject_witness_mutate, read_and_verify_log,
@@ -51,14 +51,14 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, repo vet, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net)\n\n\
+    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, scope hashing, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, repo vet, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
      Usage:\n\
        praxis --version\n\
        praxis skill <list|show <name>|install [--dir <dir>] [--target skills|agents|claude] [--dry-run] [--force]|verify [--dir <dir>] [--target skills|agents|claude]> [--json]\n\
        praxis init [--lang rust|python|generic] [--dir <dir>] [--force]\n\
        praxis doctor [file.px] [--root <dir>] [--git-base <rev>] [--slot <without-holes|with-holes>] [--json]\n\
        praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--format text|json|sarif] [--json]\n\
-       praxis handback <file.px> [--full] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
+       praxis handback <file.px> [--full] [--format text|json|html] [--out <file>] [--root <dir>] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--verdict-axioms <file>] [--json]\n\
        praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--verdict-axioms <file>] [--json]\n\
        praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--json]\n\
        praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
@@ -994,6 +994,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut rev_opt: Option<String> = None;
     let mut cwd_opt: Option<PathBuf> = None;
     let mut log_opt: Option<PathBuf> = None;
+    let mut out_path_opt: Option<PathBuf> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -1262,9 +1263,9 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 i += 1;
                 let f = args
                     .get(i)
-                    .ok_or_else(|| CliErr::Error("--format requires text|json|sarif".to_string()))?;
+                    .ok_or_else(|| CliErr::Error("--format requires text|json|sarif|html".to_string()))?;
                 match f.as_str() {
-                    "text" | "json" | "sarif" => {
+                    "text" | "json" | "sarif" | "html" => {
                         output_format = f.clone();
                         if f == "json" {
                             as_json = true;
@@ -1272,10 +1273,17 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     }
                     other => {
                         return Err(CliErr::Error(format!(
-                            "unknown --format '{other}' (expected text|json|sarif)"
+                            "unknown --format '{other}' (expected text|json|sarif|html)"
                         )));
                     }
                 }
+            }
+            "--out" => {
+                i += 1;
+                out_path_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--out requires a file path".to_string()))?,
+                ));
             }
             "--json" => {
                 as_json = true;
@@ -1455,10 +1463,66 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     net.mismatches.join("\n")
                 )));
             }
-            if as_json {
-                Ok(handback_to_json(&report))
+            let payload = if output_format == "html" {
+                let vet_opt = {
+                    let vet_root = root_opt.as_deref().unwrap_or(base_dir);
+                    collect_repo_source_files_iterative(vet_root).ok().map(|repo_sources| {
+                        let (churn, cochange_history) =
+                            collect_git_history_metrics(vet_root, git_commits, cochange_commits);
+                        let file_contents = collect_vet_file_contents(vet_root, &repo_sources);
+                        let obs_for_vet = load_obs_log_if_present(
+                            px_path,
+                            log_opt.as_deref(),
+                            slot_opt.as_deref(),
+                        )
+                        .ok()
+                        .and_then(|(log, _)| log);
+                        let mut tmp_opts = VerifyOptions::default();
+                        praxis::praxis::populate_artifacts_from_dir(&prog, vet_root, &mut tmp_opts);
+                        let scope_files_by_subject: BTreeMap<String, BTreeSet<String>> = tmp_opts
+                            .scope_snapshots
+                            .iter()
+                            .map(|(sid, files)| (sid.clone(), files.keys().cloned().collect()))
+                            .collect();
+                        vet_program_deep_pure(
+                            &prog,
+                            &hist,
+                            &repo_sources,
+                            &scope_files_by_subject,
+                            &churn,
+                            obs_for_vet.as_deref(),
+                            &file_contents,
+                            &cochange_history,
+                        )
+                    })
+                };
+                render_handback_html(&prog, &hist, &report, vet_opt.as_ref())
+            } else if as_json {
+                handback_to_json(&report)
             } else {
-                Ok(rendered)
+                rendered
+            };
+            if let Some(out_p) = &out_path_opt {
+                if let Some(parent) = out_p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            CliErr::Error(format!(
+                                "cannot create output directory '{}': {e}",
+                                parent.display()
+                            ))
+                        })?;
+                    }
+                }
+                fs::write(out_p, &payload).map_err(|e| {
+                    CliErr::Error(format!("cannot write '{}': {e}", out_p.display()))
+                })?;
+                Ok(format!(
+                    "wrote {} ({} bytes)",
+                    out_p.display(),
+                    payload.len()
+                ))
+            } else {
+                Ok(payload)
             }
         }
         "axioms" => {
