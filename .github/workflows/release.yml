@@ -1,0 +1,56 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing v* tag to publish (release is blocked if ci or trust-anchor is red)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  trust-anchor:
+    uses: ./.github/workflows/praxis-core.yml
+
+  release:
+    name: Publish release (only when ci & trust-anchor are green)
+    needs: [ci, trust-anchor]
+    if: ${{ success() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release binaries
+        run: |
+          RUSTFLAGS="-D warnings" cargo build --workspace --offline --release --bins
+      - name: Verify release tag and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          case "${TAG}" in
+            v*) ;;
+            *)
+              echo "Refusing to publish non-v* tag: ${TAG}" >&2
+              exit 1
+              ;;
+          esac
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping duplicate creation."
+          else
+            gh release create "${TAG}"               target/release/praxis               target/release/praxis-core               --title "Praxis ${TAG}"               --generate-notes
+          fi
