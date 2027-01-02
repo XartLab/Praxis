@@ -9,7 +9,7 @@
 //!   human `ask` items — NEVER auto-generating false `forbids` rules from one-way imports.
 
 use crate::anchor::extract_candidate_anchors_for_file;
-use crate::ir::escape_str;
+use praxis_kernel::ir::escape_str;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Risk tier assigned to each repository source file (`R0` minimal .. `R4` critical hotspot).
@@ -177,6 +177,10 @@ pub fn extract_local_imports_hint(
             let mut cands = vec![
                 format!("{cleaned}.py"),
                 format!("{cleaned}/__init__.py"),
+                format!("src/{cleaned}.py"),
+                format!("src/{cleaned}/__init__.py"),
+                format!("lib/{cleaned}.py"),
+                format!("lib/{cleaned}/__init__.py"),
             ];
             if !parent_dir.is_empty() {
                 cands.push(format!("{parent_dir}/{cleaned}.py"));
@@ -278,6 +282,105 @@ fn classify_tier(risk_score: usize, churn: usize, fan_in: usize, line_count: usi
     }
 }
 
+/// Returns `true` when `path` belongs to a test suite, fixture directory, or benchmark harness
+/// rather than production domain code.
+pub fn is_test_or_fixture_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.trim_start_matches("./");
+    if trimmed.starts_with("tests/")
+        || trimmed.starts_with("test/")
+        || trimmed.starts_with("__tests__/")
+        || trimmed.starts_with("fixtures/")
+        || trimmed.starts_with("benchmarks/")
+        || trimmed.starts_with("benches/")
+        || trimmed.contains("/tests/")
+        || trimmed.contains("/test/")
+        || trimmed.contains("/__tests__/")
+        || trimmed.contains("/fixtures/")
+    {
+        return true;
+    }
+    let fname = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    fname == "conftest.py"
+        || fname.starts_with("test_")
+        || fname.ends_with("_test.py")
+        || fname.ends_with("_test.rs")
+        || fname.ends_with("_test.go")
+        || fname.ends_with(".test.ts")
+        || fname.ends_with(".test.tsx")
+        || fname.ends_with(".test.js")
+        || fname.ends_with(".test.jsx")
+        || fname.ends_with(".spec.ts")
+        || fname.ends_with(".spec.tsx")
+        || fname.ends_with(".spec.js")
+        || fname.ends_with(".spec.jsx")
+}
+
+/// Convert a source path or project slug into a plain, zero-jargon human-readable phrase
+/// (no slashes, extensions, underscores, camelCase, or denylisted technical tokens).
+pub fn human_module_label(raw: &str, fallback_zh: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let stripped = norm
+        .trim_start_matches("./")
+        .trim_start_matches("src/")
+        .trim_start_matches("lib/")
+        .trim_start_matches("pkg/")
+        .trim_start_matches("crates/")
+        .trim_start_matches("app/");
+    let without_ext = match stripped.rsplit_once('.') {
+        Some((stem, ext))
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "h" | "cpp" | "java" | "kt"
+            ) =>
+        {
+            stem
+        }
+        _ => stripped,
+    };
+
+    let empty_allow = BTreeSet::new();
+    let mut words: Vec<String> = Vec::new();
+    for seg in without_ext.split(['/', '_', '-', '.']) {
+        if seg.is_empty() || seg == "__init__" || seg == "mod" || seg == "index" || seg == "src" {
+            continue;
+        }
+        // Split camelCase / PascalCase into lowercase plain words so scan_jargon never flags them.
+        let mut cur = String::new();
+        for ch in seg.chars() {
+            if ch.is_ascii_uppercase() && !cur.is_empty() {
+                words.push(cur.to_ascii_lowercase());
+                cur.clear();
+            }
+            if ch.is_ascii_alphanumeric() {
+                cur.push(ch.to_ascii_lowercase());
+            }
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+    }
+
+    // Filter out any individual word flagged by the kernel's jargon scanner.
+    let mut clean: Vec<String> = Vec::new();
+    for w in words {
+        let mut leaks = Vec::new();
+        praxis_kernel::praxis::scan_jargon(&w, 1, "label", &empty_allow, &mut leaks);
+        if leaks.is_empty() && !clean.contains(&w) {
+            clean.push(w);
+        }
+        if clean.len() >= 3 {
+            break;
+        }
+    }
+
+    if clean.is_empty() {
+        fallback_zh.to_string()
+    } else {
+        clean.join(" ")
+    }
+}
+
 /// Compute an `OnboardReport` from pre-extracted per-file metrics (fast path for large repos).
 pub fn compute_onboard_from_inputs(
     inputs: &[OnboardFileInput],
@@ -353,7 +456,24 @@ pub fn compute_onboard_from_inputs(
     });
 
     let take_count = top_n.max(1).min(scored.len());
-    let selected_hotspots = scored[..take_count].to_vec();
+    // Prefer production source files for selected hotspots; only backfill with test files
+    // when the repository has fewer than `take_count` production files.
+    let mut selected_hotspots: Vec<FileRiskScore> = scored
+        .iter()
+        .filter(|f| !is_test_or_fixture_path(&f.path))
+        .take(take_count)
+        .cloned()
+        .collect();
+    if selected_hotspots.len() < take_count {
+        let need = take_count - selected_hotspots.len();
+        selected_hotspots.extend(
+            scored
+                .iter()
+                .filter(|f| is_test_or_fixture_path(&f.path))
+                .take(need)
+                .cloned(),
+        );
+    }
     let generated_px = generate_starter_px(project_name, &selected_hotspots);
 
     OnboardReport {
@@ -390,16 +510,17 @@ pub fn compute_onboard_from_sources(
 }
 
 fn generate_starter_px(project_name: &str, hotspots: &[FileRiskScore]) -> String {
+    let proj_label = human_module_label(project_name, "当前项目");
     let mut out = String::new();
     out.push_str(&format!(
         "# Praxis Onboarding Draft for {project_name}\n\
-         # Generated by `praxis onboard` (R0-R4 hotspot ranking; zero auto-forbids).\n\
+         # Generated by `praxis onboard` (R0-R4 production hotspot ranking; zero auto-forbids).\n\
          # Review every promise below with the human owner before pinning (`praxis pin`).\n\n"
     ));
 
     out.push_str(&format!(
-        "tobe t_core_reliability \"{} 的关键核心模块在持续演进中始终守住人确认的边界与结果正确性\" by=owner\n\n",
-        escape_str(project_name)
+        "tobe t_core_reliability \"{} 的关键核心能力在持续演进中始终守住人确认的边界与结果正确性\" by=owner\n\n",
+        escape_str(&proj_label)
     ));
 
     let mut used_ids = BTreeSet::new();
@@ -413,6 +534,7 @@ fn generate_starter_px(project_name: &str, hotspots: &[FileRiskScore]) -> String
         let subj_id = format!("s_hotspot_{slug}");
         let claim_id = format!("c_hotspot_{slug}_init");
         let ask_id = format!("a_hotspot_{slug}_confirm");
+        let human_name = human_module_label(&hs.path, &format!("第 {} 号核心组件", idx + 1));
 
         out.push_str(&format!(
             "# Hotspot #{}: {} ({})\n",
@@ -421,13 +543,13 @@ fn generate_starter_px(project_name: &str, hotspots: &[FileRiskScore]) -> String
             hs.rationale
         ));
         out.push_str(&format!(
-            "relation {rel_id} \"核心模块 {} 在改动后依然守住其对外承诺的业务边界，不静默破坏调用方\" {{\n",
-            escape_str(&hs.path)
+            "relation {rel_id} \"核心单元「{}」在改动后依然守住其对外承诺的业务边界，不静默破坏依赖方\" {{\n",
+            escape_str(&human_name)
         ));
         out.push_str("  under=t_core_reliability,\n");
         out.push_str(&format!(
-            "  cancel=\"一旦 {} 的核心契约被悄悄打破，依赖它的 {} 个下游模块或高频变更链路将直接失守\",\n",
-            escape_str(&hs.path),
+            "  cancel=\"一旦「{}」的核心承诺被悄悄打破，依赖它的 {} 处下游链路或高频变更路径将直接失守\",\n",
+            escape_str(&human_name),
             hs.fan_in
         ));
         out.push_str("  source=verifier_proposed,\n");
@@ -457,12 +579,12 @@ fn generate_starter_px(project_name: &str, hotspots: &[FileRiskScore]) -> String
         out.push_str("}\n\n");
 
         out.push_str(&format!(
-            "ask {ask_id} \"请确认 {} 最不能被破坏的一条业务底线是什么，以及哪些旧方案禁止走回头路？\" {{\n",
-            escape_str(&hs.path)
+            "ask {ask_id} \"请确认「{}」最不能被破坏的一条业务底线是什么，以及哪些旧方案禁止走回头路？\" {{\n",
+            escape_str(&human_name)
         ));
         out.push_str("  under=t_core_reliability,\n");
         out.push_str(&format!("  relation={rel_id},\n"));
-        out.push_str("  why=\"该文件处于高风险热点队列，需要先由人定界再锁定契约\"\n");
+        out.push_str("  why=\"该组件处于高风险热点队列，需要先由人定界再锁定契约\"\n");
         out.push_str("}\n\n");
     }
 

@@ -3,18 +3,20 @@ members = [
     ".",
     "crates/praxis-kernel",
     "crates/praxis-core",
+    "crates/praxis-tools",
 ]
 resolver = "2"
 
 [package]
 name = "praxis"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 publish = false
-description = "PX 0.5 minimal pure-Rust kernel for practice-grounded verification, historicity, modality discipline, MUS/MCS conflict analysis, anti-tamper pins, and human circumspection handback"
+description = "PX 0.6 minimal pure-Rust Possibility-Space Scale & practice-grounded verification kernel (zero external crates, zero unsafe, zero TCB I/O)"
 
 [dependencies]
 praxis-kernel = { path = "crates/praxis-kernel" }
+praxis-tools = { path = "crates/praxis-tools" }
 
 [lib]
 name = "praxis"

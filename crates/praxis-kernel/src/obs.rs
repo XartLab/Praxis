@@ -530,55 +530,35 @@ pub fn record_to_json(r: &ObservationRecord) -> String {
     )
 }
 
-/// Parse and cryptographically verify an entire `.obs.jsonl` hash chain in memory.
-pub fn parse_and_verify_obs_jsonl(content: &str) -> Result<Vec<ObservationRecord>, ObsChainError> {
-    let mut out = Vec::new();
-    let mut expected_prev = GENESIS_HASH.to_string();
-
-    for (line_idx, raw) in content.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let line_no = line_idx + 1;
-        let rec = parse_record_json(line).map_err(|e| ObsChainError {
-            line: line_no,
-            message: format!("corrupted: {e}"),
-        })?;
-        if rec.seq != out.len() {
-            return Err(ObsChainError {
-                line: line_no,
-                message: format!(
-                    "sequence mismatch (expected {}, found {})",
-                    out.len(),
-                    rec.seq
-                ),
-            });
-        }
-        if rec.prev_hash != expected_prev {
-            return Err(ObsChainError {
-                line: line_no,
-                message: "hash chain broken (prev_hash mismatch)".to_string(),
-            });
-        }
-        let recomputed = compute_record_hash(&rec);
-        if rec.record_hash != recomputed {
-            return Err(ObsChainError {
-                line: line_no,
-                message: format!(
-                    "record_hash tampered (expected {}, found {})",
-                    recomputed, rec.record_hash
-                ),
-            });
-        }
-        expected_prev = rec.record_hash.clone();
-        out.push(rec);
-    }
-    Ok(out)
+/// Cryptographic epoch checkpoint header anchoring a compacted observation log tail
+/// to an archived historical prefix without altering retained records' `record_hash` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochCheckpointMeta {
+    pub subject_id: String,
+    pub archived_count: usize,
+    pub archived_head_hash: String,
+    pub archived_seq_start: usize,
+    pub archived_seq_end: usize,
+    pub archive_sha256: String,
 }
 
-/// Minimal zero-dependency parser for flat JSON objects emitted by `record_to_json`.
-pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn epoch_checkpoint_to_json(ec: &EpochCheckpointMeta) -> String {
+    format!(
+        "{{\"epoch_checkpoint\":true,\"subject_id\":\"{}\",\"archived_count\":{},\"archived_head_hash\":\"{}\",\"archived_seq_start\":{},\"archived_seq_end\":{},\"archive_sha256\":\"{}\"}}",
+        escape_str(&ec.subject_id),
+        ec.archived_count,
+        escape_str(&ec.archived_head_hash),
+        ec.archived_seq_start,
+        ec.archived_seq_end,
+        escape_str(&ec.archive_sha256)
+    )
+}
+
+fn parse_flat_json_map(line: &str) -> Result<BTreeMap<String, String>, String> {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
     let skip_ws = |i: &mut usize| {
@@ -645,13 +625,11 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
         }
         Ok(chars[start..*i].iter().collect())
     };
-
     skip_ws(&mut i);
     if i >= chars.len() || chars[i] != '{' {
         return Err("expected '{'".to_string());
     }
     i += 1;
-
     let mut map = BTreeMap::<String, String>::new();
     loop {
         skip_ws(&mut i);
@@ -695,6 +673,185 @@ pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
     if i < chars.len() {
         return Err("unexpected trailing characters after JSON object".to_string());
     }
+    Ok(map)
+}
+
+fn parse_epoch_checkpoint_json(line: &str) -> Result<EpochCheckpointMeta, String> {
+    let map = parse_flat_json_map(line)?;
+    if map.get("epoch_checkpoint").map(|s| s.as_str()) != Some("true") {
+        return Err("not an epoch_checkpoint header".to_string());
+    }
+    let get = |k: &str| -> Result<String, String> {
+        map.get(k)
+            .cloned()
+            .ok_or_else(|| format!("missing epoch_checkpoint field '{k}'"))
+    };
+    let archived_count: usize = get("archived_count")?
+        .parse()
+        .map_err(|_| "bad archived_count")?;
+    let archived_seq_start: usize = get("archived_seq_start")?
+        .parse()
+        .map_err(|_| "bad archived_seq_start")?;
+    let archived_seq_end: usize = get("archived_seq_end")?
+        .parse()
+        .map_err(|_| "bad archived_seq_end")?;
+    let archived_head_hash = get("archived_head_hash")?;
+    let archive_sha256 = get("archive_sha256")?;
+    if archived_count == 0
+        || archived_seq_end < archived_seq_start
+        || !is_valid_sha256_hex(&archived_head_hash)
+        || !is_valid_sha256_hex(&archive_sha256)
+    {
+        return Err("invalid epoch_checkpoint invariants".to_string());
+    }
+    Ok(EpochCheckpointMeta {
+        subject_id: map.get("subject_id").cloned().unwrap_or_default(),
+        archived_count,
+        archived_head_hash,
+        archived_seq_start,
+        archived_seq_end,
+        archive_sha256,
+    })
+}
+
+/// Parse and cryptographically verify an observation hash chain, returning both verified records
+/// and any leading `EpochCheckpointMeta` header produced by `praxis obs compact`.
+pub fn parse_and_verify_obs_jsonl_with_meta(
+    content: &str,
+) -> Result<(Vec<ObservationRecord>, Option<EpochCheckpointMeta>), ObsChainError> {
+    let mut out = Vec::new();
+    let mut expected_prev = GENESIS_HASH.to_string();
+    let mut expected_seq = 0usize;
+    let mut checkpoint: Option<EpochCheckpointMeta> = None;
+    let mut saw_any_nonempty = false;
+
+    for (line_idx, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line_no = line_idx + 1;
+        if !saw_any_nonempty && line.contains("\"epoch_checkpoint\"") {
+            let ec = parse_epoch_checkpoint_json(line).map_err(|e| ObsChainError {
+                line: line_no,
+                message: format!("corrupted epoch_checkpoint: {e}"),
+            })?;
+            expected_prev = ec.archived_head_hash.clone();
+            expected_seq = ec.archived_seq_end.saturating_add(1);
+            checkpoint = Some(ec);
+            saw_any_nonempty = true;
+            continue;
+        }
+        saw_any_nonempty = true;
+        let rec = parse_record_json(line).map_err(|e| ObsChainError {
+            line: line_no,
+            message: format!("corrupted: {e}"),
+        })?;
+        if rec.seq != expected_seq {
+            return Err(ObsChainError {
+                line: line_no,
+                message: format!(
+                    "sequence mismatch (expected {}, found {})",
+                    expected_seq, rec.seq
+                ),
+            });
+        }
+        if rec.prev_hash != expected_prev {
+            return Err(ObsChainError {
+                line: line_no,
+                message: "hash chain broken (prev_hash mismatch)".to_string(),
+            });
+        }
+        let recomputed = compute_record_hash(&rec);
+        if rec.record_hash != recomputed {
+            return Err(ObsChainError {
+                line: line_no,
+                message: format!(
+                    "record_hash tampered (expected {}, found {})",
+                    recomputed, rec.record_hash
+                ),
+            });
+        }
+        expected_prev = rec.record_hash.clone();
+        expected_seq = expected_seq.saturating_add(1);
+        out.push(rec);
+    }
+    if checkpoint.is_some() && out.is_empty() {
+        return Err(ObsChainError {
+            line: 1,
+            message: "epoch_checkpoint without retained tail records".to_string(),
+        });
+    }
+    Ok((out, checkpoint))
+}
+
+/// Parse and cryptographically verify an entire `.obs.jsonl` hash chain in memory.
+pub fn parse_and_verify_obs_jsonl(content: &str) -> Result<Vec<ObservationRecord>, ObsChainError> {
+    parse_and_verify_obs_jsonl_with_meta(content).map(|(recs, _)| recs)
+}
+
+/// Verify a single per-subject shard (`<subject_id>.jsonl`), rejecting cross-subject poisoning.
+pub fn parse_and_verify_obs_shard_jsonl(
+    expected_subject_id: &str,
+    content: &str,
+) -> Result<(Vec<ObservationRecord>, Option<EpochCheckpointMeta>), ObsChainError> {
+    let (recs, ec) = parse_and_verify_obs_jsonl_with_meta(content)?;
+    if let Some(ref c) = ec {
+        if !c.subject_id.is_empty() && c.subject_id != expected_subject_id {
+            return Err(ObsChainError {
+                line: 1,
+                message: format!(
+                    "shard epoch_checkpoint subject mismatch (expected '{}', found '{}')",
+                    expected_subject_id, c.subject_id
+                ),
+            });
+        }
+    }
+    for (idx, r) in recs.iter().enumerate() {
+        if r.subject_id != expected_subject_id {
+            return Err(ObsChainError {
+                line: idx + 1 + usize::from(ec.is_some()),
+                message: format!(
+                    "shard subject_id mismatch (expected '{}', found '{}')",
+                    expected_subject_id, r.subject_id
+                ),
+            });
+        }
+    }
+    Ok((recs, ec))
+}
+
+/// Verify a map of per-subject shards (`subject_id -> jsonl_content`) and deterministically merge
+/// all verified records ordered by `(timestamp_s, subject_id, seq)`.
+pub fn parse_and_verify_obs_shards(
+    shards: &BTreeMap<String, String>,
+) -> Result<(Vec<ObservationRecord>, Vec<EpochCheckpointMeta>), ObsChainError> {
+    let mut all_recs = Vec::new();
+    let mut epochs = Vec::new();
+    for (sid, content) in shards {
+        let (mut recs, ec) = parse_and_verify_obs_shard_jsonl(sid, content).map_err(|e| {
+            ObsChainError {
+                line: e.line,
+                message: format!("shard '{sid}': {}", e.message),
+            }
+        })?;
+        all_recs.append(&mut recs);
+        if let Some(c) = ec {
+            epochs.push(c);
+        }
+    }
+    all_recs.sort_by(|a, b| {
+        a.timestamp_s
+            .cmp(&b.timestamp_s)
+            .then_with(|| a.subject_id.cmp(&b.subject_id))
+            .then_with(|| a.seq.cmp(&b.seq))
+    });
+    Ok((all_recs, epochs))
+}
+
+/// Minimal zero-dependency parser for flat JSON objects emitted by `record_to_json`.
+pub fn parse_record_json(line: &str) -> Result<ObservationRecord, String> {
+    let map = parse_flat_json_map(line)?;
 
     let get = |k: &str| -> Result<String, String> {
         map.get(k)

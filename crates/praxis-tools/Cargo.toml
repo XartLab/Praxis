@@ -1,0 +1,9 @@
+[package]
+name = "praxis-tools"
+version = "0.6.0"
+edition = "2021"
+publish = false
+description = "Zero-I/O, zero-unsafe, zero-external-crate analysis, static projection, rendering, mutation, and reporting suite for Praxis (outside PRAXIS_KERNEL_BUILD_ID TCB)"
+
+[dependencies]
+praxis-kernel = { path = "../praxis-kernel" }

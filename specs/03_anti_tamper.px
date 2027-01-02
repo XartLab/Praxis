@@ -4,137 +4,109 @@ tobe g_anti_tamper "已定要求、源码范围、实机日志与版本基线层
 
 relation r_anti_tamper "静默修改已锁定的关系、检验命令、外部产物或运行日志时当场拒收" {
     under=g_anti_tamper,
+    tier=core,
     cancel="干活方可以偷偷改松要求或改写测试来消红",
     source="docs/THEORY.md §5.2 变异类(v)"
 }
 
 relation r_claim_log_binding "每条保住声明都密码学绑定到新鲜的实机运行记录，并由独立只读复核器验真" {
     under=g_anti_tamper,
+    tier=core,
     cancel="干活方可以压根不跑观测命令或在改坏产物后沿用旧绿灯",
     depends=[r_anti_tamper],
-    source="PX 0.5 原位加固 M1/M2"
+    source="PX 0.5 原位加固"
 }
 
 relation r_scope_binding "多文件实现源码的任意改动都会立刻令旧绿灯过期，动手改代码前可先查明受控要求" {
     under=g_anti_tamper,
+    tier=core,
     cancel="干活方改了实现代码却不改检验命令，旧绿灯继续蒙混过关",
     depends=[r_claim_log_binding],
-    source="PX 0.5 第二阶段加固 P2-1"
+    source="PX 0.5 第二阶段加固"
 }
 
 relation r_git_trust_anchor "即使删掉或重写本地锁文件，篡改受保护版本库基线中的已定要求仍会被当场拒收" {
     under=g_anti_tamper,
+    tier=core,
     cancel="干活方在同一工作区删锁重签就能绕过防篡改保护",
     depends=[r_anti_tamper],
-    source="PX 0.5 第二阶段加固 P2-2"
+    source="PX 0.5 第二阶段加固"
 }
 
 relation r_mutation_witness_and_parallel "自动源码变异见证在并发与单线程下结果一致，能拦下串通假探针与弱检查" {
     under=g_anti_tamper,
+    tier=core,
     cancel="干活方用串通假探针或只测无关日志的弱检查骗过双见证，或并发调度改变核验结果",
     depends=[r_scope_binding, r_seen_red_dual],
-    source="PX 0.5 第三阶段加固 A4/A5/A6"
+    source="PX 0.5 第三阶段加固"
 }
 
 relation r_phase4_slot_adequacy_hygiene "探索留白与严格验收分槽隔离防回放，增量变异达标且观测全程防暗改源码" {
     under=g_anti_tamper,
+    tier=core,
     cancel="探索期留白记录混入正式验收、弱检查蒙混过关，或检验过程依赖隐蔽环境及暗改被测源码",
     depends=[r_mutation_witness_and_parallel, r_ref_oracle_and_build_id],
-    source="PX 0.5 第四阶段加固 I23/I24/I25/I27"
+    source="PX 0.5 第四阶段加固"
 }
 
-subject s_mut_v {
+# 纯测试层互斥主体（覆盖防篡改、双槽隔离、变异见证与 P1-A/P1-B 集成测试）
+subject s_anti_tamper_suite {
     kind=cases,
-    scope=["crates/praxis-kernel/src/pin.rs", "src/pin.rs", "tests/kernel_v05.rs"],
-    run="cargo test --offline --test kernel_v05 mutation_v_and_gap5_cli_pin_tamper_exit3_and_observe_replay",
-    probe_fail="d=$(mktemp -d /tmp/px_pf_XXXXXX) && printf 'tobe g \"x\"\nrelation r \"orig\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && cargo run --offline --quiet --bin praxis -- pin \"$d/a.px\" && printf 'tobe g \"x\"\nrelation r \"tampered\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && cargo run --offline --quiet --bin praxis -- check \"$d/a.px\"; rc=$?; rm -rf \"$d\"; exit $rc"
-}
-
-subject s_obs_binding_core {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/obs.rs", "crates/praxis-kernel/src/praxis.rs", "crates/praxis-core/src/main.rs", "tests/hardening_rattle_ssot.rs"],
-    run="cargo test --offline --test hardening_rattle_ssot m1_m2_praxis_core_clean_obs_binding_tamper_and_stale_detection",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis-core -- \"$f\" --require-obs-log; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_scope_binding {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/obs.rs", "crates/praxis-kernel/src/praxis.rs", "src/lib.rs", "src/praxis.rs", "crates/praxis-core/src/main.rs", "tests/fuzz_and_phase2.rs"],
-    run="cargo test --offline --test fuzz_and_phase2 p2_1_scope_binding_staleness_invalid_scope_and_pre_edit_contract",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, scope=[\"../escape.rs\"], run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_git_trust_anchor {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/pin.rs", "crates/praxis-kernel/src/trust.rs", "src/pin.rs", "crates/praxis-core/src/main.rs", "tests/fuzz_and_phase2.rs"],
-    run="cargo test --offline --test fuzz_and_phase2 p2_2_git_base_trust_anchor_blocks_deleted_or_repinned_pins",
-    probe_fail="d=$(mktemp -d /tmp/px_pf_XXXXXX) && git -C \"$d\" init -q && git -C \"$d\" config user.email t@t && git -C \"$d\" config user.name t && printf 'tobe g \"x\"\nrelation r \"orig\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && git -C \"$d\" add a.px && git -C \"$d\" commit -q -m init && printf 'tobe g \"x\"\nrelation r \"drifted\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && cargo run --offline --quiet --bin praxis-core -- \"$d/a.px\" --git-base HEAD; rc=$?; rm -rf \"$d\"; exit $rc"
-}
-
-subject s_mutation_witness_and_parallel {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/mutate.rs", "crates/praxis-kernel/src/praxis.rs", "src/runner.rs", "tests/phase3_mutation_and_ablation.rs"],
-    run="cargo test --offline --test phase3_mutation_and_ablation i17_i18_i19_mutation_witness_integrity_strict_lane_and_build_drift && cargo test --offline --test phase3_mutation_and_ablation i21_i22_end_to_end_witness_mutate_python_and_schedule_oracle_and_in_part && cargo test --offline --test phase3_mutation_and_ablation i21_end_to_end_witness_mutate_real_rust_project",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet -p praxis-core --bin praxis-core -- \"$f\" --require-mutation-witness; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_phase4_slot_adequacy_hygiene {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/obs.rs", "crates/praxis-kernel/src/mutate.rs", "crates/praxis-kernel/src/praxis.rs", "crates/praxis-core/src/ref_oracle.rs", "src/runner.rs", "src/main.rs", "tests/phase4_antt_depth.rs"],
-    run="cargo test --offline --test phase4_antt_depth i23_dual_slot_isolation_contamination_and_cli_routing && cargo test --offline --test phase4_antt_depth i24_mutation_adequacy_kill_ratio_and_survivor_localization && cargo test --offline --test phase4_antt_depth i25_unified_diff_parser_and_incremental_diff_base_mutation && cargo test --offline --test phase4_antt_depth i27_clean_env_hygiene_and_self_modifying_observer_guard",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nclaim c for r { modality=sorry, verdict=sorry, detail=\"open\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\" --slot without-holes; rc=$?; rm -f \"$f\"; exit $rc"
+    scope=["tests/phase3_mutation_and_ablation.rs", "tests/phase4_antt_depth.rs", "tests/p1a_tcb_isolation.rs", "tests/p1b_sharded_obs_and_advise.rs"],
+    run="cargo test --offline -p praxis --test phase3_mutation_and_ablation --test phase4_antt_depth --test p1a_tcb_isolation --test p1b_sharded_obs_and_advise",
+    probe_fail="d=$(mktemp -d /tmp/px_pf_XXXXXX) && printf 'tobe g \"x\"\nrelation r \"orig\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && \"${CARGO_TARGET_DIR:-target}/debug/praxis\" pin \"$d/a.px\" >/dev/null 2>&1 && printf 'tobe g \"x\"\nrelation r \"tampered\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && \"${CARGO_TARGET_DIR:-target}/debug/praxis\" check \"$d/a.px\" >/dev/null 2>&1; rc=$?; rm -rf \"$d\"; exit $rc"
 }
 
 claim c_mut_v for r_anti_tamper {
     modality=cases,
-    subject=s_mut_v,
+    subject=s_anti_tamper_suite,
     outcome=green,
-    obs_hash="3ad29363fd71",
-    seen_red="70e28655378d",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="a5292658a467",
+    seen_red="4d1561affccc"
 }
 
 claim c_obs_binding for r_claim_log_binding {
     modality=cases,
-    subject=s_obs_binding_core,
+    subject=s_anti_tamper_suite,
     outcome=green,
-    obs_hash="608074e4d870",
-    seen_red="261f6952a8ab",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="a5292658a467",
+    seen_red="4d1561affccc"
 }
 
 claim c_scope_binding for r_scope_binding {
     modality=cases,
-    subject=s_scope_binding,
+    subject=s_anti_tamper_suite,
     outcome=green,
-    obs_hash="a5809a89c59c",
-    seen_red="42039702188b",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="a5292658a467",
+    seen_red="4d1561affccc"
 }
 
 claim c_git_trust_anchor for r_git_trust_anchor {
     modality=cases,
-    subject=s_git_trust_anchor,
+    subject=s_anti_tamper_suite,
     outcome=green,
-    obs_hash="51be527bcab7",
-    seen_red="c3c5b92cd93d",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="a5292658a467",
+    seen_red="4d1561affccc"
 }
 
 claim c_mutation_witness_and_parallel for r_mutation_witness_and_parallel {
     modality=cases,
-    subject=s_mutation_witness_and_parallel,
+    subject=s_anti_tamper_suite,
     outcome=green,
-    obs_hash="ca78f7b963fe",
-    seen_red="8342ac0165d7",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="a5292658a467",
+    seen_red="4d1561affccc"
 }
 
 claim c_phase4_slot_adequacy_hygiene for r_phase4_slot_adequacy_hygiene {
     modality=cases,
-    subject=s_phase4_slot_adequacy_hygiene,
+    subject=s_anti_tamper_suite,
     outcome=green,
-    obs_hash="c820c75cafc9",
-    seen_red="e4675477459b",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="a5292658a467",
+    seen_red="4d1561affccc"
 }

@@ -6,25 +6,33 @@
 //! with all existing tests) and provides thin filesystem/process adapters in `pin`, `praxis`,
 //! and `runner`.
 
-pub use praxis_kernel::anchor;
-pub use praxis_kernel::diff;
+pub use praxis_tools::advise;
+pub use praxis_tools::anchor;
+pub use praxis_tools::diff;
+pub use praxis_kernel::anchor_core;
 pub use praxis_kernel::eval;
-pub use praxis_kernel::explain;
+pub use praxis_kernel::guards;
+pub use praxis_tools::explain;
 pub use praxis_kernel::gate;
 pub use praxis_kernel::history;
 pub use praxis_kernel::inquire;
 pub use praxis_kernel::ir;
 pub use praxis_kernel::module;
-pub use praxis_kernel::mutate;
+pub use praxis_tools::mutate;
 pub use praxis_kernel::obs;
-pub use praxis_kernel::onboard;
+pub use praxis_tools::onboard;
 pub use praxis_kernel::parser;
-pub use praxis_kernel::render;
-pub use praxis_kernel::review;
-pub use praxis_kernel::sarif;
-pub use praxis_kernel::sync;
+pub use praxis_tools::render;
+pub use praxis_tools::review;
+pub use praxis_tools::sarif;
+pub use praxis_tools::survey;
+pub use praxis_tools::sync;
+pub mod scale {
+    pub use praxis_kernel::scale::*;
+    pub use praxis_tools::scale_tools::{format_scale_report_text, unfold_use_into_scale_entries};
+}
 pub use praxis_kernel::trust;
-pub use praxis_kernel::vet;
+pub use praxis_tools::vet;
 pub use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 
 pub mod accel;

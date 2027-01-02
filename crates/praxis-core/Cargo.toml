@@ -1,9 +1,9 @@
 [package]
 name = "praxis-core"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 publish = false
-description = "Independent minimal re-checker binary for Praxis (PX 0.5): depends strictly on praxis-kernel and never on CLI, runner, or render"
+description = "Independent minimal re-checker binary for Praxis (PX 0.6): depends strictly on praxis-kernel and never on CLI, runner, or render"
 
 [dependencies]
 praxis-kernel = { path = "../praxis-kernel" }

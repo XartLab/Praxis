@@ -7,9 +7,9 @@
 //! - Computes transitive downstream `affected()` dependents ONLY for `Weakening`, `Breaking`,
 //!   `Incomparable`, `Removed`, and `VagueAdded` changes.
 
-use crate::gate::downstream_dependents;
-use crate::ir::{escape_str, Determinacy, Modality, Program, Relation, Subject, Tobe, UseSpec};
-use crate::praxis::{PraxisReport, RelationEval, RelationStatus};
+use praxis_kernel::gate::downstream_dependents;
+use praxis_kernel::ir::{escape_str, Determinacy, Modality, Program, Relation, Subject, Tobe, UseSpec};
+use praxis_kernel::praxis::{PraxisReport, RelationEval, RelationStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -479,6 +479,14 @@ fn classify_relation_diff(
                 strongest_modality.as_str()
             ),
         ),
+        (RelationStatus::Retired, RelationStatus::Retired) => (
+            SemanticChangeKind::SampledEquivalent,
+            "retired stage task relation remains archived".to_string(),
+        ),
+        (_, RelationStatus::Retired) => (
+            SemanticChangeKind::SampledEquivalent,
+            "stage task relation retired after convergence".to_string(),
+        ),
         (old_s, new_s) if old_s == new_s => (
             SemanticChangeKind::SampledEquivalent,
             "relation status unchanged".to_string(),
@@ -527,7 +535,7 @@ fn classify_use_diff(
     }
 }
 
-fn world_sig(w: &crate::ir::World, ask: &[String]) -> String {
+fn world_sig(w: &praxis_kernel::ir::World, ask: &[String]) -> String {
     let kvs: Vec<String> = w
         .attrs
         .iter()
@@ -675,7 +683,7 @@ fn norm_impact_path(p: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn compute_change_impact_pure(
     prog: &Program,
-    hist: &crate::history::ResolvedHistory,
+    hist: &praxis_kernel::history::ResolvedHistory,
     scope_files_by_subject: &BTreeMap<String, BTreeSet<String>>,
     changed_files: &BTreeSet<String>,
     old_files: &BTreeMap<String, Vec<u8>>,

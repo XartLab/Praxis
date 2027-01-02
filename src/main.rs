@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use praxis::accel::{native_parallel_probe_proposal, run_accelerated_eval, AccelMode};
+use praxis::advise::{advise_architecture_pure, advise_to_json, advise_to_text};
 use praxis::anchor::{anchor_referenced_files, diff_subject_anchors, AnchorDiffEntry};
 use praxis::diff::{
     compute_change_impact_pure, diff_programs, diff_to_json, diff_to_text, impact_to_json,
@@ -21,6 +22,7 @@ use praxis::inquire::{
 };
 use praxis::ir::{escape_str, DeviceTarget, Program, StepBudget, SubjectKind, Value};
 use praxis::mutate::MutOperator;
+use praxis::obs::EpochCheckpointMeta;
 use praxis::onboard::{compute_onboard_from_inputs, render_onboard_json, render_onboard_text};
 use praxis::pin::{
     compute_pins, compute_spec_pins_pure, read_pins_file, verify_pins, write_pins_file, PinDrift,
@@ -30,17 +32,22 @@ use praxis::praxis::{
     contract_for_file, contract_to_json, contract_to_text, expand_scope_paths_for_program,
     PraxisReport, RelationStatus, VerifyOptions,
 };
-use praxis::render::{render_handback, render_handback_html, render_handback_verified};
+use praxis::render::{
+    render_handback, render_handback_html_with_evidence, render_handback_verified,
+    HandbackEvidence,
+};
 use praxis::repo_cache::scan_repo_index;
 use praxis::review::{
     build_pr_review, render_pr_review_html, render_pr_review_json, render_pr_review_text,
     ReviewVerdict,
 };
 use praxis::runner::{
-    compute_kill_ratio_pct, observe_all_in_part_with_options, observe_subject_with_options,
-    observe_subject_witness_fail_with_options, observe_subject_witness_mutate, read_and_verify_log,
-    record_to_json, replay_log, sync_claims_from_log, InPartSummary, MutateWitnessOptions,
-    ObserveRunOptions, RunnerError,
+    compact_obs_log_or_dir, compute_kill_ratio_pct, default_sharded_obs_dir,
+    migrate_obs_log_to_shards, observe_all_in_part_with_options, observe_stale_subjects,
+    observe_subject_with_options, observe_subject_witness_fail_with_options,
+    observe_subject_witness_mutate, read_and_verify_log_with_meta, record_to_json, replay_log,
+    sync_claims_from_log, InPartSummary, MutateWitnessOptions, ObserveRunOptions, RunnerError,
+    StaleBatchSummary,
 };
 use praxis::sarif::{
     check_report_to_sarif, mutation_survivors_to_sarif, vet_report_to_sarif, SarifSurvivorLoc,
@@ -48,6 +55,9 @@ use praxis::sarif::{
 use praxis::scaffold::{scaffold_repo, InitLang};
 use praxis::skill::{
     install_skills, list_skills_output, show_skill_output, verify_installed_skills,
+};
+use praxis::survey::{
+    build_survey_pure, render_survey_html, render_survey_json, render_survey_text,
 };
 use praxis::trust::{format_verdict_axioms, verdict_axioms_to_json};
 use praxis::vet::{vet_program_deep_with_graph, vet_to_json, vet_to_text};
@@ -71,34 +81,42 @@ impl From<String> for CliErr {
 }
 
 fn usage_text() -> &'static str {
-    "PX 0.5 minimal pure-Rust kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, CRLF-normalized scope hashing, 4-lang import graph & type-import rules, anchored caller-impact signature compat, controlled --sync-claims, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, large-repo parallel index cache, onboard hotspot tiering, change-impact blast radius, PR review sheet, Git/Claude hook manager, contract legibility book, dual-layer GPU/numerical verification, pure-Rust accelerator protocol, deterministic step limits, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
+    "PX 0.6 minimal pure-Rust Possibility-Space Scale & verification kernel (practice, historicity, modality, MUS/MCS, anti-tamper pins, Git anchor, CRLF-normalized scope hashing, 4-lang import graph & type-import rules, anchored caller-impact signature compat, controlled --sync-claims, per-subject sharded hash-chained logs & epoch compaction, Domain Core vs. Stage Task lifecycle, post-hoc --stale batch acceptance, zero-ceremony survey projection, deterministic architectural advisor, automated diff-focused mutation witness, dual-slot isolation, clean-env guard, large-repo parallel index cache, onboard hotspot tiering, change-impact blast radius, PR review sheet, Git/Claude hook manager, contract legibility book, dual-layer GPU/numerical verification, pure-Rust accelerator protocol, deterministic step limits, SARIF 2.1.0, embedded skills, BFS taint, semantic diff, round-trip handback Net, offline interactive HTML audit view)\n\n\
      Usage:\n\
        praxis --version\n\
        praxis skill <list|show <name>|install [--dir <dir>] [--target skills|agents|claude] [--dry-run] [--force]|verify [--dir <dir>] [--target skills|agents|claude]> [--json]\n\
        praxis hook <install|verify|uninstall> [--dir <dir>] [--spec <file.px>] [--target git|claude|all] [--dry-run] [--force] [--json]\n\
        praxis init [--lang rust|python|generic] [--dir <dir>] [--force]\n\
+       praxis survey [--dir <dir>] [--base <git-rev>] [--top <N>] [--git-commits <N>] [--cochange-commits <N>] [--format text|html|json] [--out <file>] [--no-cache] [--jobs <N>] [--json]\n\
        praxis onboard [--dir <dir>] [--top <N>] [--git-commits <N>] [--out <file.px>] [--no-cache] [--jobs <N>] [--json]\n\
-       praxis review <file.px> [--base <git-rev>] [--root <dir>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--format text|json|html] [--out <file>] [--no-cache] [--jobs <N>] [--fail-on-block] [--json]\n\
+       praxis advise <file.px> [--root <dir>] [--top <N>] [--git-commits <N>] [--cochange-commits <N>] [--log <path>] [--obs-dir <dir>] [--slot <without-holes|with-holes>] [--step-limit <N>] [--no-cache] [--jobs <N>] [--json]\n\
+       praxis obs <migrate|compact> <file.px> [--log <path>] [--obs-dir <dir>] [--out-dir <dir>] [--slot <without-holes|with-holes>] [--keep-tail <N>] [--sync-claims] [--json]\n\
+       praxis review <file.px> [--base <git-rev>] [--root <dir>] [--log <path>] [--slot <without-holes|with-holes>] [--format text|json|html] [--out <file>] [--no-cache] [--jobs <N>] [--fail-on-block] [--json]\n\
        praxis impact <file.px> [--base <git-rev>] [--files <a,b>] [--root <dir>] [--fail-on breaking|review-required] [--json]\n\
        praxis draft --tobe <text> --promise <text> --cancel <text> --run <cmd> [--kind <kind>] [--scope <glob>]... [--device cpu|cuda|rocm|mps|gpu] [--max-abs-err <val>] [--max-rel-err <val>] [--forbid-nan] [--forbid-oom] [--deterministic-runs <N>] [--source <text>] [--out <file.px>] [--explain-html <file.html>]\n\
-       praxis explain <file.px> [--root <dir>] [--format text|html] [--out <file>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--step-limit <N>] [--no-cache]\n\
+       praxis explain <file.px> [--root <dir>] [--format text|html] [--out <file>] [--log <path>] [--obs-dir <dir>] [--slot <without-holes|with-holes>] [--step-limit <N>] [--no-cache]\n\
        praxis apply-decision <file.px> --ask <id> --by <actor> --decision <text> [--why <text>] [--target <file.px>] [--dry-run] [--json]\n\
+       praxis record-broke <file.px> --relation <id> --by <actor> --what <text> [--at <text>] [--target <file.px>] [--dry-run] [--json]\n\
+       praxis change-tobe <file.px> --tobe <id> --by <actor> --text <new_text> --because <reason> [--target <file.px>] [--dry-run] [--json]\n\
+       praxis commit <file.px> --on <tobe_or_use_id> --by <actor> [--note <text>] [--target <file.px>] [--dry-run] [--json]\n\
        praxis doctor [file.px] [--root <dir>] [--git-base <rev>] [--slot <without-holes|with-holes>] [--json]\n\
-       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--accel off|native|<bin>] [--verdict-axioms <file>] [--format text|json|sarif] [--json]\n\
-       praxis handback <file.px> [--full] [--format text|json|html] [--out <file>] [--root <dir>] [--pins <file.pins>] [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--no-cache] [--verdict-axioms <file>] [--json]\n\
-       praxis axioms <file.px> [--git-base <rev>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--step-limit <N>] [--verdict-axioms <file>] [--json]\n\
-       praxis contract <file.px> --file <path> [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--json]\n\
-       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <file.obs.jsonl>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--step-limit <N>] [--no-cache] [--jobs <N>] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
-       praxis diff <old.px> <new.px> [--old-log <file>] [--new-log <file>] [--fail-on breaking|weakening|review-required] [--json]\n\
-       praxis diff --base <git-rev> <file.px> [--new-log <file>] [--fail-on breaking|weakening|review-required] [--json]\n\
+       praxis check <file.px> [--pins <file.pins>] [--git-base <rev>] [--log <path>] [--obs-dir <dir>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--accel off|native|<bin>] [--verdict-axioms <file>] [--format text|json|sarif] [--json]\n\
+       praxis handback <file.px> [--full] [--format text|json|html] [--out <file>] [--root <dir>] [--pins <file.pins>] [--git-base <rev>] [--log <path>] [--obs-dir <dir>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--strict-jargon] [--step-limit <N>] [--no-cache] [--verdict-axioms <file>] [--json]\n\
+       praxis axioms <file.px> [--git-base <rev>] [--log <path>] [--obs-dir <dir>] [--slot <without-holes|with-holes>] [--min-kill-ratio <0..=100>] [--require-clean-env] [--require-obs-log] [--require-seen-red] [--require-mutation-witness] [--allow-spec-edit] [--step-limit <N>] [--verdict-axioms <file>] [--json]\n\
+       praxis contract <file.px> --file <path> [--log <path>] [--obs-dir <dir>] [--slot <without-holes|with-holes>] [--json]\n\
+       praxis vet <file.px> [--root <dir>] [--git-commits <N>] [--log <path>] [--obs-dir <dir>] [--slot <without-holes|with-holes>] [--max-uncovered <K>] [--step-limit <N>] [--no-cache] [--jobs <N>] [--fail-on-violations] [--fail-on-blindspots] [--format text|json|sarif] [--json]\n\
+       praxis diff <old.px> <new.px> [--old-log <path>] [--new-log <path>] [--fail-on breaking|weakening|review-required] [--json]\n\
+       praxis diff --base <git-rev> <file.px> [--new-log <path>] [--fail-on breaking|weakening|review-required] [--json]\n\
        praxis pin <file.px> [--pins <file.pins>]\n\
-       praxis observe <file.px> --subject <id> [--sync-claims] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--format text|json|sarif] [--json]\n\
-       praxis observe <file.px> --all [--in-part] [--sync-claims] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <file.jsonl>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
-       praxis replay <file.px> [--log <file.jsonl>] [--slot <without-holes|with-holes>] [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --subject <id> [--sync-claims] [--sharded] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--witness-fail [--fail-cmd <cmd>] | --witness-mutate [--diff-base <git-rev>] [--survivor-report <file>] [--max-mutants <N>] [--seed <U64>] [--jobs <N>] [--mutant-timeout <S>] [--build-cmd <cmd>] [--in-place-restore] [--no-arid] [--ops <ROR,LCR,...>] [--no-compile-gate]] [--situation <id>] [--rev <rev>] [--cwd <dir>] [--log <path>] [--obs-dir <dir>] [--pins <file.pins>] [--allow-spec-edit] [--format text|json|sarif] [--json]\n\
+       praxis observe <file.px> --all [--in-part] [--sync-claims] [--sharded] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <path>] [--obs-dir <dir>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis observe <file.px> --stale [--in-part] [--sync-claims] [--sharded] [--witness-fail] [--device cpu|cuda|rocm|mps|gpu] [--metrics-file <file.json>] [--repeat <N>] [--slot <without-holes|with-holes>] [--clean-env] [--allow-env <VAR>] [--rev <rev>] [--cwd <dir>] [--log <path>] [--obs-dir <dir>] [--pins <file.pins>] [--allow-spec-edit] [--json]\n\
+       praxis replay <file.px> [--log <path>] [--obs-dir <dir>] [--slot <without-holes|with-holes>] [--cwd <dir>] [--exec] [--allow-spec-edit] [--json]\n\
        praxis eval <file.px> [--use <name>] [--step-limit <N>] [--accel off|native|<bin>] [--json]\n\
        praxis inquire <file.px> --use <name> [--mode adaptive|batch] [--strategy auto|exact|ec2] [--step-limit <N>] [--accel off|native|<bin>] [--json]\n\
        praxis sensitivity <file.px> [--use <name>] [--json]\n\
-       praxis trace <file.px> [--json]\n\n\
+       praxis trace <file.px> [--json]\n\
+       praxis scale <weigh <file.pxs> [--pins <file.pins>] [--json] | pin <file.pxs> [--pins <file.pins>] | unfold <file.px> [--use <name>] [--json]>\n\n\
      Exit codes:\n\
        0  OK\n\
        1  Verification, parse, diff/impact/vet/doctor/review/hook gate, handback Net, step budget, accelerator mismatch, or runtime error\n\
@@ -113,7 +131,7 @@ fn main() -> ExitCode {
     }
     if matches!(args[0].as_str(), "-V" | "--version") {
         println!(
-            "praxis 0.5.0 (kernel_build_id: {})",
+            "praxis 0.6.0 (kernel_build_id: {})",
             PRAXIS_KERNEL_BUILD_ID
         );
         return ExitCode::SUCCESS;
@@ -431,30 +449,45 @@ fn load_obs_log_if_present(
     px_path: &Path,
     explicit_log: Option<&Path>,
     slot_opt: Option<&str>,
-) -> Result<(Option<Vec<praxis::obs::ObservationRecord>>, String), CliErr> {
+) -> Result<
+    (
+        Option<Vec<praxis::obs::ObservationRecord>>,
+        Vec<EpochCheckpointMeta>,
+        String,
+    ),
+    CliErr,
+> {
     match explicit_log {
         Some(lp) => {
-            let recs = read_and_verify_log(lp).map_err(|e| match e {
+            let (recs, epochs, status) = read_and_verify_log_with_meta(lp).map_err(|e| match e {
                 RunnerError::Tamper(s) => CliErr::Tamper(s),
                 RunnerError::Error(s) => CliErr::Error(s),
             })?;
-            let status = format!("verified({} records)", recs.len());
-            Ok((Some(recs), status))
+            Ok((Some(recs), epochs, status))
         }
         None => {
+            let sharded = default_sharded_obs_dir(px_path, slot_opt);
+            if sharded.is_dir() {
+                let (recs, epochs, status) =
+                    read_and_verify_log_with_meta(&sharded).map_err(|e| match e {
+                        RunnerError::Tamper(s) => CliErr::Tamper(s),
+                        RunnerError::Error(s) => CliErr::Error(s),
+                    })?;
+                return Ok((Some(recs), epochs, status));
+            }
             let auto = match slot_opt {
                 Some(slot) => default_slot_log_path(px_path, slot),
                 None => default_log_path(px_path),
             };
             if auto.exists() {
-                let recs = read_and_verify_log(&auto).map_err(|e| match e {
-                    RunnerError::Tamper(s) => CliErr::Tamper(s),
-                    RunnerError::Error(s) => CliErr::Error(s),
-                })?;
-                let status = format!("verified({} records)", recs.len());
-                Ok((Some(recs), status))
+                let (recs, epochs, status) =
+                    read_and_verify_log_with_meta(&auto).map_err(|e| match e {
+                        RunnerError::Tamper(s) => CliErr::Tamper(s),
+                        RunnerError::Error(s) => CliErr::Error(s),
+                    })?;
+                Ok((Some(recs), epochs, status))
             } else {
-                Ok((None, "none".to_string()))
+                Ok((None, Vec::new(), "none".to_string()))
             }
         }
     }
@@ -504,12 +537,26 @@ fn collect_git_changed_files(root_dir: &Path, base_rev: &str) -> Vec<String> {
                     } else {
                         continue;
                     };
+                    if is_praxis_runtime_artifact(&rel) {
+                        continue;
+                    }
                     out_set.insert(rel);
                 }
             }
         }
     }
     out_set.into_iter().collect()
+}
+
+fn is_praxis_runtime_artifact(rel: &str) -> bool {
+    let norm = rel.trim_start_matches("./");
+    norm == ".praxis"
+        || norm.starts_with(".praxis/")
+        || norm.contains("/.praxis/")
+        || norm.ends_with(".obs.jsonl")
+        || norm.ends_with(".verdict.axioms")
+        || norm.ends_with(".pins")
+        || norm.ends_with(".praxis-cache.tsv")
 }
 
 fn compute_git_anchor_diffs(
@@ -696,20 +743,22 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
         (p, h, Some(old_dir), new_p)
     };
 
-    let (old_obs, old_obs_status) = match old_log_opt.as_deref() {
+    let (old_obs, old_epochs, old_obs_status) = match old_log_opt.as_deref() {
         Some(p) => {
-            let recs = read_and_verify_log(p).map_err(|e| match e {
+            let (recs, epochs, status) = read_and_verify_log_with_meta(p).map_err(|e| match e {
                 RunnerError::Tamper(s) => CliErr::Tamper(s),
                 RunnerError::Error(s) => CliErr::Error(s),
             })?;
-            (Some(recs), "verified".to_string())
+            (Some(recs), epochs, status)
         }
-        None => (None, "none".to_string()),
+        None => (None, Vec::new(), "none".to_string()),
     };
-    let (new_obs, new_obs_status) = load_obs_log_if_present(&new_path, new_log_opt.as_deref(), None)?;
+    let (new_obs, new_epochs, new_obs_status) =
+        load_obs_log_if_present(&new_path, new_log_opt.as_deref(), None)?;
 
     let mut old_opts = VerifyOptions {
         obs_log: old_obs,
+        compacted_epochs: old_epochs,
         obs_log_status: old_obs_status,
         ..Default::default()
     };
@@ -720,6 +769,7 @@ fn run_diff(args: &[String]) -> Result<String, CliErr> {
 
     let new_opts = VerifyOptions {
         obs_log: new_obs,
+        compacted_epochs: new_epochs,
         obs_log_status: new_obs_status,
         ..Default::default()
     };
@@ -1740,6 +1790,620 @@ fn run_apply_decision(args: &[String]) -> Result<String, CliErr> {
     }
 }
 
+fn sanitize_px_ident(raw: &str, fallback_prefix: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty()
+        || !cleaned
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        format!("{fallback_prefix}_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+fn append_px_statement_fail_closed(
+    action_label: &str,
+    record_id: &str,
+    stmt_line: &str,
+    px_path: &Path,
+    target_file: Option<PathBuf>,
+    dry_run: bool,
+    as_json: bool,
+) -> Result<String, CliErr> {
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (old_prog, old_hist, _, old_raw) = praxis::load_from_path_with_sources(px_path)?;
+    let mut old_opts = VerifyOptions {
+        raw_px_sources: old_raw.clone(),
+        ..Default::default()
+    };
+    praxis::praxis::populate_artifacts_from_dir(&old_prog, base_dir, &mut old_opts);
+    let old_rep = praxis::praxis::verify_praxis_pure(&old_prog, &old_hist, &old_opts);
+
+    let write_path = target_file.unwrap_or_else(|| px_path.to_path_buf());
+    let orig_text = fs::read_to_string(&write_path)
+        .map_err(|e| CliErr::Error(format!("cannot read '{}': {e}", write_path.display())))?;
+    let mut updated_text = orig_text;
+    if !updated_text.ends_with('\n') {
+        updated_text.push('\n');
+    }
+    updated_text.push_str(stmt_line);
+    updated_text.push('\n');
+
+    let mut new_raw = old_raw;
+    let write_canon = fs::canonicalize(&write_path).unwrap_or_else(|_| write_path.clone());
+    let entry_canon = fs::canonicalize(px_path).unwrap_or_else(|_| px_path.to_path_buf());
+    let entry_name = px_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "praxis.px".to_string());
+    let entry_key = praxis::module::normalize_module_key(&entry_name)?;
+    if write_canon == entry_canon {
+        new_raw.insert(entry_key.clone(), updated_text.clone());
+    } else if let Ok(rel) = write_canon
+        .strip_prefix(fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf()))
+    {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        if let Ok(k) = praxis::module::normalize_module_key(&rel_s) {
+            new_raw.insert(k, updated_text.clone());
+        }
+    }
+
+    let (new_prog, new_hist, _) = praxis::module::load_linked_pure(&entry_key, &new_raw)?;
+    let mut new_opts = VerifyOptions {
+        raw_px_sources: new_raw,
+        ..Default::default()
+    };
+    praxis::praxis::populate_artifacts_from_dir(&new_prog, base_dir, &mut new_opts);
+    let new_rep = praxis::praxis::verify_praxis_pure(&new_prog, &new_hist, &new_opts);
+    if !new_rep.is_valid() {
+        let msgs: Vec<String> = new_rep
+            .hard_violations
+            .iter()
+            .map(|v| format!("[{}] {}", v.code, v.message))
+            .collect();
+        return Err(CliErr::Error(format!(
+            "{action_label} aborted: resulting contract failed verification:\n{}",
+            msgs.join("\n")
+        )));
+    }
+
+    if !dry_run {
+        // Atomic write of the .px file ONLY — NEVER touches or auto-repins .pins!
+        let tmp_p = PathBuf::from(format!("{}.tmp.{}", write_path.display(), std::process::id()));
+        fs::write(&tmp_p, &updated_text)
+            .map_err(|e| CliErr::Error(format!("cannot write temp '{}': {e}", tmp_p.display())))?;
+        fs::rename(&tmp_p, &write_path).map_err(|e| {
+            CliErr::Error(format!(
+                "cannot rename temp to '{}': {e}",
+                write_path.display()
+            ))
+        })?;
+    }
+
+    let diff_rep = diff_programs(&old_prog, &old_rep, &new_prog, &new_rep);
+    if as_json {
+        Ok(format!(
+            "{{\"action\":{},\"applied\":{},\"dry_run\":{},\"pins_modified\":false,\"target\":{},\"record_id\":{},\"statement\":{},\"diff\":{}}}",
+            jstr(action_label),
+            !dry_run,
+            dry_run,
+            jstr(&write_path.display().to_string()),
+            jstr(record_id),
+            jstr(stmt_line),
+            diff_to_json(&diff_rep)
+        ))
+    } else {
+        Ok(format!(
+            "{} {} ({})\n  appended: {}\n  pins_modified: false (human owner must review semantic diff and run `praxis pin {}` explicitly)\n\n{}",
+            action_label.to_uppercase(),
+            if dry_run { "PREVIEW (dry-run)" } else { "APPLIED" },
+            write_path.display(),
+            stmt_line,
+            px_path.display(),
+            diff_to_text(&diff_rep)
+        ))
+    }
+}
+
+fn run_record_broke(args: &[String]) -> Result<String, CliErr> {
+    let file = args
+        .get(1)
+        .ok_or_else(|| CliErr::Error("record-broke requires <file.px>".to_string()))?;
+    let px_path = Path::new(file);
+
+    let mut relation_id: Option<String> = None;
+    let mut by_actor: Option<String> = None;
+    let mut what_text: Option<String> = None;
+    let mut at_text: Option<String> = None;
+    let mut target_file: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--relation" => {
+                i += 1;
+                relation_id = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--relation requires a relation id".to_string()))?
+                        .clone(),
+                );
+            }
+            "--by" => {
+                i += 1;
+                by_actor = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--by requires an actor name".to_string()))?
+                        .clone(),
+                );
+            }
+            "--what" => {
+                i += 1;
+                what_text = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--what requires breakdown description".to_string()))?
+                        .clone(),
+                );
+            }
+            "--at" => {
+                i += 1;
+                at_text = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--at requires timestamp or context text".to_string()))?
+                        .clone(),
+                );
+            }
+            "--target" => {
+                i += 1;
+                target_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--target requires a .px path".to_string()))?,
+                ));
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis record-broke`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let relation_id =
+        relation_id.ok_or_else(|| CliErr::Error("record-broke requires --relation <id>".to_string()))?;
+    let by_actor =
+        by_actor.ok_or_else(|| CliErr::Error("record-broke requires --by <actor>".to_string()))?;
+    let what_text =
+        what_text.ok_or_else(|| CliErr::Error("record-broke requires --what <text>".to_string()))?;
+    if what_text.trim().is_empty() {
+        return Err(CliErr::Error("record-broke --what cannot be empty".to_string()));
+    }
+
+    let (old_prog, _, _, _) = praxis::load_from_path_with_sources(px_path)?;
+    if !old_prog.relations.iter().any(|r| r.id == relation_id) {
+        return Err(CliErr::Error(format!(
+            "unknown relation '{relation_id}' in '{}'",
+            px_path.display()
+        )));
+    }
+
+    let by_ident = sanitize_px_ident(&by_actor, "human");
+    let mut seq_n = old_prog.brokes.len() + 1;
+    let mut broke_id = format!("b_{relation_id}_{seq_n}");
+    while old_prog.brokes.iter().any(|b| b.id == broke_id) {
+        seq_n += 1;
+        broke_id = format!("b_{relation_id}_{seq_n}");
+    }
+
+    let mut stmt_line = format!(
+        "broke {} on {} \"{}\" by={}",
+        broke_id,
+        relation_id,
+        escape_str(what_text.trim()),
+        by_ident
+    );
+    if let Some(ref at) = at_text {
+        if !at.trim().is_empty() {
+            stmt_line.push_str(&format!(" at=\"{}\"", escape_str(at.trim())));
+        }
+    }
+
+    append_px_statement_fail_closed(
+        "record-broke",
+        &broke_id,
+        &stmt_line,
+        px_path,
+        target_file,
+        dry_run,
+        as_json,
+    )
+}
+
+fn run_change_tobe(args: &[String]) -> Result<String, CliErr> {
+    let file = args
+        .get(1)
+        .ok_or_else(|| CliErr::Error("change-tobe requires <file.px>".to_string()))?;
+    let px_path = Path::new(file);
+
+    let mut tobe_id: Option<String> = None;
+    let mut by_actor: Option<String> = None;
+    let mut new_text: Option<String> = None;
+    let mut because_text: Option<String> = None;
+    let mut target_file: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tobe" => {
+                i += 1;
+                tobe_id = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--tobe requires a tobe id".to_string()))?
+                        .clone(),
+                );
+            }
+            "--by" => {
+                i += 1;
+                by_actor = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--by requires an actor name".to_string()))?
+                        .clone(),
+                );
+            }
+            "--text" => {
+                i += 1;
+                new_text = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--text requires new to-be text".to_string()))?
+                        .clone(),
+                );
+            }
+            "--because" => {
+                i += 1;
+                because_text = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--because requires change rationale".to_string()))?
+                        .clone(),
+                );
+            }
+            "--target" => {
+                i += 1;
+                target_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--target requires a .px path".to_string()))?,
+                ));
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis change-tobe`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let tobe_id =
+        tobe_id.ok_or_else(|| CliErr::Error("change-tobe requires --tobe <id>".to_string()))?;
+    let by_actor =
+        by_actor.ok_or_else(|| CliErr::Error("change-tobe requires --by <actor>".to_string()))?;
+    let new_text =
+        new_text.ok_or_else(|| CliErr::Error("change-tobe requires --text <new_text>".to_string()))?;
+    let because_text = because_text
+        .ok_or_else(|| CliErr::Error("change-tobe requires --because <reason>".to_string()))?;
+    if new_text.trim().is_empty() || because_text.trim().is_empty() {
+        return Err(CliErr::Error(
+            "change-tobe --text and --because cannot be empty".to_string(),
+        ));
+    }
+
+    let (old_prog, _, _, _) = praxis::load_from_path_with_sources(px_path)?;
+    if !old_prog.tobes.iter().any(|t| t.id == tobe_id) {
+        return Err(CliErr::Error(format!(
+            "unknown tobe '{tobe_id}' in '{}'",
+            px_path.display()
+        )));
+    }
+
+    let by_ident = sanitize_px_ident(&by_actor, "human");
+    let change_id = format!("{}_change_{}", tobe_id, old_prog.tobe_changes.len() + 1);
+    let stmt_line = format!(
+        "tobe {} changed \"{}\" because \"{}\" by={}",
+        tobe_id,
+        escape_str(new_text.trim()),
+        escape_str(because_text.trim()),
+        by_ident
+    );
+
+    append_px_statement_fail_closed(
+        "change-tobe",
+        &change_id,
+        &stmt_line,
+        px_path,
+        target_file,
+        dry_run,
+        as_json,
+    )
+}
+
+fn run_commit(args: &[String]) -> Result<String, CliErr> {
+    let file = args
+        .get(1)
+        .ok_or_else(|| CliErr::Error("commit requires <file.px>".to_string()))?;
+    let px_path = Path::new(file);
+
+    let mut on_target: Option<String> = None;
+    let mut by_actor: Option<String> = None;
+    let mut note_text: Option<String> = None;
+    let mut target_file: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--on" => {
+                i += 1;
+                on_target = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--on requires a tobe or use id".to_string()))?
+                        .clone(),
+                );
+            }
+            "--by" => {
+                i += 1;
+                by_actor = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--by requires an actor name".to_string()))?
+                        .clone(),
+                );
+            }
+            "--note" => {
+                i += 1;
+                note_text = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--note requires note text".to_string()))?
+                        .clone(),
+                );
+            }
+            "--target" => {
+                i += 1;
+                target_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--target requires a .px path".to_string()))?,
+                ));
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis commit`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let on_target =
+        on_target.ok_or_else(|| CliErr::Error("commit requires --on <tobe_or_use_id>".to_string()))?;
+    let by_actor =
+        by_actor.ok_or_else(|| CliErr::Error("commit requires --by <actor>".to_string()))?;
+
+    let (old_prog, _, _, _) = praxis::load_from_path_with_sources(px_path)?;
+    let valid_target = old_prog.tobes.iter().any(|t| t.id == on_target)
+        || old_prog.uses.iter().any(|u| u.name == on_target);
+    if !valid_target {
+        return Err(CliErr::Error(format!(
+            "unknown tobe or use '{on_target}' in '{}'",
+            px_path.display()
+        )));
+    }
+
+    let by_ident = sanitize_px_ident(&by_actor, "human");
+    let mut seq_n = old_prog.events.len() + 1;
+    let mut commit_id = format!("cm_{on_target}_{seq_n}");
+    while old_prog.events.iter().any(|e| e.id == commit_id) {
+        seq_n += 1;
+        commit_id = format!("cm_{on_target}_{seq_n}");
+    }
+
+    let mut stmt_line = format!("commit {} by {} on {}", commit_id, by_ident, on_target);
+    if let Some(ref note) = note_text {
+        if !note.trim().is_empty() {
+            stmt_line.push_str(&format!(" note=\"{}\"", escape_str(note.trim())));
+        }
+    }
+
+    append_px_statement_fail_closed(
+        "commit",
+        &commit_id,
+        &stmt_line,
+        px_path,
+        target_file,
+        dry_run,
+        as_json,
+    )
+}
+
+fn run_survey(args: &[String]) -> Result<String, CliErr> {
+    let mut root_dir = PathBuf::from(".");
+    let mut base_rev = "HEAD".to_string();
+    let mut top_n: usize = 5;
+    let mut git_commits: usize = 200;
+    let mut cochange_commits: usize = 200;
+    let mut output_format = "text".to_string();
+    let mut out_path: Option<PathBuf> = None;
+    let mut no_cache = false;
+    let mut jobs: Option<usize> = None;
+    let mut as_json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" | "--root" => {
+                i += 1;
+                root_dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--dir/--root requires a path".to_string()))?,
+                );
+            }
+            "--base" => {
+                i += 1;
+                base_rev = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--base requires a git revision".to_string()))?
+                    .clone();
+            }
+            "--top" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--top requires a positive integer".to_string()))?;
+                top_n = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| CliErr::Error(format!("invalid --top '{v}'")))?;
+            }
+            "--git-commits" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--git-commits requires a non-negative integer".to_string())
+                })?;
+                git_commits = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --git-commits '{v}'")))?;
+            }
+            "--cochange-commits" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--cochange-commits requires a non-negative integer".to_string())
+                })?;
+                cochange_commits = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --cochange-commits '{v}'")))?;
+            }
+            "--format" => {
+                i += 1;
+                output_format = args
+                    .get(i)
+                    .ok_or_else(|| CliErr::Error("--format requires text|html|json".to_string()))?
+                    .clone();
+                if !matches!(output_format.as_str(), "text" | "html" | "json") {
+                    return Err(CliErr::Error(format!(
+                        "invalid --format '{}' for `praxis survey` (expected text|html|json)",
+                        output_format
+                    )));
+                }
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--out requires a file path".to_string()))?,
+                ));
+            }
+            "--jobs" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--jobs requires a positive integer".to_string())
+                })?;
+                jobs = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| CliErr::Error(format!("invalid --jobs '{v}'")))?,
+                );
+            }
+            "--no-cache" => no_cache = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis survey`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let scan = scan_repo_index(&root_dir, !no_cache, jobs).map_err(CliErr::Error)?;
+    let (churn, cochange_sets) =
+        collect_git_history_metrics(&root_dir, git_commits, cochange_commits);
+    let cochange_vecs: Vec<Vec<String>> = cochange_sets
+        .into_iter()
+        .map(|s| s.into_iter().collect())
+        .collect();
+    let changed_files = collect_git_changed_files(&root_dir, &base_rev);
+    let import_graph = scan.to_vet_import_graph();
+    let inputs = scan.to_onboard_inputs();
+    let proj_name = fs::canonicalize(&root_dir)
+        .ok()
+        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "project".to_string());
+
+    let rep = build_survey_pure(
+        &proj_name,
+        &inputs,
+        &import_graph,
+        &churn,
+        &cochange_vecs,
+        &changed_files,
+        top_n,
+    );
+
+    let payload = if as_json || output_format == "json" {
+        render_survey_json(&rep)
+    } else if output_format == "html" {
+        render_survey_html(&rep)
+    } else {
+        render_survey_text(&rep)
+    };
+
+    if let Some(out_p) = out_path {
+        if let Some(parent) = out_p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CliErr::Error(format!(
+                        "cannot create output directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        fs::write(&out_p, &payload)
+            .map_err(|e| CliErr::Error(format!("cannot write '{}': {e}", out_p.display())))?;
+        Ok(format!(
+            "wrote {} ({} bytes)",
+            out_p.display(),
+            payload.len()
+        ))
+    } else {
+        Ok(payload)
+    }
+}
+
 fn run_onboard(args: &[String]) -> Result<String, CliErr> {
     let mut root_dir = PathBuf::from(".");
     let mut top_n: usize = 10;
@@ -1952,10 +2616,11 @@ fn run_review(args: &[String]) -> Result<String, CliErr> {
     }
 
     let (prog, hist, _, raw_px_sources) = praxis::load_from_path_with_sources(px_path)?;
-    let (obs_log, obs_log_status) =
+    let (obs_log, compacted_epochs, obs_log_status) =
         load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
     let mut opts = VerifyOptions {
         obs_log: obs_log.clone(),
+        compacted_epochs,
         obs_log_status,
         require_slot: slot_opt.clone(),
         raw_px_sources: raw_px_sources.clone(),
@@ -2168,6 +2833,314 @@ fn run_hook(args: &[String]) -> Result<String, CliErr> {
     }
 }
 
+fn run_obs(args: &[String]) -> Result<String, CliErr> {
+    let sub = args.get(1).map(String::as_str).ok_or_else(|| {
+        CliErr::Error(
+            "obs requires a subcommand: `praxis obs migrate <file.px>` or `praxis obs compact <file.px>`"
+                .to_string(),
+        )
+    })?;
+    let file = args.get(2).ok_or_else(|| {
+        CliErr::Error(format!("obs {sub} requires <file.px>"))
+    })?;
+    let px_path = Path::new(file);
+
+    let mut log_opt: Option<PathBuf> = None;
+    let mut out_dir_opt: Option<PathBuf> = None;
+    let mut slot_opt: Option<String> = None;
+    let mut keep_tail: usize = 5;
+    let mut sync_claims = false;
+    let mut as_json = false;
+
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--log" | "--obs-dir" => {
+                i += 1;
+                log_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--log/--obs-dir requires a path".to_string()))?,
+                ));
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--out-dir requires a directory".to_string()))?,
+                ));
+            }
+            "--slot" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--slot requires 'without-holes' or 'with-holes'".to_string())
+                })?;
+                slot_opt = Some(validate_slot_name(s)?);
+            }
+            "--keep-tail" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--keep-tail requires a positive integer".to_string())
+                })?;
+                keep_tail = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        CliErr::Error(format!("invalid --keep-tail '{v}' (must be >= 1)"))
+                    })?;
+            }
+            "--sync-claims" => sync_claims = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis obs {sub}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    match sub {
+        "migrate" => {
+            let src = log_opt.unwrap_or_else(|| match slot_opt.as_deref() {
+                Some(slot) => default_slot_log_path(px_path, slot),
+                None => default_log_path(px_path),
+            });
+            let out_dir = out_dir_opt
+                .unwrap_or_else(|| default_sharded_obs_dir(px_path, slot_opt.as_deref()));
+            let summary = migrate_obs_log_to_shards(&src, &out_dir).map_err(|e| match e {
+                RunnerError::Tamper(s) => CliErr::Tamper(s),
+                RunnerError::Error(s) => CliErr::Error(s),
+            })?;
+            let sync_rep = if sync_claims {
+                Some(
+                    sync_claims_from_log(px_path, &out_dir, &[]).map_err(|e| match e {
+                        RunnerError::Tamper(s) => CliErr::Tamper(s),
+                        RunnerError::Error(s) => CliErr::Error(s),
+                    })?,
+                )
+            } else {
+                None
+            };
+            if as_json {
+                let mut j = summary.to_json();
+                if let Some(sr) = &sync_rep {
+                    if j.ends_with('}') {
+                        j.pop();
+                        j.push_str(&format!(",\"sync_claims\":{}}}", sr.to_json()));
+                    }
+                }
+                Ok(j)
+            } else {
+                let mut out = summary.to_text();
+                if let Some(sr) = &sync_rep {
+                    out.push('\n');
+                    out.push_str(&sr.to_text());
+                }
+                Ok(out)
+            }
+        }
+        "compact" => {
+            let target = log_opt.unwrap_or_else(|| {
+                let sharded = default_sharded_obs_dir(px_path, slot_opt.as_deref());
+                if sharded.is_dir() {
+                    sharded
+                } else {
+                    match slot_opt.as_deref() {
+                        Some(slot) => default_slot_log_path(px_path, slot),
+                        None => default_log_path(px_path),
+                    }
+                }
+            });
+            let summary = compact_obs_log_or_dir(&target, keep_tail).map_err(|e| match e {
+                RunnerError::Tamper(s) => CliErr::Tamper(s),
+                RunnerError::Error(s) => CliErr::Error(s),
+            })?;
+            if as_json {
+                Ok(summary.to_json())
+            } else {
+                Ok(summary.to_text())
+            }
+        }
+        other => Err(CliErr::Error(format!(
+            "unknown `praxis obs` subcommand '{other}' (expected migrate|compact)"
+        ))),
+    }
+}
+
+fn run_advise(args: &[String]) -> Result<String, CliErr> {
+    let file = args
+        .get(1)
+        .ok_or_else(|| CliErr::Error("advise requires <file.px>".to_string()))?;
+    let px_path = Path::new(file);
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut root_opt: Option<PathBuf> = None;
+    let mut top_n: usize = 15;
+    let mut git_commits: usize = 200;
+    let mut cochange_commits: usize = 200;
+    let mut log_opt: Option<PathBuf> = None;
+    let mut slot_opt: Option<String> = None;
+    let mut step_limit: Option<usize> = None;
+    let mut no_cache = false;
+    let mut jobs_opt: Option<usize> = None;
+    let mut as_json = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                root_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--root requires a directory".to_string()))?,
+                ));
+            }
+            "--top" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--top requires a non-negative integer (0 = all)".to_string())
+                })?;
+                top_n = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --top '{v}'")))?;
+            }
+            "--git-commits" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--git-commits requires a non-negative integer".to_string())
+                })?;
+                git_commits = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --git-commits '{v}'")))?;
+            }
+            "--cochange-commits" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--cochange-commits requires a non-negative integer".to_string())
+                })?;
+                cochange_commits = v
+                    .parse::<usize>()
+                    .map_err(|_| CliErr::Error(format!("invalid --cochange-commits '{v}'")))?;
+            }
+            "--log" | "--obs-dir" => {
+                i += 1;
+                log_opt = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| CliErr::Error("--log/--obs-dir requires a path".to_string()))?,
+                ));
+            }
+            "--slot" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--slot requires 'without-holes' or 'with-holes'".to_string())
+                })?;
+                slot_opt = Some(validate_slot_name(s)?);
+            }
+            "--step-limit" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--step-limit requires a non-negative integer".to_string())
+                })?;
+                step_limit = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| CliErr::Error(format!("invalid --step-limit '{v}'")))?,
+                );
+            }
+            "--jobs" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliErr::Error("--jobs requires a positive integer".to_string())
+                })?;
+                jobs_opt = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| CliErr::Error(format!("invalid --jobs '{v}' (must be >= 1)")))?,
+                );
+            }
+            "--no-cache" => no_cache = true,
+            "--json" => as_json = true,
+            other => {
+                return Err(CliErr::Error(format!(
+                    "unknown flag '{other}' for `praxis advise`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let (prog, hist, _, raw_px_sources) = praxis::load_from_path_with_sources(px_path)?;
+    let (obs_log, compacted_epochs, obs_log_status) =
+        load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
+    let mut opts = VerifyOptions {
+        obs_log: obs_log.clone(),
+        compacted_epochs,
+        obs_log_status,
+        require_slot: slot_opt.clone(),
+        raw_px_sources: raw_px_sources.clone(),
+        step_limit,
+        ..Default::default()
+    };
+    praxis::praxis::populate_artifacts_from_dir(&prog, base_dir, &mut opts);
+    let praxis_report = praxis::praxis::verify_praxis_pure(&prog, &hist, &opts);
+
+    let advise_root = root_opt.as_deref().unwrap_or(base_dir);
+    let scan = scan_repo_index(advise_root, !no_cache, jobs_opt).map_err(CliErr::Error)?;
+    let repo_sources = scan.file_set();
+    let import_graph = scan.to_vet_import_graph();
+    let file_line_counts: BTreeMap<String, usize> = scan
+        .files
+        .iter()
+        .map(|(k, m)| (k.clone(), m.line_count))
+        .collect();
+    let (churn, cochange_history) =
+        collect_git_history_metrics(advise_root, git_commits, cochange_commits);
+    let scope_files_by_subject = expand_scope_paths_for_program(&prog, advise_root);
+
+    let vrep = vet_program_deep_with_graph(
+        &prog,
+        &hist,
+        &repo_sources,
+        &scope_files_by_subject,
+        &churn,
+        obs_log.as_deref(),
+        &import_graph,
+        &cochange_history,
+        &raw_px_sources,
+        step_limit,
+    );
+    if vrep.step_budget_exceeded {
+        return Err(CliErr::Error(
+            "E_STEP_LIMIT_EXCEEDED: advise exceeded --step-limit budget".to_string(),
+        ));
+    }
+
+    let scope_files_vec: BTreeMap<String, Vec<String>> = scope_files_by_subject
+        .iter()
+        .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+        .collect();
+    let arep = advise_architecture_pure(
+        &prog,
+        &praxis_report,
+        &vrep,
+        &file_line_counts,
+        &import_graph,
+        &scope_files_vec,
+        &churn,
+        &cochange_history,
+        file,
+    );
+    if as_json {
+        Ok(advise_to_json(&arep, top_n))
+    } else {
+        Ok(advise_to_text(&arep, top_n))
+    }
+}
+
 fn run(args: &[String]) -> Result<String, CliErr> {
     let cmd = args[0].as_str();
     if cmd == "diff" {
@@ -2182,8 +3155,17 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     if cmd == "init" {
         return run_init(args);
     }
+    if cmd == "survey" {
+        return run_survey(args);
+    }
     if cmd == "onboard" {
         return run_onboard(args);
+    }
+    if cmd == "advise" {
+        return run_advise(args);
+    }
+    if cmd == "obs" {
+        return run_obs(args);
     }
     if cmd == "review" {
         return run_review(args);
@@ -2199,6 +3181,18 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     }
     if cmd == "apply-decision" {
         return run_apply_decision(args);
+    }
+    if cmd == "record-broke" {
+        return run_record_broke(args);
+    }
+    if cmd == "change-tobe" {
+        return run_change_tobe(args);
+    }
+    if cmd == "commit" {
+        return run_commit(args);
+    }
+    if cmd == "scale" {
+        return run_scale(args);
     }
 
     let file = args
@@ -2231,9 +3225,12 @@ fn run(args: &[String]) -> Result<String, CliErr> {
     let mut cochange_commits: usize = 200;
     let mut max_uncovered: usize = 20;
     let mut fail_on_blindspots = false;
+    let mut fail_on_violations = false;
     let mut witness_fail = false;
     let mut witness_mutate = false;
     let mut observe_all = false;
+    let mut observe_stale = false;
+    let mut observe_sharded = false;
     let mut in_part = false;
     let mut mut_opts = MutateWitnessOptions::default();
     let mut jobs_opt: Option<usize> = None;
@@ -2515,11 +3512,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         .ok_or_else(|| CliErr::Error("--cwd requires a directory".to_string()))?,
                 ));
             }
-            "--log" => {
+            "--log" | "--obs-dir" => {
                 i += 1;
                 log_opt = Some(PathBuf::from(
                     args.get(i)
-                        .ok_or_else(|| CliErr::Error("--log requires a path".to_string()))?,
+                        .ok_or_else(|| CliErr::Error("--log/--obs-dir requires a path".to_string()))?,
                 ));
             }
             "--format" => {
@@ -2609,12 +3606,15 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             "--require-clean-env" => require_clean_env = true,
             "--clean-env" => clean_env = true,
             "--fail-on-blindspots" => fail_on_blindspots = true,
+            "--fail-on-violations" => fail_on_violations = true,
             "--witness-fail" => witness_fail = true,
             "--witness-mutate" => witness_mutate = true,
             "--in-place-restore" => mut_opts.in_place_restore = true,
             "--no-arid" => mut_opts.arid_filter = false,
             "--no-compile-gate" => mut_opts.no_compile_gate = true,
             "--all" => observe_all = true,
+            "--stale" => observe_stale = true,
+            "--sharded" => observe_sharded = true,
             "--in-part" => in_part = true,
             "--exec" => exec_verify = true,
             "--sync-claims" => sync_claims = true,
@@ -2631,10 +3631,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         git_anchor_bypass: bool,
                         git_base_status: String|
      -> Result<PraxisReport, CliErr> {
-        let (obs_log, obs_log_status) =
+        let (obs_log, compacted_epochs, obs_log_status) =
             load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
         let mut opts = VerifyOptions {
             obs_log,
+            compacted_epochs,
             require_obs_log,
             require_seen_red,
             require_mutation_witness,
@@ -2683,7 +3684,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                         slot_opt.as_deref(),
                     )
                     .ok()
-                    .and_then(|(log, _)| log);
+                    .and_then(|(log, _, _)| log);
                     vet_program_deep_with_graph(
                         &prog,
                         &hist,
@@ -2865,37 +3866,71 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                 )));
             }
             let payload = if output_format == "html" {
-                let vet_opt = {
+                let obs_for_html = load_obs_log_if_present(
+                    px_path,
+                    log_opt.as_deref(),
+                    slot_opt.as_deref(),
+                )
+                .ok()
+                .and_then(|(log, _, _)| log);
+                let (vet_opt, advise_opt) = {
                     let vet_root = root_opt.as_deref().unwrap_or(base_dir);
-                    scan_repo_index(vet_root, !no_cache, jobs_opt).ok().map(|sc| {
-                        let repo_sources = sc.file_set();
-                        let import_graph = sc.to_vet_import_graph();
-                        let (churn, cochange_history) =
-                            collect_git_history_metrics(vet_root, git_commits, cochange_commits);
-                        let obs_for_vet = load_obs_log_if_present(
-                            px_path,
-                            log_opt.as_deref(),
-                            slot_opt.as_deref(),
-                        )
-                        .ok()
-                        .and_then(|(log, _)| log);
-                        let scope_files_by_subject =
-                            expand_scope_paths_for_program(&prog, vet_root);
-                        vet_program_deep_with_graph(
-                            &prog,
-                            &hist,
-                            &repo_sources,
-                            &scope_files_by_subject,
-                            &churn,
-                            obs_for_vet.as_deref(),
-                            &import_graph,
-                            &cochange_history,
-                            &raw_px_sources,
-                            step_limit,
-                        )
-                    })
+                    match scan_repo_index(vet_root, !no_cache, jobs_opt) {
+                        Ok(sc) => {
+                            let repo_sources = sc.file_set();
+                            let import_graph = sc.to_vet_import_graph();
+                            let file_line_counts: BTreeMap<String, usize> = sc
+                                .files
+                                .iter()
+                                .map(|(k, m)| (k.clone(), m.line_count))
+                                .collect();
+                            let (churn, cochange_history) = collect_git_history_metrics(
+                                vet_root,
+                                git_commits,
+                                cochange_commits,
+                            );
+                            let scope_files_by_subject =
+                                expand_scope_paths_for_program(&prog, vet_root);
+                            let vrep = vet_program_deep_with_graph(
+                                &prog,
+                                &hist,
+                                &repo_sources,
+                                &scope_files_by_subject,
+                                &churn,
+                                obs_for_html.as_deref(),
+                                &import_graph,
+                                &cochange_history,
+                                &raw_px_sources,
+                                step_limit,
+                            );
+                            let scope_files_vec: BTreeMap<String, Vec<String>> =
+                                scope_files_by_subject
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                                    .collect();
+                            let arep = advise_architecture_pure(
+                                &prog,
+                                &report,
+                                &vrep,
+                                &file_line_counts,
+                                &import_graph,
+                                &scope_files_vec,
+                                &churn,
+                                &cochange_history,
+                                file,
+                            );
+                            (Some(vrep), Some(arep))
+                        }
+                        Err(_) => (None, None),
+                    }
                 };
-                render_handback_html(&prog, &hist, &report, vet_opt.as_ref())
+                let evidence = HandbackEvidence {
+                    vet: vet_opt.as_ref(),
+                    obs_log: obs_for_html.as_deref(),
+                    advise: advise_opt.as_ref(),
+                    spec_path: Some(file),
+                };
+                render_handback_html_with_evidence(&prog, &hist, &report, &evidence)
             } else if as_json {
                 handback_to_json(&report)
             } else {
@@ -2946,10 +3981,11 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             let target_file = target_file_opt.as_deref().ok_or_else(|| {
                 CliErr::Error("contract requires --file <relative-path>".to_string())
             })?;
-            let (obs_log, obs_log_status) =
+            let (obs_log, compacted_epochs, obs_log_status) =
                 load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
             let mut opts = VerifyOptions {
                 obs_log,
+                compacted_epochs,
                 obs_log_status,
                 require_slot: slot_opt.clone(),
                 raw_px_sources: raw_px_sources.clone(),
@@ -2977,7 +4013,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             let import_graph = scan.to_vet_import_graph();
             let (churn, cochange_history) =
                 collect_git_history_metrics(vet_root, git_commits, cochange_commits);
-            let (obs_log, _) =
+            let (obs_log, _, _) =
                 load_obs_log_if_present(px_path, log_opt.as_deref(), slot_opt.as_deref())?;
             let scope_files_by_subject = expand_scope_paths_for_program(&prog, vet_root);
             let vrep = vet_program_deep_with_graph(
@@ -3002,6 +4038,20 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             if vrep.step_budget_exceeded {
                 return Err(CliErr::Error(format!(
                     "E_STEP_LIMIT_EXCEEDED: vet exceeded --step-limit budget\n{rendered}"
+                )));
+            }
+            if fail_on_violations && vrep.has_hard_violations() {
+                if output_format == "sarif" {
+                    return Err(CliErr::OutputWithCode {
+                        stdout: rendered,
+                        code: 1,
+                    });
+                }
+                println!("{rendered}");
+                return Err(CliErr::Error(format!(
+                    "vet gate failed (--fail-on-violations: {} forbid violation(s), {} deception finding(s))",
+                    vrep.forbid_violations.len(),
+                    vrep.deception_findings.len()
                 )));
             }
             if fail_on_blindspots && vrep.has_blindspots() {
@@ -3045,11 +4095,41 @@ fn run(args: &[String]) -> Result<String, CliErr> {
                     "--witness-fail and --witness-mutate are mutually exclusive".to_string(),
                 ));
             }
+            if observe_all && observe_stale {
+                return Err(CliErr::Error(
+                    "--all and --stale are mutually exclusive".to_string(),
+                ));
+            }
             let cwd = cwd_opt.as_deref().unwrap_or(base_dir);
-            let log_path = log_opt.unwrap_or_else(|| match slot_opt.as_deref() {
-                Some(slot) => default_slot_log_path(px_path, slot),
-                None => default_log_path(px_path),
-            });
+            let log_path = if let Some(explicit) = log_opt {
+                if observe_sharded && !explicit.exists() {
+                    fs::create_dir_all(&explicit).map_err(|e| {
+                        CliErr::Error(format!(
+                            "cannot create sharded obs dir '{}': {e}",
+                            explicit.display()
+                        ))
+                    })?;
+                }
+                explicit
+            } else {
+                let sharded = default_sharded_obs_dir(px_path, slot_opt.as_deref());
+                if observe_sharded || sharded.is_dir() {
+                    if !sharded.exists() {
+                        fs::create_dir_all(&sharded).map_err(|e| {
+                            CliErr::Error(format!(
+                                "cannot create sharded obs dir '{}': {e}",
+                                sharded.display()
+                            ))
+                        })?;
+                    }
+                    sharded
+                } else {
+                    match slot_opt.as_deref() {
+                        Some(slot) => default_slot_log_path(px_path, slot),
+                        None => default_log_path(px_path),
+                    }
+                }
+            };
             let run_opts = ObserveRunOptions {
                 slot: slot_opt.clone(),
                 clean_env,
@@ -3061,6 +4141,126 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             mut_opts.slot = slot_opt.clone();
             mut_opts.clean_env = clean_env;
             mut_opts.allow_env = allow_env.clone();
+
+            if observe_stale {
+                let summary: StaleBatchSummary = observe_stale_subjects(
+                    &prog,
+                    rev_opt.as_deref(),
+                    base_dir,
+                    cwd,
+                    &log_path,
+                    &run_opts,
+                    witness_fail,
+                )
+                .map_err(|e| match e {
+                    RunnerError::Tamper(s) => CliErr::Tamper(s),
+                    RunnerError::Error(s) => CliErr::Error(s),
+                })?;
+                let sync_rep = if sync_claims && !summary.entries.is_empty() {
+                    let sids: Vec<String> = summary
+                        .entries
+                        .iter()
+                        .map(|e| e.subject_id.clone())
+                        .collect();
+                    Some(
+                        sync_claims_from_log(px_path, &log_path, &sids).map_err(|e| match e {
+                            RunnerError::Tamper(s) => CliErr::Tamper(s),
+                            RunnerError::Error(s) => CliErr::Error(s),
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                if as_json {
+                    let skipped_j: Vec<String> = summary
+                        .skipped_subjects
+                        .iter()
+                        .map(|s| format!("\"{}\"", escape_str(s)))
+                        .collect();
+                    let items_j: Vec<String> = summary
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "{{\"subject_id\":\"{}\",\"ok\":{},\"outcome\":{},\"record_hash\":{},\"error\":{}}}",
+                                escape_str(&e.subject_id),
+                                e.ok,
+                                match e.outcome {
+                                    Some(o) => format!("\"{}\"", o.as_str()),
+                                    None => "null".to_string(),
+                                },
+                                match &e.record_hash {
+                                    Some(h) => format!("\"{}\"", escape_str(h)),
+                                    None => "null".to_string(),
+                                },
+                                match &e.error {
+                                    Some(err) => format!("\"{}\"", escape_str(err)),
+                                    None => "null".to_string(),
+                                }
+                            )
+                        })
+                        .collect();
+                    let sync_field = match &sync_rep {
+                        Some(sr) => format!(",\"sync_claims\":{}", sr.to_json()),
+                        None => String::new(),
+                    };
+                    let out_json = format!(
+                        "{{\"mode\":\"stale\",\"total_executable\":{},\"skipped_fresh\":{},\"skipped_retired\":{},\"observed\":{},\"green\":{},\"red\":{},\"unreadable_or_error\":{},\"skipped_subjects\":[{}],\"entries\":[{}]{}}}",
+                        summary.total_executable,
+                        summary.skipped_fresh,
+                        summary.skipped_retired,
+                        summary.observed,
+                        summary.green,
+                        summary.red,
+                        summary.unreadable_or_error,
+                        skipped_j.join(","),
+                        items_j.join(","),
+                        sync_field
+                    );
+                    if !in_part && (summary.red > 0 || summary.unreadable_or_error > 0) {
+                        return Err(CliErr::Error(out_json));
+                    }
+                    return Ok(out_json);
+                }
+                let mut lines = vec![format!(
+                    "OBSERVE_STALE ({}): total_executable={} skipped_fresh={} skipped_retired={} observed={} green={} red={} unreadable_or_error={} log={}",
+                    if in_part { "in-part" } else { "strict" },
+                    summary.total_executable,
+                    summary.skipped_fresh,
+                    summary.skipped_retired,
+                    summary.observed,
+                    summary.green,
+                    summary.red,
+                    summary.unreadable_or_error,
+                    log_path.display()
+                )];
+                for s in &summary.skipped_subjects {
+                    lines.push(format!("  - {s}: SKIPPED"));
+                }
+                for e in &summary.entries {
+                    let status = match (e.outcome, &e.error) {
+                        (Some(o), _) => format!(
+                            "{} hash={}..",
+                            o.as_str(),
+                            e.record_hash
+                                .as_deref()
+                                .map(|h| &h[..h.len().min(12)])
+                                .unwrap_or("")
+                        ),
+                        (None, Some(err)) => format!("ERROR ({err})"),
+                        (None, None) => "ERROR".to_string(),
+                    };
+                    lines.push(format!("  - {}: {}", e.subject_id, status));
+                }
+                if let Some(sr) = &sync_rep {
+                    lines.push(sr.to_text());
+                }
+                let out_txt = lines.join("\n");
+                if !in_part && (summary.red > 0 || summary.unreadable_or_error > 0) {
+                    return Err(CliErr::Error(out_txt));
+                }
+                return Ok(out_txt);
+            }
 
             if observe_all {
                 let summary: InPartSummary = observe_all_in_part_with_options(
@@ -3168,7 +4368,7 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             }
 
             let subj_id = subject_opt.as_deref().ok_or_else(|| {
-                CliErr::Error("observe requires --subject <id> or --all".to_string())
+                CliErr::Error("observe requires --subject <id>, --all, or --stale".to_string())
             })?;
 
             if witness_mutate {
@@ -3359,9 +4559,16 @@ fn run(args: &[String]) -> Result<String, CliErr> {
             }
         }
         "replay" => {
-            let log_path = log_opt.unwrap_or_else(|| match slot_opt.as_deref() {
-                Some(slot) => default_slot_log_path(px_path, slot),
-                None => default_log_path(px_path),
+            let log_path = log_opt.unwrap_or_else(|| {
+                let sharded = default_sharded_obs_dir(px_path, slot_opt.as_deref());
+                if sharded.is_dir() {
+                    sharded
+                } else {
+                    match slot_opt.as_deref() {
+                        Some(slot) => default_slot_log_path(px_path, slot),
+                        None => default_log_path(px_path),
+                    }
+                }
             });
             let cwd = cwd_opt.as_deref().unwrap_or(base_dir);
             let rep = replay_log(&prog, &log_path, base_dir, cwd, exec_verify).map_err(|e| {
@@ -4104,6 +5311,7 @@ fn relation_status_label(st: &RelationStatus) -> &'static str {
         RelationStatus::NeedsReread { .. } => "NEEDS_REREAD",
         RelationStatus::VagueUndecided { .. } => "VAGUE_UNDECIDED",
         RelationStatus::SorryOrHole { .. } => "SORRY_OR_HOLE",
+        RelationStatus::Retired => "RETIRED",
         RelationStatus::Unheld => "UNHELD",
     }
 }
@@ -4222,3 +5430,149 @@ fn replay_to_json(rep: &praxis::runner::ReplayReport) -> String {
         items.join(",")
     )
 }
+
+fn run_scale(args: &[String]) -> Result<String, CliErr> {
+    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    match sub {
+        "weigh" => {
+            let pxs_file = args
+                .get(2)
+                .ok_or_else(|| CliErr::Error("usage: praxis scale weigh <file.pxs> [--pins <file.pins>] [--json]".to_string()))?;
+            let pxs_path = Path::new(pxs_file);
+            let mut pins_override: Option<PathBuf> = None;
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pins" => {
+                        i += 1;
+                        pins_override = Some(PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| CliErr::Error("--pins requires a path".to_string()))?,
+                        ));
+                    }
+                    "--json" => as_json = true,
+                    other => {
+                        return Err(CliErr::Error(format!(
+                            "unknown flag '{other}' for 'praxis scale weigh'"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let raw = fs::read_to_string(pxs_path)
+                .map_err(|e| CliErr::Error(format!("cannot read '{}': {e}", pxs_path.display())))?;
+            let doc = praxis::scale::parse_scale_document(&raw)?;
+            let pins_path = pins_override.unwrap_or_else(|| default_pins_path(pxs_path));
+            let locked_pins = if pins_path.exists() {
+                Some(read_pins_file(&pins_path).map_err(CliErr::Tamper)?)
+            } else {
+                None
+            };
+            let report = praxis::scale::weigh_scale_document(&doc, locked_pins.as_ref());
+            let rendered = if as_json {
+                praxis::scale::scale_report_to_json(&report)
+            } else {
+                praxis::scale::format_scale_report_text(&report)
+            };
+            if report.tamper_detected {
+                return Err(CliErr::OutputWithCode {
+                    stdout: rendered,
+                    code: EXIT_SPEC_TAMPER,
+                });
+            }
+            if !report.kernel_checked {
+                return Err(CliErr::OutputWithCode {
+                    stdout: rendered,
+                    code: 1,
+                });
+            }
+            Ok(rendered)
+        }
+        "pin" => {
+            let pxs_file = args
+                .get(2)
+                .ok_or_else(|| CliErr::Error("usage: praxis scale pin <file.pxs> [--pins <file.pins>]".to_string()))?;
+            let pxs_path = Path::new(pxs_file);
+            let mut pins_override: Option<PathBuf> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pins" => {
+                        i += 1;
+                        pins_override = Some(PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| CliErr::Error("--pins requires a path".to_string()))?,
+                        ));
+                    }
+                    other => {
+                        return Err(CliErr::Error(format!(
+                            "unknown flag '{other}' for 'praxis scale pin'"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let raw = fs::read_to_string(pxs_path)
+                .map_err(|e| CliErr::Error(format!("cannot read '{}': {e}", pxs_path.display())))?;
+            let doc = praxis::scale::parse_scale_document(&raw)?;
+            let pins = praxis::scale::compute_scale_pins_pure(&doc);
+            let pins_path = pins_override.unwrap_or_else(|| default_pins_path(pxs_path));
+            write_pins_file(&pins_path, &pins)?;
+            Ok(format!(
+                "Pinned {} scale proposition(s) to {}",
+                pins.len(),
+                pins_path.display()
+            ))
+        }
+        "unfold" => {
+            let px_file = args
+                .get(2)
+                .ok_or_else(|| CliErr::Error("usage: praxis scale unfold <file.px> [--use <name>] [--json]".to_string()))?;
+            let px_path = Path::new(px_file);
+            let mut use_filter: Option<String> = None;
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--use" => {
+                        i += 1;
+                        use_filter = Some(
+                            args.get(i)
+                                .ok_or_else(|| CliErr::Error("--use requires a use name".to_string()))?
+                                .clone(),
+                        );
+                    }
+                    "--json" => as_json = true,
+                    other => {
+                        return Err(CliErr::Error(format!(
+                            "unknown flag '{other}' for 'praxis scale unfold'"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let (prog, hist, _) = praxis::load_from_path(px_path)?;
+            let mut entries = Vec::new();
+            for u in &prog.uses {
+                if let Some(ref filter) = use_filter {
+                    if u.name != *filter {
+                        continue;
+                    }
+                }
+                entries.extend(praxis::scale::unfold_use_into_scale_entries(&prog, &hist, u));
+            }
+            let doc = praxis::scale::ScaleDocument { entries };
+            let report = praxis::scale::weigh_scale_document(&doc, None);
+            if as_json {
+                Ok(praxis::scale::scale_report_to_json(&report))
+            } else {
+                Ok(praxis::scale::format_scale_report_text(&report))
+            }
+        }
+        _ => Err(CliErr::Error(
+            "usage: praxis scale <weigh <file.pxs> [--pins <file.pins>] [--json] | pin <file.pxs> [--pins <file.pins>] | unfold <file.px> [--use <name>] [--json]>".to_string(),
+        )),
+    }
+}
+

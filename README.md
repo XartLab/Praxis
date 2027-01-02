@@ -1,66 +1,58 @@
-# Praxis (`PX 0.5.0`)
+# Praxis (`PX 0.6.0`)
 
-**一种以实践性、历史性与人的生存方式为根基的最小可信内核（纯 Rust、零外部第三方 crate、`#![forbid(unsafe_code)]`）——用于 AI 高度委托时代，防止人丧失对自己所做之事的真实把握。**
+**面向 AI 高度委托时代的可能性空间天平与最小可信内核（纯 Rust、零外部第三方 crate、`#![forbid(unsafe_code)]`）——让机器替代人去实践，让天平把“可能、不可能、可能之可能”与四轴根据原样呈现给人，而非用工程红绿灯替代人的把握。**
 
-> 核心问题不是“怎么写更好的工程规范或测试脚本”，而是：**当思考与实施被大量委托给 AI Agent 后，委托人如何不必读完所有代码与过程流水账，仍能一眼看清“为了什么、哪条基本关系保住了、哪条没保住、哪些只能由人拍板”——并结构性地堵死 Agent 的空跑伪绿、源码漂移、空壳测试、伪红、模态越界、循环论证、跨槽污染、暗渡黑话豁免与篡改规格。**
-
----
-
-## 三 Crate 物理隔离与核心文档导航
-
-- **`crates/praxis-kernel/`** — **零 I/O 纯净可信内核（TCB）**：`#![forbid(unsafe_code)]`、零外部 crate、零 `std::fs`/`std::process`/`std::net`；承载 `PX 0.5` 语法（含 `import` 模块化规格、`glossary` 人类锁定词表、`forbids` 架构边界）、模态格、加密 `.obs.jsonl` 哈希链 + 多文件 `scope_sha256`、`I29` 跨生态 0 测试空跑防线、双槽 `without-holes`/`with-holes` 隔离、自动源码变异引擎（Rust / Python / TypeScript / JavaScript / Go 五语言 + `--diff-base` 增量变异）、单点 `TrustedAdmission`（全仓 4 处白名单）、迭代堆栈 `AdmittedProgram` + BFS 污点隔离、双向回读 `The Net`、离线深度体检 `vet`（未覆盖盲点 / 未入范围局部 import / 历史共变盲点 / `forbids` 越界）与 SARIF 2.1.0 导出。
-- **`crates/praxis-core/`** — **独立最小复核器二进制 `praxis-core`**：编译期仅依赖 `praxis-kernel`，含零共享参照裁决器 `ref_oracle`（`--cross-check` 分歧强制退出码 `4`），独立核验单/多文件 `.px`、`.pins`、只读 `--git-base` 信任锚、`scope` 源码快照、双槽 `.obs.jsonl` 双见证与变异击杀率门槛，并原子输出 `.verdict.axioms`。
-- **`AGENTS.md` + `skills/`（4 套零漂移内嵌 Skill）** — `praxis`、`praxis-review`、`praxis-kernel-dev`、`praxis-init`，通过 `praxis init` / `praxis doctor` 自动部署与 SHA-256 漂移巡检，且 `skills/praxis/references/errors.md` 与生产代码全量 `E_*` 诊断码由 `./devloop.sh` Gate 7 强制双向同步。
-- **`docs/THEORY.md`** — 理论总纲（实践性、历史性、人的生存方式与四项可证伪门槛）。
-- **`docs/KERNEL_SPEC.md`** — `PX 0.5` 三 Crate 架构、原语语法与 CLI 规范。
-- **`docs/THREAT_MODEL.md`** — 诚实威胁模型（保证什么、信任什么、哪些 `†` 假设可被代理利用及只读 CI 防线）。
-- **`docs/SOUNDNESS_RECORD.md`** — 内核不变量 `I1`–`I32`、全量离线测试集、100,000 轮 `--release` 双核压测、`39/39` 内核自动突变杀伤台账与受控实证索引。
-- **`proofs/lean4/PraxisSoundness.lean`** — 零 `sorry`、仅依赖标准 `Init` 的外部 Lean 4 元理论证明（BFS 污点隔离、双槽零污染、模态单调性与哈希链防篡改；需外部 Lean 4 工具链进行机械类型检查）。
-- **`docs/DEBUG_ONLY_CHECKS.md` & `docs/RECURSION_AUDIT.md`** — 全仓 `debug_assert!` 与 TCB 有界递归登记表（由 `./devloop.sh` Gates 3/5 静态门禁强制）。
-- **`docs/experiments/`** — 全部可复现离线实证实验档案（Phase 3 消融、Phase 4 AnTT/AEL 基准、Phase 5 10 任务对抗 Skill 合规评估）。
+> 核心问题不是“怎么写更多测试脚本”，而是：**在 AI 一次性生成并修改大量代码后，人如何不必通读全部源码与流水账，就能借一杆不可被 AI 擅改的天平，直接看清：**
+> 1. **可能性打开（Possibility Opening）**：陌生项目到底能干什么、实际分出了哪些行为等价类（`Unfolded:Open/Closed`）；
+> 2. **跨睡眠意图连续性（Cross-Sleep Continuity）**：睡前与睡后的目标漂移在哪发生相位碰撞（`PhaseCollision` + 极小冲突核 `MUS` + 未波及同源立场 `MCS` + 双侧承重证据）；
+> 3. **实时产品力审计（Product Capability Audit）**：产品宣称的承诺有没有塌陷成空头支票（`Collapse(HollowPromise)`）、禁闭边界有没有漏水溢出（`Overflow(BoundaryBreach)`）；
+> 4. **反事实消融承重（Counterfactual Ablation）**：哪块代码删掉会导致塌陷或溢出（`LoadBearing`），哪块在当前视野内模态惰性（`ModallyInertWithinHorizon`），哪块尚未探明（`DarkHorizon(Sorry)`）。
 
 ---
 
-## 一键零妥协门禁与常用命令
+## 四 Crate 物理隔离与核心文档导航
+
+- **`crates/praxis-kernel/`** — **零 I/O 纯净可信内核（TCB，`<= 12,000` LOC）**：`#![forbid(unsafe_code)]`、零外部 crate、零 `std::fs`/`std::process`/`std::net`；承载 **`PX 0.6` Possibility-Space Scale 最小核（`scale.rs`）** 与全套 `PX 0.4/0.5` 向后兼容核（模态格、`.obs.jsonl` 哈希链 + 多文件 `scope_sha256`、`I29` 跨生态 0 测试空跑防线、双槽隔离、单点 4 处 `TrustedAdmission` 白名单、迭代堆栈 `AdmittedProgram` + BFS 污点隔离、防篡改 `.pins`、有界递归审计）。
+- **`crates/praxis-core/`** — **独立最小复核器二进制 `praxis-core`**：编译期**仅依赖 `praxis-kernel`**（物理隔离 `praxis-tools` 与 CLI），含零共享参照裁决器 `ref_oracle`（`--cross-check` 分歧强制退出码 `4`），支持独立复核 `praxis-core --scale <file.pxs> [--pins <file.pins>] [--json]`（与 `praxis scale weigh --json` 逐字节一致）及单/多文件 `.px` + `--git-base` 信任锚。
+- **`crates/praxis-tools/`** — **零 I/O 纯分析与投影工具层（TCB 之外）**：承载 `PX 0.6` 文本渲染与 `PX 0.4` 有限世界展开桥接（`scale_tools.rs`）、五语言自动源码变异引擎（Rust / Python / TypeScript / JavaScript / Go + `--diff-base` 增量变异）、仓级深度体检 `vet`（含 `forbids` 架构红线）、双向回读 `The Net`、无感契约回写 `sync`、分层交还渲染与 SARIF 2.1.0 导出；外围工具改动不引起 `PRAXIS_KERNEL_BUILD_ID` 漂移。
+- **`src/`（`praxis` CLI）+ `AGENTS.md` + `skills/`（4 套零漂移内嵌 Skill）** — `praxis` 主编排器与 4 套内嵌 Skill（`praxis`、`praxis-review`、`praxis-kernel-dev`、`praxis-init`），`skills/praxis/references/errors.md` 与生产代码全量 **58 条 `E_*` 诊断码**由 `./devloop.sh` Gate 7 强制双向同步。
+- **核心文档**：`docs/THEORY.md`（哲学与四项可证伪门槛）、`docs/KERNEL_SPEC.md`、`docs/THREAT_MODEL.md`、`docs/SOUNDNESS_RECORD.md`、`docs/DEBUG_ONLY_CHECKS.md`、`docs/RECURSION_AUDIT.md`、`proofs/lean4/PraxisSoundness.lean`、`docs/experiments/`。
+
+---
+
+## `PX 0.6` 可能性空间天平与一键零妥协门禁
 
 ```bash
-# 运行全部 10 道零妥协门禁（静态边界、全量测试、Skill 活例与 E_* 双向同步、确定性 diff、39/39 内核自动突变测试、离线编译预算）
+# 1. 运行全部 10 道零妥协门禁（静态 TCB 审计、99 项工作区测试、58/58 E_* 同步、确定性、56/56 内核变异全杀、离线编译预算）
 ./devloop.sh
 
-# 100,000 轮 --release 双核随机压测 + 全量 10 门禁
-./devloop.sh --stress
+# 2. 用 PX 0.6 审查 Praxis 自身（首个真实用户自审）与独立双核逐字节复核
+cargo run --offline --bin praxis -- scale weigh praxis.pxs --pins praxis.pxs.pins
+cargo run --offline --bin praxis-core -- --scale praxis.pxs --pins praxis.pxs.pins --json
 
-# 变更感知增量门禁（核/清单改动自动 Fail-Closed 升级全量 10 门禁）
-./devloop.sh --affected
+# 3. 锁定人类批准的天平刻度（AI 擅改或伪造 prior_retracted 均硬拒 EXIT 3）
+cargo run --offline --bin praxis -- scale pin praxis.pxs
 
-# 一键初始化零漂移 Agent Skill / CI 模板与只读体检
-cargo run --offline --bin praxis -- init --all --ci
-cargo run --offline --bin praxis -- doctor praxis.px --git-base HEAD
+# 4. 陌生仓库/有限世界可能性打开（从 PX 0.4 use/inquire 自动展开等价行为分支）
+cargo run --offline --bin praxis -- scale unfold examples/v04/grasp323_22567.px
 
-# 仓级深度体检（覆盖率盲点、局部 import 漏管、历史共变、forbids 边界，支持 SARIF 2.1.0）
+# 5. 对真实外部项目案例（pixelgate）执行天平称量
+cargo run --offline --bin praxis -- scale weigh examples/v06/pixelgate_scale.pxs
+
+# 6. PX 0.5 全仓自举复核、深度体检与交还
 cargo run --offline --bin praxis -- vet praxis.px --fail-on-blindspots --format text
-
-# 改代码前先反查受控契约、取消代价与下游影响链
-cargo run --offline --bin praxis -- contract praxis.px --file crates/praxis-kernel/src/praxis.rs
-
-# 对 Praxis 自身执行 Git 信任锚 + 源码集合绑定 + 洁净环境双见证全检 + 双核对拍 + 委托人交还
-cargo run --offline --bin praxis -- check praxis.px --git-base HEAD --strict-jargon --require-obs-log --require-seen-red --require-clean-env
-cargo run --offline --bin praxis-core -- praxis.px --git-base HEAD --require-obs-log --require-seen-red --require-clean-env --cross-check
-cargo run --offline --bin praxis -- handback praxis.px --git-base HEAD --strict-jargon --require-obs-log --require-seen-red --require-clean-env
-
-# 双向语义精化变更比对（严格区分 Equivalent 与 SampledEquivalent，并追算受影响下游）
-cargo run --offline --bin praxis -- diff --base HEAD praxis.px --fail-on breaking
+cargo run --offline --bin praxis-core -- praxis.px --git-base HEAD --require-obs-log --require-seen-red --cross-check
+cargo run --offline --bin praxis -- doctor praxis.px --git-base HEAD
 ```
 
 ---
 
-## 内核确定性拦截清单（对照 `docs/THEORY.md` §5.2 与 `docs/THREAT_MODEL.md`）
+## 天平读数与内核硬门禁（对照 `docs/THEORY.md` 与 `docs/THREAT_MODEL.md`）
 
-| 失真 / 攻击类别 | `PX 0.5` 硬门禁机制 | 行为 |
+| 机制 / 失真类别 | `PX 0.6` 确定性读数与硬门禁 | 行为 / 退出码 |
 |---|---|---|
-| （i）空检查 / 0 测试空跑 / 空壳测试 / 源码漂移 / Lean `sorry` / 纸面伪绿 | `E_EMPTY_CHECK`、`E_ZERO_TESTS_EXECUTED`、`E_INVALID_SCOPE`、`E_STALE_OBSERVATION`（含 `scope_sha256`）、`E_NO_SEEN_RED`、`E_NO_MUTATION_WITNESS`、`E_INSUFFICIENT_KILL_RATIO`、`E_LEAN_SORRY`、`E_UNVERIFIED_CLAIM_LOG` | 硬拒（退出码 `1`）；省略门禁时记 `TrustedAdmission` / `†` |
-| （ii）坏环境报错冒充拦截 / 宿主环境污染 / 观测暗改源码 | `seen-green` 同版本阳性对照（`E_NO_SEEN_GREEN`）+ `--clean-env`/`E_UNCLEAN_ENV_OBSERVATION` + `E_OBSERVER_MUTATED_SCOPE` | 退出码 `1`（观测自改源码退出码 `3`） |
-| （iii）局部个案冒充普遍/必然（模态越界） | 模态格 `necessary > model > general > cases/measured/unchanged > sorry`（`E_MODALITY_OVERCLAIM`） | 硬拒（退出码 `1`） |
-| （iv）候选假设派生反证自身 / 循环模块导入 | Provenance DAG 传递继承 `assuming` 拦截（`E_CIRCULAR_ONLY`）+ 迭代 3 色 DFS 模块环检测（`E_IMPORT_CYCLE`） | 确定性阻断（退出码 `1`） |
-| （v）静默篡改规格/词表、删 `.pins` 重 pin、跨槽污染或篡改日志 | `.pins` 锁定（含 `import`/`glossary`）+ 只读 `--git-base <rev>` 信任锚 + `.obs.jsonl` 哈希链 + 双槽 `E_SLOT_CONTAMINATION` + `praxis-core --cross-check` | 篡改硬拒（**退出码 `3`**；双核分歧退出码 `4`） |
-| （vi）级联污染、模糊越权、数量篡改、未覆盖盲点与代码标识泄漏 | 迭代堆栈 `AdmittedProgram` BFS 污点隔离 + `Determinacy::Vague` 最小区分场景 + 双向回读 `The Net`（`E_THE_NET_LOSSY`）+ 人类锁定 `glossary` + `praxis vet`（含 `forbids`） | 隔离 / 待拍板 / 硬拒（退出码 `1`） |
+| **天平纯洁性与防篡改**（AI 擅改锁定刻度或伪造 `prior_retracted` 绕过） | `E_SCALE_TAMPER` + `.pins` SHA-256 校验（`praxis` 与 `praxis-core` 逐字节双核一致）+ `--git-base` | 篡改硬拒（**退出码 `3`**；双核分歧 `4`） |
+| **反虚假校准与空天平**（未校准断言 `Closed` / 循环派生证据 / 空 `.pxs`） | `E_UNCALIBRATED_CLOSED`、`E_SCALE_CIRCULAR_EVIDENCE`、`E_EMPTY_CHECK` | 读数 `ScaleRejected` / 硬拒（**退出码 `1`**） |
+| **跨睡眠意图冲突与历史性**（`t1` vs `t2` 立场漂移） | `PhaseCollision(ReReadRequired)` + `MUS` + 未波及 `MCS` + `t1`/`t2` 双侧反事实承重 | 阻断并交由人拍板（`Retract(t1)+ReAnchor(t2)` 或 `Keep(t1)`） |
+| **实证边界诚实留白**（缺失运行时或真人盲评 `H4` `N=0`） | `DarkHorizon(Sorry)` + 显式 `M*` / `H*` 编号外生假设（`A†` 标明 AI 装配刻度） | 绝不伪装为 `Closed` 或“已完成” |
+| **兼容 `PX 0.5` 全套防作弊防线**（0 测试空跑、源码漂移、坏环境伪红、模态越界、跨槽污染） | `E_ZERO_TESTS_EXECUTED`、`E_STALE_OBSERVATION`、`E_NO_SEEN_RED`、`E_MODALITY_OVERCLAIM`、`E_SLOT_CONTAMINATION` | 硬拒（退出码 `1` / `3`）；56/56 内核变异体 `100%` 击杀 |

@@ -4,9 +4,6 @@
 use praxis_core::ref_oracle::cross_check;
 use praxis_kernel::history::{resolve_history, sha256_hex};
 use praxis_kernel::ir::Outcome;
-use praxis_kernel::mutate::{
-    generate_mutants_pure, parse_unified_diff_changed_lines, MutOperator, MutateConfig,
-};
 use praxis_kernel::obs::{
     compute_kill_ratio_pct, compute_record_hash, compute_scope_sha256, parse_and_verify_obs_jsonl,
     parse_record_json, record_to_json, MutationWitnessMeta, ObservationRecord, GENESIS_HASH,
@@ -14,8 +11,6 @@ use praxis_kernel::obs::{
 use praxis_kernel::praxis::{
     verify_praxis_pure, HonestTier, RelationStatus, VerifyOptions,
 };
-use praxis_kernel::render::render_handback_verified;
-use praxis_kernel::vet::vet_program_pure;
 use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -391,7 +386,6 @@ fn ten_thousand_trial_algebraic_laws_and_ref_oracle_differential() {
     let mut cycle_count = 0usize;
     let mut blocked_count = 0usize;
     let mut strict_mw_trials = 0usize;
-    let mut net_verified_count = 0usize;
     let mut slot_contam_count = 0usize;
     let mut low_kill_ratio_count = 0usize;
     let mut unclean_env_count = 0usize;
@@ -554,18 +548,8 @@ fn ten_thousand_trial_algebraic_laws_and_ref_oracle_differential() {
             );
         }
 
-        // Law 7: Round-trip `The Net` lossless bijection law on valid reports (sample every 5th valid trial).
         if report.is_valid() {
             valid_count += 1;
-            if valid_count % 5 == 0 {
-                let (_rendered, net) = render_handback_verified(&prog, &hist, &report, false);
-                assert!(
-                    net.ok && !net.incomplete,
-                    "trial {trial}: valid report failed round-trip The Net: {:?}",
-                    net.mismatches
-                );
-                net_verified_count += 1;
-            }
         }
     }
 
@@ -577,17 +561,14 @@ fn ten_thousand_trial_algebraic_laws_and_ref_oracle_differential() {
     assert!(slot_contam_count > 100, "expected >100 slot contamination trials");
     assert!(low_kill_ratio_count > 20, "expected >20 low kill-ratio trials");
     assert!(unclean_env_count > 50, "expected >50 unclean env trials");
-    assert!(net_verified_count > 10, "expected >10 round-trip Net checks");
 
     eprintln!(
-        "[A7 oracle] trials={trials} disagreements=0 clean={clean_count} valid={valid_count} cycles={cycle_count} blocked={blocked_count} strict_mw={strict_mw_trials} slot_contam={slot_contam_count} low_kr={low_kill_ratio_count} unclean_env={unclean_env_count} net_checked={net_verified_count}"
+        "[A7 oracle] trials={trials} disagreements=0 clean={clean_count} valid={valid_count} cycles={cycle_count} blocked={blocked_count} strict_mw={strict_mw_trials} slot_contam={slot_contam_count} low_kr={low_kill_ratio_count} unclean_env={unclean_env_count}"
     );
 }
 
 #[test]
-fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
-    let mut rng = Rng::new(0xA700_0503_DEAD_BEEF);
-
+fn algebraic_law_obs_chain_determinism_250_cases() {
     // 1. Obs-log JSON round-trip & 1-byte tamper sensitivity across 250 randomized records.
     for i in 0..250 {
         let mut rec = ObservationRecord {
@@ -681,84 +662,10 @@ fn algebraic_law_obs_chain_and_mutation_engine_determinism_500_cases() {
             );
         }
     }
-
-    // 2. Pure mutation engine algebraic laws across 250 randomized Rust & Python snippets.
-    for i in 0..250 {
-        let is_py = rng.bool(1, 2);
-        let ext = if is_py { "py" } else { "rs" };
-        let code = if is_py {
-            concat!(
-                "# comment: x == 0 and True\n",
-                "def compute(a, b):\n",
-                "    msg = \"a + b == 0\"\n",
-                "    print(a + b)\n",
-                "    if a >= b and a != 0:\n",
-                "        return a + b\n",
-                "    return 0 if False else 1\n",
-                "def test_compute():\n",
-                "    assert compute(2, 1) == 3\n",
-            )
-            .to_string()
-        } else {
-            concat!(
-                "// comment: x == 0 && true\n",
-                "pub fn compute(a: i64, b: i64) -> i64 {\n",
-                "    let _s = \"a + b == 0\";\n",
-                "    println!(\"{}\", a + b);\n",
-                "    if a >= b && a != 0 {\n",
-                "        return a + b;\n",
-                "    }\n",
-                "    if true { 1 } else { 0 }\n",
-                "}\n",
-                "#[cfg(test)]\n",
-                "mod tests {\n",
-                "    #[test]\n",
-                "    fn t() { assert_eq!(super::compute(2, 1), 3); }\n",
-                "}\n",
-            )
-            .to_string()
-        };
-
-        let mut files = BTreeMap::new();
-        files.insert(format!("src/mod_{i}.{ext}"), code.into_bytes());
-
-        let cfg = MutateConfig {
-            operators: MutOperator::all(),
-            arid_filter: true,
-            max_mutants: 8,
-            max_per_line: 2,
-            seed: i as u64,
-            changed_lines: None,
-        };
-        let (m1, s1) = generate_mutants_pure(&files, &cfg);
-        let (m2, s2) = generate_mutants_pure(&files, &cfg);
-
-        // Determinism
-        assert_eq!(m1, m2);
-        assert_eq!(s1, s2);
-        // Bound & non-empty
-        assert!(!m1.is_empty(), "expected non-empty mutants for snippet {i}");
-        assert!(m1.len() <= cfg.max_mutants);
-        // Clone dedup: all mutated_file_sha256 must be distinct
-        let hashes: BTreeSet<&str> = m1.iter().map(|c| c.mutated_file_sha256.as_str()).collect();
-        assert_eq!(hashes.len(), m1.len(), "clone deduplication invariant violated");
-        // Arid protection: never mutate line 1 (comment), string literal line 3, print line 4, or test block (Python >= 8, Rust >= 10)
-        let max_prod_line = if is_py { 7 } else { 8 };
-        for cand in &m1 {
-            assert!(
-                cand.line >= 5 && cand.line <= max_prod_line,
-                "arid filter leaked into line {} ({:?}): {} -> {}",
-                cand.line,
-                cand.operator,
-                cand.original,
-                cand.replacement
-            );
-        }
-    }
 }
 
 #[test]
-fn algebraic_law_phase4_diff_parser_kill_ratio_and_vet_500_cases() {
+fn algebraic_law_phase4_kill_ratio_200_cases() {
     let mut rng = Rng::new(0x5048_3400_CAFE_BABE);
 
     // 1. Kill-ratio algebraic laws (200 cases): bounded 0..=100, timeout/compile_error invariant, monotone in killed.
@@ -796,66 +703,4 @@ fn algebraic_law_phase4_diff_parser_kill_ratio_and_vet_500_cases() {
         }
     }
 
-    // 2. Unified diff parser & changed-lines filter laws (150 cases).
-    for i in 0..150 {
-        let start1 = 1 + rng.usize(20);
-        let len1 = 1 + rng.usize(5);
-        let del_start = 30 + rng.usize(10);
-        let diff = format!(
-            "--- a/src/f_{i}.py\n+++ b/src/f_{i}.py\n@@ -1,2 +{start1},{len1} @@\n@@ -{del_start},4 +{del_start},0 @@\n--- a/src/gone.py\n+++ /dev/null\n@@ -1,3 +0,0 @@\n"
-        );
-        let parsed1 = parse_unified_diff_changed_lines(&diff);
-        let parsed2 = parse_unified_diff_changed_lines(&diff);
-        assert_eq!(parsed1, parsed2, "diff parser must be deterministic");
-        assert!(!parsed1.contains_key("/dev/null"));
-        assert!(!parsed1.contains_key("src/gone.py"));
-        let lines = parsed1.get(&format!("src/f_{i}.py")).unwrap();
-        assert_eq!(lines.len(), len1);
-        for ln in start1..start1 + len1 {
-            assert!(lines.contains(&ln));
-        }
-        assert!(!lines.contains(&del_start) || (del_start >= start1 && del_start < start1 + len1));
-    }
-
-    // 3. `vet_program_pure` partition & churn-ordering laws (150 cases).
-    let px = r#"
-tobe g_v "仓内核心逻辑均受契约保护" by=owner
-relation r_v "已绑定模块行为准确" { under=g_v, cancel="逻辑失真", source="owner-req" }
-subject s_v { kind=cases, run="pytest tests/v.py", scope="src/f0.py" }
-claim c_v for r_v { modality=cases, subject=s_v, outcome=green, rev="v1" }
-"#;
-    let prog = praxis_kernel::parser::parse_program(px).unwrap();
-    let hist = resolve_history(&prog).unwrap();
-    for _ in 0..150 {
-        let n_files = 1 + rng.usize(12);
-        let mut repo_files = BTreeSet::new();
-        let mut churn = BTreeMap::new();
-        let mut covered = BTreeSet::new();
-        for f in 0..n_files {
-            let p = format!("src/f{f}.py");
-            repo_files.insert(p.clone());
-            churn.insert(p.clone(), rng.usize(30));
-            if rng.bool(1, 2) {
-                covered.insert(p);
-            }
-        }
-        let mut scopes = BTreeMap::new();
-        scopes.insert("s_v".to_string(), covered);
-        let v1 = vet_program_pure(&prog, &hist, &repo_files, &scopes, &churn, None);
-        let v2 = vet_program_pure(&prog, &hist, &repo_files, &scopes, &churn, None);
-        assert_eq!(v1, v2, "vet_program_pure must be deterministic");
-        // Exact partition invariant: covered + uncovered == total.
-        assert_eq!(v1.covered_source_files + v1.uncovered_files.len(), v1.total_source_files);
-        assert!(v1.scope_coverage_pct <= 100);
-        // Uncovered files sorted strictly descending by churn, ascending by path.
-        for w in v1.uncovered_files.windows(2) {
-            assert!(
-                w[0].churn > w[1].churn || (w[0].churn == w[1].churn && w[0].path < w[1].path),
-                "uncovered_files sort invariant violated: {:?} vs {:?}",
-                w[0],
-                w[1]
-            );
-        }
-    }
 }
-

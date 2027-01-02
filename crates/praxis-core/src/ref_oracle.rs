@@ -12,18 +12,18 @@
 //! Used by both `praxis-core --cross-check` (exit code 4 on any disagreement) and
 //! the 10,000-trial randomized differential property test suite.
 
-use praxis_kernel::anchor::{compute_anchored_scope_sha256, parse_anchor_spec};
+use praxis_kernel::anchor_core::{compute_anchored_scope_sha256, parse_anchor_spec};
 use praxis_kernel::eval::{eval_use, EvalStatus};
 use praxis_kernel::history::{sha256_hex, ResolvedHistory};
 use praxis_kernel::ir::{
-    ClaimVerdict, Determinacy, DeviceTarget, EventKind, Modality, Outcome, Program, StepBudget,
-    Subject, SubjectKind,
+    ClaimVerdict, ContractStatus, ContractTier, Determinacy, DeviceTarget, EventKind, Modality,
+    Outcome, Program, StepBudget, Subject, SubjectKind,
 };
 use praxis_kernel::obs::{compute_scope_sha256, ObservationRecord};
 use praxis_kernel::praxis::{
     canonical_verify_step_cost, HonestTier, PraxisReport, RelationStatus, VerifyOptions,
 };
-use praxis_kernel::vet::{detect_vacuous_run_command, scan_unicode_deception};
+use praxis_kernel::guards::{detect_vacuous_run_command, scan_unicode_deception};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Dedicated non-zero exit code for `praxis-core --cross-check` soundness disagreement.
@@ -506,8 +506,11 @@ pub fn cross_check(
     let mut direct_taint: BTreeSet<String> = BTreeSet::new();
 
     for c in &active_claims {
-        if prog.relation(&c.relation).is_none() {
+        let Some(target_rel) = prog.relation(&c.relation) else {
             violation_codes.insert("E_UNKNOWN_RELATION");
+            continue;
+        };
+        if target_rel.tier == ContractTier::Task && target_rel.status == ContractStatus::Retired {
             continue;
         }
         if let Some(sid) = &c.situation {
@@ -1097,6 +1100,17 @@ pub fn cross_check(
         if !tobe_latest_change.contains_key(rel.under.as_str()) {
             violation_codes.insert("E_UNKNOWN_TOBE");
         }
+        if rel.status == ContractStatus::Retired {
+            if rel.tier == ContractTier::Core {
+                violation_codes.insert("E_RETIRE_CORE_FORBIDDEN");
+                direct_taint.insert(rel.id.clone());
+                oracle_unverified_or_fail = true;
+                oracle_tiers.insert(rel.id.clone(), HonestTier::ConfirmedViolation);
+            } else {
+                oracle_tiers.insert(rel.id.clone(), HonestTier::BoundedOrAttention);
+            }
+            continue;
+        }
         let rel_claims: Vec<_> = active_claims
             .iter()
             .copied()
@@ -1232,6 +1246,11 @@ pub fn cross_check(
     if opts.require_slot.as_deref() == Some("without-holes") {
         let mut has_sorry_or_hole = false;
         for c in &active_claims {
+            if let Some(rel) = prog.relation(&c.relation) {
+                if rel.tier == ContractTier::Task && rel.status == ContractStatus::Retired {
+                    continue;
+                }
+            }
             if matches!(c.verdict, ClaimVerdict::Sorry | ClaimVerdict::Hole) {
                 has_sorry_or_hole = true;
                 direct_taint.insert(c.relation.clone());
@@ -1314,6 +1333,7 @@ pub fn cross_check(
         "E_RESOURCE_OOM_ABORT",
         "E_NONDETERMINISTIC_RUN",
         "E_STEP_LIMIT_EXCEEDED",
+        "E_RETIRE_CORE_FORBIDDEN",
     ] {
         let k_has = kernel_codes.contains(critical);
         let o_has = violation_codes.contains(critical);

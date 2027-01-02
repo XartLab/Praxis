@@ -12,24 +12,25 @@
 //!       automatic minimal distinguishing scenario via `inquire`)
 //! - P6/M3: Bilingual EN+ZH jargon firewall
 
-use crate::anchor::{compute_anchored_scope_sha256, parse_anchor_spec, AnchorError};
+use crate::anchor_core::{compute_anchored_scope_sha256, parse_anchor_spec, AnchorError};
 use crate::eval::{eval_use, EvalStatus, UseEval};
-use crate::gate::{admit_program, downstream_dependents, GateReport};
+use crate::gate::{admit_program, GateReport};
 use crate::history::{sha256_hex, ResolvedHistory};
 use crate::inquire::{inquire_adaptive, PlanNode, Strategy};
 use crate::ir::{
-    escape_str, BrokeEvent, Claim, ClaimVerdict, Determinacy, DeviceTarget, Modality, Outcome,
-    Program, Relation, StepBudget, Subject, SubjectKind,
+    BrokeEvent, Claim, ClaimVerdict, ContractStatus, ContractTier, Determinacy, DeviceTarget,
+    Modality, Outcome, Program, Relation, StepBudget, Subject, SubjectKind,
 };
 use crate::obs::{
-    compute_kill_ratio_pct, compute_scope_sha256, MutationWitnessMeta, ObservationRecord,
+    compute_kill_ratio_pct, compute_scope_sha256, EpochCheckpointMeta, MutationWitnessMeta,
+    ObservationRecord,
 };
 use crate::pin::ArtifactMap;
 use crate::trust::{
     AdmissionKind, AssumptionGroup, EvidenceCalibration, NumberedAssumption, TrustedAdmission,
     VerdictAxioms,
 };
-use crate::vet::{detect_vacuous_run_command, scan_unicode_deception};
+use crate::guards::{detect_vacuous_run_command, scan_unicode_deception};
 use crate::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +47,8 @@ pub struct VerifyOptions {
     pub scope_errors: BTreeMap<String, String>,
     /// Optional cryptographically verified observation log records.
     pub obs_log: Option<Vec<ObservationRecord>>,
+    /// Optional epoch checkpoint headers present in compacted observation shards/logs.
+    pub compacted_epochs: Vec<EpochCheckpointMeta>,
     /// If true, every subject-bound supporting claim MUST match a fresh `.obs.jsonl` record.
     pub require_obs_log: bool,
     /// If true, every executable subject's `outcome=green` claim MUST bind a valid `seen_red` witness.
@@ -171,6 +174,8 @@ pub enum RelationStatus {
         claim_ids: Vec<String>,
         ever_broke: bool,
     },
+    /// Converged stage `tier=task` contract archived as `status=retired` (excluded from active blocking).
+    Retired,
     /// No valid supporting evidence yet.
     Unheld,
 }
@@ -196,6 +201,7 @@ impl RelationStatus {
             Self::Held {
                 ever_broke: false, ..
             } => 9,
+            Self::Retired => 10,
         }
     }
 }
@@ -264,7 +270,7 @@ impl PraxisReport {
 
     pub fn to_verdict_axioms(&self) -> VerdictAxioms {
         VerdictAxioms {
-            kernel_version: "0.5.0",
+            kernel_version: "0.6.0",
             kernel_build_id: PRAXIS_KERNEL_BUILD_ID,
             kernel_checked: self.kernel_checked,
             clean: self.clean,
@@ -1515,6 +1521,34 @@ pub fn verify_praxis_pure(
     let mut log_verified_claim_ids: BTreeSet<String> = BTreeSet::new();
     let mut taint_sources: BTreeMap<String, String> = BTreeMap::new();
 
+    for ec in &opts.compacted_epochs {
+        numbered_assumptions.push(NumberedAssumption {
+            id: ac.next_id(AssumptionGroup::ArtifactOrCommand),
+            group: AssumptionGroup::ArtifactOrCommand,
+            category: "COMPACTED_OBS_EPOCH",
+            entity: if ec.subject_id.is_empty() {
+                "obs_log".to_string()
+            } else {
+                ec.subject_id.clone()
+            },
+            summary: format!(
+                "observation history compacted {} earlier record(s) (seq {}..={}) anchored to archive digest {}..",
+                ec.archived_count,
+                ec.archived_seq_start,
+                ec.archived_seq_end,
+                &ec.archive_sha256[..ec.archive_sha256.len().min(12)]
+            ),
+            evidence_basis: format!(
+                "SHA-256 epoch checkpoint head {}..",
+                &ec.archived_head_hash[..ec.archived_head_hash.len().min(12)]
+            ),
+            calibration: EvidenceCalibration::MachineChecked,
+            affected_relations: Vec::new(),
+            breakable_by: "archived pre-compaction log file deleted or unexamined during forensic audit".to_string(),
+            agent_exploitable: false,
+        });
+    }
+
     // Validate every active claim against P1/P2/P3/P6 + cryptographic log-binding rules.
     for c in &active_claims {
         if let Some(detail) = &c.detail {
@@ -1527,13 +1561,16 @@ pub fn verify_praxis_pure(
             );
         }
 
-        if prog.relation(&c.relation).is_none() {
+        let Some(target_rel) = prog.relation(&c.relation) else {
             hard_violations.push(HardViolation {
                 code: "E_UNKNOWN_RELATION",
                 line: c.line,
                 entity: c.id.clone(),
                 message: format!("claim '{}' references unknown relation '{}'", c.id, c.relation),
             });
+            continue;
+        };
+        if target_rel.tier == ContractTier::Task && target_rel.status == ContractStatus::Retired {
             continue;
         }
         if let Some(sit_id) = &c.situation {
@@ -2947,6 +2984,47 @@ pub fn verify_praxis_pure(
             });
         }
 
+        if rel.status == ContractStatus::Retired {
+            if rel.tier == ContractTier::Core {
+                hard_violations.push(HardViolation {
+                    code: "E_RETIRE_CORE_FORBIDDEN",
+                    line: rel.line,
+                    entity: rel.id.clone(),
+                    message: format!(
+                        "relation '{}' has tier=core and cannot be retired (only tier=task relations may set status=retired)",
+                        rel.id
+                    ),
+                });
+                taint_sources
+                    .entry(rel.id.clone())
+                    .or_insert_with(|| "RETIRE_CORE_FORBIDDEN".to_string());
+                relation_evals.push(RelationEval {
+                    relation: rel.clone(),
+                    status: RelationStatus::Violated {
+                        claim_ids: vec!["E_RETIRE_CORE_FORBIDDEN".to_string()],
+                    },
+                    honest_tier: HonestTier::ConfirmedViolation,
+                    log_verified: false,
+                    active_claims: Vec::new(),
+                    broke_history: Vec::new(),
+                    verifier_proposed: rel.source.is_none(),
+                    bound_use_eval: None,
+                });
+            } else {
+                relation_evals.push(RelationEval {
+                    relation: rel.clone(),
+                    status: RelationStatus::Retired,
+                    honest_tier: HonestTier::BoundedOrAttention,
+                    log_verified: false,
+                    active_claims: Vec::new(),
+                    broke_history: Vec::new(),
+                    verifier_proposed: rel.source.is_none(),
+                    bound_use_eval: None,
+                });
+            }
+            continue;
+        }
+
         let verifier_proposed = rel.source.is_none();
         if verifier_proposed {
             axioms.push(AxiomEntry {
@@ -3206,6 +3284,11 @@ pub fn verify_praxis_pure(
     if opts.require_slot.as_deref() == Some("without-holes") {
         let mut sorry_claims: Vec<&Claim> = Vec::new();
         for c in &active_claims {
+            if let Some(rel) = prog.relation(&c.relation) {
+                if rel.tier == ContractTier::Task && rel.status == ContractStatus::Retired {
+                    continue;
+                }
+            }
             if matches!(c.verdict, ClaimVerdict::Sorry | ClaimVerdict::Hole) {
                 sorry_claims.push(*c);
                 taint_sources
@@ -3343,7 +3426,9 @@ fn classify_honest_tier(
         | RelationStatus::SorryOrHole { .. }
         | RelationStatus::VagueUndecided { .. }
         | RelationStatus::Unheld => HonestTier::UnverifiedOrBlocked,
-        RelationStatus::NeedsReread { .. } => HonestTier::BoundedOrAttention,
+        RelationStatus::NeedsReread { .. } | RelationStatus::Retired => {
+            HonestTier::BoundedOrAttention
+        }
         RelationStatus::Held {
             strongest_modality,
             ever_broke,
@@ -3388,303 +3473,3 @@ fn make_held(fresh: &[&Claim], ever_broke: bool) -> RelationStatus {
     }
 }
 
-/// One relation entry in a pre-edit file contract report (`praxis contract --file <path>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContractRelation {
-    pub relation_id: String,
-    pub under_tobe: String,
-    pub claim_text: String,
-    pub status_tag: String,
-    pub honest_tier: String,
-    pub subject_ids: Vec<String>,
-    pub downstream_relations: Vec<String>,
-    pub rejected_alternatives: Vec<String>,
-}
-
-/// Pre-edit contract report showing all subjects, anchors, forbids, relations, blast radius, and commands covering a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContractReport {
-    pub target_file: String,
-    pub matched_subjects: Vec<String>,
-    pub bound_anchors: Vec<(String, String)>,
-    pub forbid_rules: Vec<(String, String)>,
-    pub relations: Vec<ContractRelation>,
-    pub run_commands: Vec<(String, String)>,
-}
-
-fn normalize_contract_path(p: &str) -> String {
-    let mut s = p.trim().replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
-    }
-    s
-}
-
-/// Pure zero-I/O pre-edit contract query (`praxis contract <file.px> --file <path>`).
-///
-/// Matches `target_file` against each subject's expanded `scope` file list (`subject_files`),
-/// declared `artifact`, literal `scope` entries, or `anchors` file paths, plus matching
-/// architectural `forbids` rules, then returns every governed relation, its rejected
-/// alternatives, its transitive downstream `depends` blast radius, and exact observation commands.
-pub fn contract_for_file(
-    prog: &Program,
-    report: &PraxisReport,
-    target_file: &str,
-    subject_files: &BTreeMap<String, Vec<String>>,
-) -> ContractReport {
-    let norm_target = normalize_contract_path(target_file);
-    let mut matched_subjects = Vec::new();
-    let mut matched_set = BTreeSet::new();
-    let mut bound_anchors = Vec::new();
-    let mut run_commands = Vec::new();
-
-    for s in &prog.subjects {
-        let mut hit = false;
-        let mut s_anchors = Vec::new();
-        for a in &s.anchors {
-            if let Ok(spec) = crate::anchor::parse_anchor_spec(a) {
-                if normalize_contract_path(&spec.rel_path) == norm_target {
-                    hit = true;
-                    s_anchors.push((s.id.clone(), a.clone()));
-                }
-            }
-        }
-        if !hit {
-            if let Some(files) = subject_files.get(&s.id) {
-                if files
-                    .iter()
-                    .any(|f| normalize_contract_path(f) == norm_target)
-                {
-                    hit = true;
-                }
-            }
-        }
-        if !hit {
-            if let Some(art) = &s.artifact {
-                if normalize_contract_path(art) == norm_target {
-                    hit = true;
-                }
-            }
-        }
-        if !hit {
-            if s.scope
-                .iter()
-                .any(|pat| normalize_contract_path(pat) == norm_target)
-            {
-                hit = true;
-            }
-        }
-        if hit && matched_set.insert(s.id.clone()) {
-            matched_subjects.push(s.id.clone());
-            bound_anchors.extend(s_anchors);
-            if let Some(cmd) = &s.run {
-                run_commands.push((s.id.clone(), cmd.clone()));
-            }
-        }
-    }
-
-    let mut forbid_rules = Vec::new();
-    for fr in &prog.forbids {
-        if fr
-            .from
-            .iter()
-            .any(|pat| crate::vet::path_matches_rule_pattern(&norm_target, pat))
-        {
-            forbid_rules.push((
-                fr.id.clone(),
-                format!(
-                    "{} -/> {} ({})",
-                    fr.from.join(", "),
-                    fr.to.join(", "),
-                    fr.reason
-                ),
-            ));
-        }
-    }
-
-    let mut relations = Vec::new();
-    for re in &report.relations {
-        let mut rel_subjects = Vec::new();
-        for c in &re.active_claims {
-            if let Some(sid) = &c.subject {
-                if matched_set.contains(sid) && !rel_subjects.contains(sid) {
-                    rel_subjects.push(sid.clone());
-                }
-            }
-        }
-        if !rel_subjects.is_empty() {
-            let downstream = downstream_dependents(prog, &re.relation.id);
-            let status_tag = match &re.status {
-                RelationStatus::Held { .. } => "HELD",
-                RelationStatus::Broken { .. } => "BROKEN",
-                RelationStatus::Violated { .. } => "VIOLATED",
-                RelationStatus::Conflict { .. } => "CONFLICT",
-                RelationStatus::Blocked { .. } => "BLOCKED",
-                RelationStatus::VagueUndecided { .. } => "VAGUE_UNDECIDED",
-                RelationStatus::NeedsReread { .. } => "NEEDS_REREAD",
-                RelationStatus::SorryOrHole { .. } => "SORRY_OR_HOLE",
-                RelationStatus::Unheld => "UNHELD",
-            };
-            relations.push(ContractRelation {
-                relation_id: re.relation.id.clone(),
-                under_tobe: re.relation.under.clone(),
-                claim_text: re.relation.statement.clone(),
-                status_tag: status_tag.to_string(),
-                honest_tier: re.honest_tier.as_str().to_string(),
-                subject_ids: rel_subjects,
-                downstream_relations: downstream,
-                rejected_alternatives: re.relation.rejected_alternatives.clone(),
-            });
-        }
-    }
-
-    ContractReport {
-        target_file: norm_target,
-        matched_subjects,
-        bound_anchors,
-        forbid_rules,
-        relations,
-        run_commands,
-    }
-}
-
-pub fn contract_to_text(rep: &ContractReport) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!("CONTRACT FOR FILE: {}", rep.target_file));
-    if rep.matched_subjects.is_empty() && rep.forbid_rules.is_empty() {
-        lines.push("  (no declared subject or forbid rule covers this file)".to_string());
-        return lines.join("\n");
-    }
-    if !rep.matched_subjects.is_empty() {
-        lines.push(format!(
-            "  Matched subjects ({}): {}",
-            rep.matched_subjects.len(),
-            rep.matched_subjects.join(", ")
-        ));
-    }
-    if !rep.bound_anchors.is_empty() {
-        lines.push(format!("  Bound anchors ({}):", rep.bound_anchors.len()));
-        for (sid, a) in &rep.bound_anchors {
-            lines.push(format!("    - {sid}: {a}"));
-        }
-    }
-    if !rep.forbid_rules.is_empty() {
-        lines.push(format!(
-            "  Architecture forbids ({}):",
-            rep.forbid_rules.len()
-        ));
-        for (fid, desc) in &rep.forbid_rules {
-            lines.push(format!("    - {fid}: {desc}"));
-        }
-    }
-    lines.push(format!("  Governed relations ({}):", rep.relations.len()));
-    for r in &rep.relations {
-        let down = if r.downstream_relations.is_empty() {
-            String::new()
-        } else {
-            format!(" | downstream: {}", r.downstream_relations.join(", "))
-        };
-        lines.push(format!(
-            "    - {} [{} | {}] (under {}, subjects: {}){}: {}",
-            r.relation_id,
-            r.status_tag,
-            r.honest_tier,
-            r.under_tobe,
-            r.subject_ids.join(","),
-            down,
-            r.claim_text
-        ));
-        for rej in &r.rejected_alternatives {
-            lines.push(format!("      REJECTED ALTERNATIVE (do not regress): {rej}"));
-        }
-    }
-    if !rep.run_commands.is_empty() {
-        lines.push("  Re-observe commands after editing:".to_string());
-        for (sid, cmd) in &rep.run_commands {
-            lines.push(format!("    - {sid}: {cmd}"));
-        }
-    }
-    lines.join("\n")
-}
-
-pub fn contract_to_json(rep: &ContractReport) -> String {
-    let subjects_j: Vec<String> = rep
-        .matched_subjects
-        .iter()
-        .map(|s| format!("\"{}\"", escape_str(s)))
-        .collect();
-    let anchors_j: Vec<String> = rep
-        .bound_anchors
-        .iter()
-        .map(|(sid, a)| {
-            format!(
-                "{{\"subject\":\"{}\",\"anchor\":\"{}\"}}",
-                escape_str(sid),
-                escape_str(a)
-            )
-        })
-        .collect();
-    let forbids_j: Vec<String> = rep
-        .forbid_rules
-        .iter()
-        .map(|(fid, desc)| {
-            format!(
-                "{{\"id\":\"{}\",\"rule\":\"{}\"}}",
-                escape_str(fid),
-                escape_str(desc)
-            )
-        })
-        .collect();
-    let rels_j: Vec<String> = rep
-        .relations
-        .iter()
-        .map(|r| {
-            let sids: Vec<String> = r
-                .subject_ids
-                .iter()
-                .map(|s| format!("\"{}\"", escape_str(s)))
-                .collect();
-            let down: Vec<String> = r
-                .downstream_relations
-                .iter()
-                .map(|s| format!("\"{}\"", escape_str(s)))
-                .collect();
-            let rej: Vec<String> = r
-                .rejected_alternatives
-                .iter()
-                .map(|s| format!("\"{}\"", escape_str(s)))
-                .collect();
-            format!(
-                "{{\"relation_id\":\"{}\",\"under_tobe\":\"{}\",\"claim_text\":\"{}\",\"status\":\"{}\",\"honest_tier\":\"{}\",\"subjects\":[{}],\"downstream_relations\":[{}],\"rejected_alternatives\":[{}]}}",
-                escape_str(&r.relation_id),
-                escape_str(&r.under_tobe),
-                escape_str(&r.claim_text),
-                escape_str(&r.status_tag),
-                escape_str(&r.honest_tier),
-                sids.join(","),
-                down.join(","),
-                rej.join(",")
-            )
-        })
-        .collect();
-    let cmds_j: Vec<String> = rep
-        .run_commands
-        .iter()
-        .map(|(sid, cmd)| {
-            format!(
-                "{{\"subject\":\"{}\",\"run\":\"{}\"}}",
-                escape_str(sid),
-                escape_str(cmd)
-            )
-        })
-        .collect();
-    format!(
-        "{{\"target_file\":\"{}\",\"matched_subjects\":[{}],\"bound_anchors\":[{}],\"forbid_rules\":[{}],\"relations\":[{}],\"run_commands\":[{}]}}",
-        escape_str(&rep.target_file),
-        subjects_j.join(","),
-        anchors_j.join(","),
-        forbids_j.join(","),
-        rels_j.join(","),
-        cmds_j.join(",")
-    )
-}

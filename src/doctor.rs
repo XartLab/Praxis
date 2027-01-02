@@ -11,7 +11,7 @@ use crate::runner::read_and_verify_log;
 use crate::skill::verify_installed_skills;
 use praxis_kernel::ir::escape_str;
 use praxis_kernel::praxis::{verify_praxis_pure, VerifyOptions};
-use praxis_kernel::vet::{is_vettable_source_path, vet_program_pure};
+use praxis_tools::vet::{is_vettable_source_path, vet_program_pure};
 use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -120,7 +120,7 @@ impl DoctorReport {
             })
             .collect();
         format!(
-            "{{\"kernel_version\":\"0.5.0\",\"kernel_build_id\":\"{}\",\"ok\":{},\"checks\":[{}]}}",
+            "{{\"kernel_version\":\"0.6.0\",\"kernel_build_id\":\"{}\",\"ok\":{},\"checks\":[{}]}}",
             PRAXIS_KERNEL_BUILD_ID,
             !self.has_failures(),
             items.join(",")
@@ -211,7 +211,7 @@ fn check_praxis_core_sibling() -> DoctorCheck {
             label: "Toolchain",
             status: CheckStatus::Warn,
             detail: format!(
-                "praxis 0.5.0 ready ({}..), sibling praxis-core not found on PATH",
+                "praxis 0.6.0 ready ({}..), sibling praxis-core not found on PATH",
                 &PRAXIS_KERNEL_BUILD_ID[..12]
             ),
             fix: Some("build both binaries (`cargo build --workspace --offline --bins`)".to_string()),

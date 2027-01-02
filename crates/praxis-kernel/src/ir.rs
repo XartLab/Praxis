@@ -372,6 +372,56 @@ impl Determinacy {
     }
 }
 
+/// Architectural weight tier of a relation (`core` domain invariant vs. `task` stage contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ContractTier {
+    #[default]
+    Core,
+    Task,
+}
+
+impl ContractTier {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "core" => Some(Self::Core),
+            "task" => Some(Self::Task),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Task => "task",
+        }
+    }
+}
+
+/// Lifecycle status of a relation (`active` or `retired`; only `tier = task` may be retired).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ContractStatus {
+    #[default]
+    Active,
+    Retired,
+}
+
+impl ContractStatus {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "active" => Some(Self::Active),
+            "retired" => Some(Self::Retired),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Retired => "retired",
+        }
+    }
+}
+
 /// P1: Uncancellable practical relation anchored to a `tobe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relation {
@@ -384,6 +434,8 @@ pub struct Relation {
     pub use_name: Option<String>,
     pub depends: Vec<String>,
     pub determinacy: Determinacy,
+    pub tier: ContractTier,
+    pub status: ContractStatus,
     pub rejected_alternatives: Vec<String>,
     pub line: usize,
 }

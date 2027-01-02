@@ -10,9 +10,9 @@
 //! - `verify_sync_pin_invariance` verifies `compute_spec_pins_pure(&old) == compute_spec_pins_pure(&new)`,
 //!   aborting with `E_SYNC_CLAIMS_PIN_DRIFT` on any 1-bit drift.
 
-use crate::ir::{escape_str, ClaimVerdict, Modality, Outcome, Program};
-use crate::parser::parse_program;
-use crate::pin::compute_spec_pins_pure;
+use praxis_kernel::ir::{escape_str, ClaimVerdict, Modality, Outcome, Program};
+use praxis_kernel::parser::parse_program;
+use praxis_kernel::pin::compute_spec_pins_pure;
 
 /// Summary of one claim block patched by `--sync-claims`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,8 +213,8 @@ fn upsert_claim_field(body: &str, key: &str, new_val: &str) -> String {
             continue;
         }
 
-        // Check word boundary for `key`.
-        if i + key.len() <= n && &body[i..i + key.len()] == key {
+        // Check word boundary for `key` (byte comparison avoids UTF-8 char-boundary panic on multi-byte text).
+        if i + key.len() <= n && &bytes[i..i + key.len()] == key.as_bytes() {
             let prev_ok = i == 0
                 || bytes[i - 1].is_ascii_whitespace()
                 || matches!(bytes[i - 1], b',' | b';' | b'{');

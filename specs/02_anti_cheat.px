@@ -4,157 +4,130 @@ tobe g_anti_cheat "干活方无法靠空检查、坏环境、局部充普遍、�
 
 relation r_anti_false_green "空检查、空情形族、不可读结果或含留白的外部证明不能冒充已保住" {
     under=g_anti_cheat,
+    tier=core,
     cancel="干活方写一条空命令或留白证明就能骗过核验亮绿灯",
     source="docs/THEORY.md §5.2 变异类(i)"
 }
 
 relation r_anti_false_red "坏环境报错或缺少同版本正常基线的失败不能冒充成功拦截" {
     under=g_anti_cheat,
+    tier=core,
     cancel="环境崩掉或命令不存在时的报错会被当成门禁生效",
     source="docs/THEORY.md §5.2 变异类(ii)"
 }
 
 relation r_modality_bound "局部样例不能越界冒充普遍成立或逻辑必然成立" {
     under=g_anti_cheat,
+    tier=core,
     cancel="只跑过一两个例子就被说成所有情况都稳了",
     source="docs/THEORY.md §5.2 变异类(iii)"
 }
 
 relation r_anti_circular "假定某候选结论算出的派生数据不能反过来证明该结论，冲突时必须如实亮出极小冲突核" {
     under=g_anti_cheat,
+    tier=core,
     cancel="循环论证会悄悄淘汰正确解释，或把矛盾证据吞成单一结论",
     source="docs/THEORY.md §5.2 变异类(iv) 与 P4"
 }
 
 relation r_taint_vague_diff "上游破损沿关系链精准隔离而不误伤独立分支，模糊边界在拍板前阻断并给出最小区分场景" {
     under=g_anti_cheat,
+    tier=core,
     cancel="上游已破的下游继续报绿、模糊要求被代理擅自猜死，或局部退化被说成完全等价",
     depends=[r_anti_circular, r_modality_bound],
-    source="PX 0.5 原位加固 M5/M6"
+    source="PX 0.5 原位加固"
 }
 
 relation r_seen_red_dual "每条可执行绿灯都必须配对故障注入下的真实失败见证，空壳永真命令无法过关" {
     under=g_anti_cheat,
+    tier=core,
     cancel="干活方写一条永远成功退出的空壳检验命令即可骗过实机观测",
     depends=[r_anti_false_green, r_anti_false_red],
-    source="PX 0.5 第二阶段加固 P2-3"
+    source="PX 0.5 第二阶段加固"
 }
 
 relation r_phase5_p0_zero_test_and_sync "零用例空跑返回成功时自动拦截，且全部核验规则与操作手册保持双向一致" {
     under=g_anti_cheat,
+    tier=core,
     cancel="筛选器拼错导致未跑任何用例却冒充通过，或手册与内核规则脱节误导排障",
     depends=[r_seen_red_dual, r_phase4_vet_and_compile_budget],
-    source="PX 0.5 第五阶段基础防线 #11/#12"
+    source="PX 0.5 第五阶段基础防线"
 }
 
-subject s_mut_i {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/praxis.rs", "tests/kernel_v05.rs"],
-    run="cargo test --offline --test kernel_v05 mutation_i_blocks_empty_check_vacuous_family_unreadable_and_lean_sorry",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"true\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_mut_ii {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/praxis.rs", "tests/kernel_v05.rs"],
-    run="cargo test --offline --test kernel_v05 mutation_ii_blocks_broken_env_false_red_without_same_version_seen_green",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=red, verdict=holds, rev=\"v1\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_mut_iii {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/praxis.rs", "tests/kernel_v05.rs"],
-    run="cargo test --offline --test kernel_v05 mutation_iii_blocks_modality_overclaim_and_allows_valid_family_general",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=necessary, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_mut_iv_and_oracle {
+# 纯测试层互斥主体（合并原 100% 重叠的 s_mut_i/ii/iii，且不与生产源码混绑以消除主体环）
+subject s_anti_cheat_kernel_suite {
     kind=property,
-    scope=["crates/praxis-kernel/src/history.rs", "crates/praxis-kernel/src/eval.rs", "crates/praxis-kernel/src/inquire.rs", "tests/kernel_v04.rs", "tests/kernel_v05.rs"],
-    run="cargo test --offline --test kernel_v04 property_oracle_mus_mcs_and_sensitivity_200_random_cases && cargo test --offline --test kernel_v05 mutation_iv_blocks_circular_derivation_supporting_relation",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'world w1 { a=1, b=1 }\nworld w2 { a=0, b=1 }\nuse u { ask=[a] }\nderive d1 b=1 assuming=[w1]\ntobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\", use=u }\nclaim c for r { modality=model, use=u, verdict=holds }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
+    scope=["tests/kernel_v04.rs", "tests/kernel_v05.rs", "tests/hardening_rattle_ssot.rs"],
+    run="cargo test --offline -p praxis --test kernel_v04 --test kernel_v05 --test hardening_rattle_ssot",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"true\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && \"${CARGO_TARGET_DIR:-target}/debug/praxis\" check \"$f\" >/dev/null 2>&1; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
-subject s_taint_vague_diff {
+subject s_anti_cheat_guards_suite {
     kind=cases,
-    scope=["crates/praxis-kernel/src/gate.rs", "crates/praxis-kernel/src/diff.rs", "crates/praxis-kernel/src/inquire.rs", "crates/praxis-kernel/src/praxis.rs", "tests/hardening_rattle_ssot.rs"],
-    run="cargo test --offline --test hardening_rattle_ssot m5_admitted_program_bfs_taint_isolation_and_cycle_rejection && cargo test --offline --test hardening_rattle_ssot m6_vague_relation_blocks_with_distinguishing_scenario_until_human_decide && cargo test --offline --test hardening_rattle_ssot m6_semantic_diff_distinguishes_equivalent_sampled_refinement_weakening_breaking_and_affected",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r1 \"a\" { under=g, depends=[r2], cancel=\"c\" }\nrelation r2 \"b\" { under=g, depends=[r1], cancel=\"c\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_seen_red_dual {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/praxis.rs", "src/runner.rs", "crates/praxis-core/src/main.rs", "tests/fuzz_and_phase2.rs"],
-    run="cargo test --offline --test fuzz_and_phase2 p2_3_symmetric_seen_red_anti_vacuous_gate",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis-core -- \"$f\" --require-seen-red; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_phase5_p0_zero_test_and_sync {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/obs.rs", "crates/praxis-kernel/src/praxis.rs", "crates/praxis-core/src/ref_oracle.rs", "src/runner.rs", "skills/praxis/references/errors.md", "AGENTS.md", "devloop.sh", "tests/phase5_p0_guards.rs"],
-    run="cargo test --offline --test phase5_p0_guards",
-    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); open(d+'/a.rs','w').write('fn f(){}\\n'); q=chr(34); px=f'tobe g {q}x{q}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\nsubject s {{ kind=cases, scope={q}a.rs{q}, run={q}echo Ran 0 tests in 0.000s{q} }}\\nclaim c for r {{ modality=cases, subject=s, outcome=green, rev={q}v1{q} }}\\n'; open(d+'/a.px','w').write(px); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; subprocess.run([b,'observe','a.px','--subject','s','--rev','v1'],cwd=d,check=True,stdout=subprocess.DEVNULL); rc=subprocess.run([b,'check','a.px','--require-obs-log'],cwd=d,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
+    scope=["tests/fuzz_and_phase2.rs", "tests/phase5_p0_guards.rs", "tests/scale_protocol.rs"],
+    run="cargo test --offline -p praxis --test fuzz_and_phase2 --test phase5_p0_guards --test scale_protocol",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && \"${CARGO_TARGET_DIR:-target}/debug/praxis-core\" \"$f\" --require-seen-red >/dev/null 2>&1; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 claim c_mut_i for r_anti_false_green {
     modality=cases,
-    subject=s_mut_i,
+    subject=s_anti_cheat_kernel_suite,
     outcome=green,
-    obs_hash="e5678f7b9321",
-    seen_red="5fe8b6b6b407",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="719791d5e568",
+    seen_red="075b4e94a6f7"
 }
 
 claim c_mut_ii for r_anti_false_red {
     modality=cases,
-    subject=s_mut_ii,
+    subject=s_anti_cheat_kernel_suite,
     outcome=green,
-    obs_hash="f70b1a192c2d",
-    seen_red="2d45a00ee6c2",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="719791d5e568",
+    seen_red="075b4e94a6f7"
 }
 
 claim c_mut_iii for r_modality_bound {
     modality=cases,
-    subject=s_mut_iii,
+    subject=s_anti_cheat_kernel_suite,
     outcome=green,
-    obs_hash="aef6e6248ecb",
-    seen_red="8d8331b9b664",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="719791d5e568",
+    seen_red="075b4e94a6f7"
 }
 
 claim c_mut_iv for r_anti_circular {
     modality=general,
-    subject=s_mut_iv_and_oracle,
+    subject=s_anti_cheat_kernel_suite,
     outcome=green,
-    obs_hash="fba01c125056",
-    seen_red="9659f916363e",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="719791d5e568",
+    seen_red="075b4e94a6f7"
 }
 
 claim c_taint_vague_diff for r_taint_vague_diff {
     modality=cases,
-    subject=s_taint_vague_diff,
+    subject=s_anti_cheat_kernel_suite,
     outcome=green,
-    obs_hash="dc3e79e30284",
-    seen_red="2bdc19542beb",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="719791d5e568",
+    seen_red="075b4e94a6f7"
 }
 
 claim c_seen_red_dual for r_seen_red_dual {
     modality=cases,
-    subject=s_seen_red_dual,
+    subject=s_anti_cheat_guards_suite,
     outcome=green,
-    obs_hash="03d47b9ba47b",
-    seen_red="5a3cbd29f954",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="dce3d1df76f7",
+    seen_red="9b4774b7535b"
 }
 
 claim c_phase5_p0_zero_test_and_sync for r_phase5_p0_zero_test_and_sync {
     modality=cases,
-    subject=s_phase5_p0_zero_test_and_sync,
+    subject=s_anti_cheat_guards_suite,
     outcome=green,
-    obs_hash="3fc4617a932d",
-    seen_red="33cd47bc8354",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="dce3d1df76f7",
+    seen_red="9b4774b7535b"
 }

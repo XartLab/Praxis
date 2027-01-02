@@ -4,11 +4,11 @@
 //! and localized mutation survivors (`observe --witness-mutate`) to valid SARIF 2.1.0 JSON
 //! suitable for GitHub Code Scanning and offline PR line annotations.
 
-use crate::history::sha256_hex;
-use crate::ir::escape_str;
-use crate::praxis::{PraxisReport, RelationStatus};
+use praxis_kernel::history::sha256_hex;
+use praxis_kernel::ir::escape_str;
+use praxis_kernel::praxis::{PraxisReport, RelationStatus};
 use crate::vet::VetReport;
-use crate::PRAXIS_KERNEL_BUILD_ID;
+use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::BTreeMap;
 
 pub const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
@@ -87,7 +87,7 @@ fn render_sarif_document(
     }
 
     format!(
-        "{{\"$schema\":\"{}\",\"version\":\"{}\",\"runs\":[{{\"tool\":{{\"driver\":{{\"name\":\"praxis\",\"version\":\"0.5.0\",\"informationUri\":\"https://github.com/XartLab/Praxis\",\"properties\":{{\"kernelBuildId\":\"{}\"}},\"rules\":[{}]}}}},\"results\":[{}]}}]}}",
+        "{{\"$schema\":\"{}\",\"version\":\"{}\",\"runs\":[{{\"tool\":{{\"driver\":{{\"name\":\"praxis\",\"version\":\"0.6.0\",\"informationUri\":\"https://github.com/XartLab/Praxis\",\"properties\":{{\"kernelBuildId\":\"{}\"}},\"rules\":[{}]}}}},\"results\":[{}]}}]}}",
         SARIF_SCHEMA_URI,
         SARIF_VERSION,
         PRAXIS_KERNEL_BUILD_ID,

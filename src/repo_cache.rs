@@ -11,10 +11,10 @@
 //! - Strict security invariant: `praxis-kernel` and `praxis-core` NEVER read `.praxis/repo_index.v1.tsv`,
 //!   and `--no-cache` produces byte-identical results to warm cached runs.
 
-use praxis_kernel::anchor::extract_candidate_anchors_for_file;
+use praxis_tools::anchor::extract_candidate_anchors_for_file;
 use praxis_kernel::history::{sha256_hex, sha256_normalized_text_or_raw};
-use praxis_kernel::onboard::{extract_local_imports_hint, OnboardFileInput};
-use praxis_kernel::vet::{extract_file_import_edges_pure, is_vettable_source_path, ImportEdge};
+use praxis_tools::onboard::{extract_local_imports_hint, OnboardFileInput};
+use praxis_tools::vet::{extract_file_import_edges_pure, is_vettable_source_path, ImportEdge};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,11 +78,17 @@ impl RepoIndexScan {
     pub fn to_onboard_inputs(&self) -> Vec<OnboardFileInput> {
         self.files
             .values()
-            .map(|m| OnboardFileInput {
-                path: m.rel_path.clone(),
-                line_count: m.line_count,
-                local_imports: m.local_imports.clone(),
-                suggested_anchors: m.candidate_anchors.clone(),
+            .map(|m| {
+                let mut merged: BTreeSet<String> = m.local_imports.iter().cloned().collect();
+                for edge in &m.vet_imports {
+                    merged.insert(edge.target.clone());
+                }
+                OnboardFileInput {
+                    path: m.rel_path.clone(),
+                    line_count: m.line_count,
+                    local_imports: merged.into_iter().collect(),
+                    suggested_anchors: m.candidate_anchors.clone(),
+                }
             })
             .collect()
     }

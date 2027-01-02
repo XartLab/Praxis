@@ -1,6 +1,6 @@
 //! Module 8 (`runner`): Thin Declarative Observation, Automated Mutation Witnessing & Replay Bridge.
 //!
-//! Uses `praxis_kernel::obs` for cryptographic SHA-256 hash chaining, `praxis_kernel::mutate`
+//! Uses `praxis_kernel::obs` for cryptographic SHA-256 hash chaining, `praxis_tools::mutate`
 //! for pure deterministic 5-operator mutant generation, and performs AnTT-style:
 //! - `write_temp -> read_back(parse_and_verify_obs_jsonl) -> atomic rename` on every log mutation
 //! - Share-nothing isolated per-worker worktree copies + `BTreeMap` deterministic reduction (`--jobs N`)
@@ -9,13 +9,17 @@
 
 pub use praxis_kernel::obs::{
     compute_kill_ratio_pct, compute_record_hash, compute_scope_sha256, detect_oom_in_output,
-    detect_zero_tests_output, parse_and_verify_obs_jsonl, parse_record_json, record_to_json,
+    detect_zero_tests_output, epoch_checkpoint_to_json, parse_and_verify_obs_jsonl,
+    parse_and_verify_obs_jsonl_with_meta, parse_and_verify_obs_shard_jsonl,
+    parse_and_verify_obs_shards, parse_record_json, record_to_json, EpochCheckpointMeta,
     HardwareMetrics, MutationWitnessMeta, ObsChainError, ObservationRecord, GENESIS_HASH,
 };
 
 use crate::anchor::compute_anchored_scope_sha256;
 use crate::history::sha256_hex;
-use crate::ir::{escape_str, DeviceTarget, Outcome, Program, Subject, SubjectKind};
+use crate::ir::{
+    escape_str, ContractStatus, ContractTier, DeviceTarget, Outcome, Program, Subject, SubjectKind,
+};
 use crate::mutate::{
     generate_mutants_pure, parse_unified_diff_changed_lines, AridStats, MutOperator,
     MutantCandidate, MutantOutcome, MutateConfig,
@@ -855,10 +859,84 @@ fn stderr_looks_like_compile_error(stderr: &str, stdout: &str) -> bool {
         || combined.contains("ParseError:")
 }
 
-/// Write an `.obs.jsonl` file via `write_temp -> read_back(parse_and_verify_obs_jsonl) -> atomic rename`.
-fn write_obs_log_atomic(
+/// Default per-subject sharded observation log directory for a `.px` spec (`.praxis/obs` or `.praxis/slots/<slot>/obs`).
+pub fn default_sharded_obs_dir(px_path: &Path, slot: Option<&str>) -> PathBuf {
+    let base_dir = px_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match slot {
+        Some(s) => base_dir.join(".praxis").join("slots").join(s).join("obs"),
+        None => base_dir.join(".praxis").join("obs"),
+    }
+}
+
+fn is_sharded_target(path: &Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    if !path.exists() {
+        return path.extension().and_then(|s| s.to_str()) != Some("jsonl");
+    }
+    false
+}
+
+fn shard_file_path(dir: &Path, subject_id: &str) -> PathBuf {
+    dir.join(format!("{subject_id}.jsonl"))
+}
+
+fn resolve_append_target<'a>(
     log_path: &Path,
+    subject_id: &'a str,
+) -> (PathBuf, Option<&'a str>) {
+    if is_sharded_target(log_path) {
+        (shard_file_path(log_path, subject_id), Some(subject_id))
+    } else {
+        (log_path.to_path_buf(), None)
+    }
+}
+
+fn read_single_file_for_append(
+    file_path: &Path,
+    expected_shard_subject: Option<&str>,
+) -> Result<(Option<EpochCheckpointMeta>, Vec<ObservationRecord>), RunnerError> {
+    if !file_path.exists() {
+        return Ok((None, Vec::new()));
+    }
+    let content = fs::read_to_string(file_path).map_err(|e| {
+        RunnerError::Error(format!("cannot read log '{}': {e}", file_path.display()))
+    })?;
+    let (recs, epoch) = match expected_shard_subject {
+        Some(sid) => parse_and_verify_obs_shard_jsonl(sid, &content),
+        None => parse_and_verify_obs_jsonl_with_meta(&content),
+    }
+    .map_err(|e| RunnerError::Tamper(e.to_string()))?;
+    Ok((epoch, recs))
+}
+
+fn next_seq_and_prev_hash(
+    epoch: Option<&EpochCheckpointMeta>,
     records: &[ObservationRecord],
+) -> (usize, String) {
+    if let Some(last) = records.last() {
+        (last.seq.saturating_add(1), last.record_hash.clone())
+    } else if let Some(ec) = epoch {
+        (
+            ec.archived_seq_end.saturating_add(1),
+            ec.archived_head_hash.clone(),
+        )
+    } else {
+        (0, GENESIS_HASH.to_string())
+    }
+}
+
+/// Write an `.obs.jsonl` or per-subject shard file via `write_temp -> read_back -> atomic rename`,
+/// preserving an optional leading `EpochCheckpointMeta` header.
+fn write_obs_log_atomic_with_epoch(
+    log_path: &Path,
+    epoch: Option<&EpochCheckpointMeta>,
+    records: &[ObservationRecord],
+    expected_shard_subject: Option<&str>,
 ) -> Result<(), RunnerError> {
     if let Some(parent) = log_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -871,6 +949,10 @@ fn write_obs_log_atomic(
         }
     }
     let mut buf = String::new();
+    if let Some(ec) = epoch {
+        buf.push_str(&epoch_checkpoint_to_json(ec));
+        buf.push('\n');
+    }
     for r in records {
         buf.push_str(&record_to_json(r));
         buf.push('\n');
@@ -883,11 +965,15 @@ fn write_obs_log_atomic(
         let _ = fs::remove_file(&tmp);
         RunnerError::Error(format!("read_back failed for '{}': {e}", tmp.display()))
     })?;
-    let verified = parse_and_verify_obs_jsonl(&back).map_err(|e| {
+    let (verified_recs, verified_epoch) = match expected_shard_subject {
+        Some(sid) => parse_and_verify_obs_shard_jsonl(sid, &back),
+        None => parse_and_verify_obs_jsonl_with_meta(&back),
+    }
+    .map_err(|e| {
         let _ = fs::remove_file(&tmp);
         RunnerError::Error(format!("read_back chain verification failed: {e}"))
     })?;
-    if verified != records {
+    if verified_recs != records || verified_epoch.as_ref() != epoch {
         let _ = fs::remove_file(&tmp);
         return Err(RunnerError::Error(format!(
             "read_back integrity mismatch for '{}'",
@@ -1092,16 +1178,9 @@ pub fn observe_subject_with_options(
         }
     }
 
-    let mut existing = if log_path.exists() {
-        read_and_verify_log(log_path)?
-    } else {
-        Vec::new()
-    };
-    let seq = existing.len();
-    let prev_hash = existing
-        .last()
-        .map(|r| r.record_hash.clone())
-        .unwrap_or_else(|| GENESIS_HASH.to_string());
+    let (target_log_file, shard_sid) = resolve_append_target(log_path, &subj.id);
+    let (existing_epoch, mut existing) = read_single_file_for_append(&target_log_file, shard_sid)?;
+    let (seq, prev_hash) = next_seq_and_prev_hash(existing_epoch.as_ref(), &existing);
 
     let mut artifact_sha256 = String::new();
     let mut artifact_unreadable_reason: Option<String> = None;
@@ -1353,7 +1432,7 @@ pub fn observe_subject_with_options(
     rec.record_hash = compute_record_hash(&rec);
 
     existing.push(rec.clone());
-    write_obs_log_atomic(log_path, &existing)?;
+    write_obs_log_atomic_with_epoch(&target_log_file, existing_epoch.as_ref(), &existing, shard_sid)?;
 
     Ok(rec)
 }
@@ -1519,16 +1598,9 @@ pub fn observe_subject_witness_fail_with_options(
             ))
         })?;
 
-    let mut existing = if log_path.exists() {
-        read_and_verify_log(log_path)?
-    } else {
-        Vec::new()
-    };
-    let seq = existing.len();
-    let prev_hash = existing
-        .last()
-        .map(|r| r.record_hash.clone())
-        .unwrap_or_else(|| GENESIS_HASH.to_string());
+    let (target_log_file, shard_sid) = resolve_append_target(log_path, &subj.id);
+    let (existing_epoch, mut existing) = read_single_file_for_append(&target_log_file, shard_sid)?;
+    let (seq, prev_hash) = next_seq_and_prev_hash(existing_epoch.as_ref(), &existing);
 
     let artifact_sha256 = match &subj.artifact {
         Some(art) => {
@@ -1613,7 +1685,7 @@ pub fn observe_subject_witness_fail_with_options(
     rec.record_hash = compute_record_hash(&rec);
 
     existing.push(rec.clone());
-    write_obs_log_atomic(log_path, &existing)?;
+    write_obs_log_atomic_with_epoch(&target_log_file, existing_epoch.as_ref(), &existing, shard_sid)?;
 
     Ok(rec)
 }
@@ -1826,7 +1898,7 @@ fn evaluate_single_mutant_in_dir(
 
 /// Automated clean-compiling source-mutation witnessing (`praxis observe --witness-mutate`).
 ///
-/// Mutates declared `subject.scope` files using `praxis_kernel::mutate::generate_mutants_pure`,
+/// Mutates declared `subject.scope` files using `praxis_tools::mutate::generate_mutants_pure`,
 /// evaluates candidates in isolated per-worker worktrees (`--jobs N`, share-nothing via
 /// `std::thread::scope`) or `--in-place-restore` (`jobs = 1` with RAII `Drop`), reduces
 /// deterministically via `BTreeMap<usize, MutantEvalEntry>` (guaranteeing byte-identical witness
@@ -2116,16 +2188,9 @@ pub fn observe_subject_witness_mutate(
         )));
     };
 
-    let mut existing = if log_path.exists() {
-        read_and_verify_log(log_path)?
-    } else {
-        Vec::new()
-    };
-    let seq = existing.len();
-    let prev_hash = existing
-        .last()
-        .map(|r| r.record_hash.clone())
-        .unwrap_or_else(|| GENESIS_HASH.to_string());
+    let (target_log_file, shard_sid) = resolve_append_target(log_path, &subj.id);
+    let (existing_epoch, mut existing) = read_single_file_for_append(&target_log_file, shard_sid)?;
+    let (seq, prev_hash) = next_seq_and_prev_hash(existing_epoch.as_ref(), &existing);
 
     let rev = rev_override
         .map(|s| s.to_string())
@@ -2201,7 +2266,7 @@ pub fn observe_subject_witness_mutate(
     rec.record_hash = compute_record_hash(&rec);
 
     existing.push(rec.clone());
-    write_obs_log_atomic(log_path, &existing)?;
+    write_obs_log_atomic_with_epoch(&target_log_file, existing_epoch.as_ref(), &existing, shard_sid)?;
 
     Ok(MutationWitnessReport {
         record: rec,
@@ -2379,10 +2444,600 @@ pub fn replay_log(
     })
 }
 
+/// Read and cryptographically verify either a legacy `.obs.jsonl` file (with optional epoch checkpoint)
+/// or a per-subject sharded `.praxis/obs/` directory of `<subject_id>.jsonl` files.
+pub fn read_and_verify_log_with_meta(
+    log_path: &Path,
+) -> Result<(Vec<ObservationRecord>, Vec<EpochCheckpointMeta>, String), RunnerError> {
+    if log_path.is_dir() {
+        let mut shards: BTreeMap<String, String> = BTreeMap::new();
+        let entries = fs::read_dir(log_path).map_err(|e| {
+            RunnerError::Error(format!("cannot read obs dir '{}': {e}", log_path.display()))
+        })?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| RunnerError::Error(format!("obs dir entry error: {e}")))?;
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if let Some(sid) = name.strip_suffix(".jsonl") {
+                        let raw = fs::read_to_string(&p).map_err(|e| {
+                            RunnerError::Error(format!(
+                                "cannot read obs shard '{}': {e}",
+                                p.display()
+                            ))
+                        })?;
+                        shards.insert(sid.to_string(), raw);
+                    }
+                }
+            }
+        }
+        let shard_count = shards.len();
+        let (recs, epochs) = parse_and_verify_obs_shards(&shards)
+            .map_err(|e| RunnerError::Tamper(e.to_string()))?;
+        let status = if epochs.is_empty() {
+            format!("verified_sharded({} records, {} shards)", recs.len(), shard_count)
+        } else {
+            format!(
+                "verified_sharded({} records, {} shards, {} compacted)",
+                recs.len(),
+                shard_count,
+                epochs.len()
+            )
+        };
+        Ok((recs, epochs, status))
+    } else {
+        let content = fs::read_to_string(log_path).map_err(|e| {
+            RunnerError::Error(format!("cannot read log '{}': {e}", log_path.display()))
+        })?;
+        let (recs, ec) = parse_and_verify_obs_jsonl_with_meta(&content)
+            .map_err(|e| RunnerError::Tamper(e.to_string()))?;
+        let epochs: Vec<EpochCheckpointMeta> = ec.into_iter().collect();
+        let status = if epochs.is_empty() {
+            format!("verified({} records)", recs.len())
+        } else {
+            format!("verified({} records, compacted)", recs.len())
+        };
+        Ok((recs, epochs, status))
+    }
+}
+
 pub fn read_and_verify_log(log_path: &Path) -> Result<Vec<ObservationRecord>, RunnerError> {
-    let content = fs::read_to_string(log_path)
-        .map_err(|e| RunnerError::Error(format!("cannot read log '{}': {e}", log_path.display())))?;
-    parse_and_verify_obs_jsonl(&content).map_err(|e| RunnerError::Tamper(e.to_string()))
+    let (recs, _, _) = read_and_verify_log_with_meta(log_path)?;
+    Ok(recs)
+}
+
+/// Summary of `praxis obs migrate`: splitting a legacy `.obs.jsonl` into per-subject sharded logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObsMigrateSummary {
+    pub source_path: String,
+    pub output_dir: String,
+    pub source_records: usize,
+    pub shards_written: usize,
+    pub shard_counts: BTreeMap<String, usize>,
+}
+
+impl ObsMigrateSummary {
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![format!(
+            "OBS_MIGRATE source={} out_dir={} records={} shards={}",
+            self.source_path, self.output_dir, self.source_records, self.shards_written
+        )];
+        for (sid, count) in &self.shard_counts {
+            lines.push(format!("  - {sid}.jsonl: {count} record(s)"));
+        }
+        lines.join("\n")
+    }
+
+    pub fn to_json(&self) -> String {
+        let shards_j: Vec<String> = self
+            .shard_counts
+            .iter()
+            .map(|(k, v)| format!("\"{}\":{}", escape_str(k), v))
+            .collect();
+        format!(
+            "{{\"source_path\":\"{}\",\"output_dir\":\"{}\",\"source_records\":{},\"shards_written\":{},\"shard_counts\":{{{}}}}}",
+            escape_str(&self.source_path),
+            escape_str(&self.output_dir),
+            self.source_records,
+            self.shards_written,
+            shards_j.join(",")
+        )
+    }
+}
+
+/// Migrate a verified legacy monolithic `.obs.jsonl` into per-subject sharded `<out_dir>/<subject_id>.jsonl`
+/// chains (each re-chained cleanly from `GENESIS_HASH` with read-back verification).
+pub fn migrate_obs_log_to_shards(
+    legacy_log: &Path,
+    out_dir: &Path,
+) -> Result<ObsMigrateSummary, RunnerError> {
+    let (records, _, _) = read_and_verify_log_with_meta(legacy_log)?;
+    let mut grouped: BTreeMap<String, Vec<ObservationRecord>> = BTreeMap::new();
+    for r in &records {
+        grouped.entry(r.subject_id.clone()).or_default().push(r.clone());
+    }
+    fs::create_dir_all(out_dir).map_err(|e| {
+        RunnerError::Error(format!(
+            "cannot create sharded obs dir '{}': {e}",
+            out_dir.display()
+        ))
+    })?;
+    let mut shard_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (sid, mut recs) in grouped {
+        let mut prev = GENESIS_HASH.to_string();
+        for (idx, r) in recs.iter_mut().enumerate() {
+            r.seq = idx;
+            r.prev_hash = prev;
+            r.record_hash = compute_record_hash(r);
+            prev = r.record_hash.clone();
+        }
+        let target = shard_file_path(out_dir, &sid);
+        write_obs_log_atomic_with_epoch(&target, None, &recs, Some(&sid))?;
+        shard_counts.insert(sid, recs.len());
+    }
+    Ok(ObsMigrateSummary {
+        source_path: legacy_log.display().to_string(),
+        output_dir: out_dir.display().to_string(),
+        source_records: records.len(),
+        shards_written: shard_counts.len(),
+        shard_counts,
+    })
+}
+
+/// Per-file result of `praxis obs compact`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObsCompactFileResult {
+    pub path: String,
+    pub archive_path: Option<String>,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub archived_records: usize,
+    pub retained_records: usize,
+}
+
+/// Summary of `praxis obs compact`: lossless epoch-checkpoint archival keeping retained tail hashes intact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObsCompactSummary {
+    pub target_path: String,
+    pub keep_tail: usize,
+    pub files_processed: usize,
+    pub files_compacted: usize,
+    pub total_archived_records: usize,
+    pub total_retained_records: usize,
+    pub total_before_bytes: u64,
+    pub total_after_bytes: u64,
+    pub results: Vec<ObsCompactFileResult>,
+}
+
+impl ObsCompactSummary {
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![format!(
+            "OBS_COMPACT target={} keep_tail={} files={}/{} archived={} retained={} bytes={}->{}",
+            self.target_path,
+            self.keep_tail,
+            self.files_compacted,
+            self.files_processed,
+            self.total_archived_records,
+            self.total_retained_records,
+            self.total_before_bytes,
+            self.total_after_bytes
+        )];
+        for r in &self.results {
+            let arch = r
+                .archive_path
+                .as_deref()
+                .map(|a| format!(" archive={a}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  - {}: archived={} retained={} bytes={}->{}{}",
+                r.path, r.archived_records, r.retained_records, r.before_bytes, r.after_bytes, arch
+            ));
+        }
+        lines.join("\n")
+    }
+
+    pub fn to_json(&self) -> String {
+        let items: Vec<String> = self
+            .results
+            .iter()
+            .map(|r| {
+                let arch = match &r.archive_path {
+                    Some(a) => format!("\"{}\"", escape_str(a)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"path\":\"{}\",\"archive_path\":{},\"before_bytes\":{},\"after_bytes\":{},\"archived_records\":{},\"retained_records\":{}}}",
+                    escape_str(&r.path),
+                    arch,
+                    r.before_bytes,
+                    r.after_bytes,
+                    r.archived_records,
+                    r.retained_records
+                )
+            })
+            .collect();
+        format!(
+            "{{\"target_path\":\"{}\",\"keep_tail\":{},\"files_processed\":{},\"files_compacted\":{},\"total_archived_records\":{},\"total_retained_records\":{},\"total_before_bytes\":{},\"total_after_bytes\":{},\"results\":[{}]}}",
+            escape_str(&self.target_path),
+            self.keep_tail,
+            self.files_processed,
+            self.files_compacted,
+            self.total_archived_records,
+            self.total_retained_records,
+            self.total_before_bytes,
+            self.total_after_bytes,
+            items.join(",")
+        )
+    }
+}
+
+fn compact_single_obs_file(
+    file_path: &Path,
+    expected_shard_subject: Option<&str>,
+    keep_tail: usize,
+) -> Result<ObsCompactFileResult, RunnerError> {
+    let before_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+    let (existing_epoch, records) = read_single_file_for_append(file_path, expected_shard_subject)?;
+    let keep = keep_tail.max(1);
+    if records.len() <= keep {
+        return Ok(ObsCompactFileResult {
+            path: file_path.display().to_string(),
+            archive_path: None,
+            before_bytes,
+            after_bytes: before_bytes,
+            archived_records: 0,
+            retained_records: records.len(),
+        });
+    }
+
+    // Never archive the latest non-vacuous Green record or latest Red/mutation-witness
+    // record for any (subject_id, slot), since active claims depend on them.
+    let mut latest_green_by_key: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut latest_red_by_key: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        let key = (rec.subject_id.as_str(), rec.slot.as_str());
+        if rec.outcome == Outcome::Green && rec.vacuous_reason.is_empty() {
+            latest_green_by_key.insert(key, idx);
+        } else if rec.outcome == Outcome::Red || rec.mutation_witness.is_some() {
+            latest_red_by_key.insert(key, idx);
+        }
+    }
+
+    let mut split_at = records.len() - keep;
+    for &idx in latest_green_by_key.values() {
+        if idx < split_at {
+            split_at = idx;
+        }
+    }
+    for &idx in latest_red_by_key.values() {
+        if idx < split_at {
+            split_at = idx;
+        }
+    }
+    if split_at == 0 {
+        return Ok(ObsCompactFileResult {
+            path: file_path.display().to_string(),
+            archive_path: None,
+            before_bytes,
+            after_bytes: before_bytes,
+            archived_records: 0,
+            retained_records: records.len(),
+        });
+    }
+
+    let archived = &records[..split_at];
+    let retained = &records[split_at..];
+    let last_archived = archived.last().unwrap();
+
+    let mut archive_buf = String::new();
+    if let Some(ec) = &existing_epoch {
+        archive_buf.push_str(&epoch_checkpoint_to_json(ec));
+        archive_buf.push('\n');
+    }
+    for r in archived {
+        archive_buf.push_str(&record_to_json(r));
+        archive_buf.push('\n');
+    }
+    let archive_sha256 = sha256_hex(archive_buf.as_bytes());
+
+    let parent = file_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("obs");
+    let archive_fname = format!("{stem}.epoch_{}.jsonl", last_archived.seq);
+    let archive_dir = parent.join("archives");
+    let archive_full = archive_dir.join(&archive_fname);
+    write_text_atomic(&archive_full, &archive_buf)?;
+
+    let new_epoch = EpochCheckpointMeta {
+        subject_id: expected_shard_subject.unwrap_or("").to_string(),
+        archived_count: existing_epoch
+            .as_ref()
+            .map(|e| e.archived_count)
+            .unwrap_or(0)
+            .saturating_add(archived.len()),
+        archived_head_hash: last_archived.record_hash.clone(),
+        archived_seq_start: existing_epoch
+            .as_ref()
+            .map(|e| e.archived_seq_start)
+            .unwrap_or(archived[0].seq),
+        archived_seq_end: last_archived.seq,
+        archive_sha256,
+    };
+
+    write_obs_log_atomic_with_epoch(file_path, Some(&new_epoch), retained, expected_shard_subject)?;
+    let after_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+
+    Ok(ObsCompactFileResult {
+        path: file_path.display().to_string(),
+        archive_path: Some(archive_full.display().to_string()),
+        before_bytes,
+        after_bytes,
+        archived_records: archived.len(),
+        retained_records: retained.len(),
+    })
+}
+
+/// Compact either a single `.obs.jsonl` file or every `<subject_id>.jsonl` shard in a directory,
+/// archiving historical prefix records and emitting a leading `EpochCheckpointMeta` header so
+/// every retained tail record keeps its exact original `record_hash`.
+pub fn compact_obs_log_or_dir(
+    target_path: &Path,
+    keep_tail: usize,
+) -> Result<ObsCompactSummary, RunnerError> {
+    let keep = keep_tail.max(1);
+    let mut results = Vec::new();
+    if target_path.is_dir() {
+        let mut shard_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let entries = fs::read_dir(target_path).map_err(|e| {
+            RunnerError::Error(format!(
+                "cannot read obs dir '{}': {e}",
+                target_path.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| RunnerError::Error(format!("obs dir entry error: {e}")))?;
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if let Some(sid) = name.strip_suffix(".jsonl") {
+                        shard_files.insert(sid.to_string(), p);
+                    }
+                }
+            }
+        }
+        for (sid, p) in shard_files {
+            results.push(compact_single_obs_file(&p, Some(&sid), keep)?);
+        }
+    } else if target_path.exists() {
+        results.push(compact_single_obs_file(target_path, None, keep)?);
+    } else {
+        return Err(RunnerError::Error(format!(
+            "observation log/directory '{}' does not exist",
+            target_path.display()
+        )));
+    }
+
+    let files_processed = results.len();
+    let files_compacted = results.iter().filter(|r| r.archived_records > 0).count();
+    let total_archived_records = results.iter().map(|r| r.archived_records).sum();
+    let total_retained_records = results.iter().map(|r| r.retained_records).sum();
+    let total_before_bytes = results.iter().map(|r| r.before_bytes).sum();
+    let total_after_bytes = results.iter().map(|r| r.after_bytes).sum();
+
+    Ok(ObsCompactSummary {
+        target_path: target_path.display().to_string(),
+        keep_tail: keep,
+        files_processed,
+        files_compacted,
+        total_archived_records,
+        total_retained_records,
+        total_before_bytes,
+        total_after_bytes,
+        results,
+    })
+}
+
+/// Summary of post-hoc stale-only batch observation (`praxis observe <spec.px> --stale`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleBatchSummary {
+    pub total_executable: usize,
+    pub skipped_fresh: usize,
+    pub skipped_retired: usize,
+    pub observed: usize,
+    pub green: usize,
+    pub red: usize,
+    pub unreadable_or_error: usize,
+    pub skipped_subjects: Vec<String>,
+    pub entries: Vec<InPartEntry>,
+}
+
+/// Post-hoc batch acceptance (`praxis observe <spec.px> --stale`):
+/// skips subjects whose latest verified observation record already matches live
+/// `(command_sha256, artifact_sha256, scope_sha256)` (plus slot/clean-env constraints)
+/// and subjects governed exclusively by retired `tier=task` relations; re-observes
+/// only stale or unobserved subjects in one non-avalanche pass.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_stale_subjects(
+    prog: &Program,
+    rev_override: Option<&str>,
+    base_dir: &Path,
+    cwd: &Path,
+    log_path: &Path,
+    run_opts: &ObserveRunOptions,
+    witness_fail: bool,
+) -> Result<StaleBatchSummary, RunnerError> {
+    if prog.relations.is_empty() {
+        return Err(RunnerError::Error(
+            "proposition must precede tool: refuse to run 'observe --stale' with 0 declared relations".to_string(),
+        ));
+    }
+
+    let existing_records = if log_path.exists() {
+        read_and_verify_log(log_path)?
+    } else {
+        Vec::new()
+    };
+
+    // Identify subjects referenced exclusively by retired `tier=task` relations.
+    let mut active_ref_subjects: BTreeSet<&str> = BTreeSet::new();
+    let mut retired_ref_subjects: BTreeSet<&str> = BTreeSet::new();
+    for c in &prog.claims {
+        if let Some(sid) = c.subject.as_deref() {
+            if let Some(rel) = prog.relation(&c.relation) {
+                if rel.tier == ContractTier::Task && rel.status == ContractStatus::Retired {
+                    retired_ref_subjects.insert(sid);
+                } else {
+                    active_ref_subjects.insert(sid);
+                }
+            }
+        }
+    }
+
+    let mut summary = StaleBatchSummary {
+        total_executable: 0,
+        skipped_fresh: 0,
+        skipped_retired: 0,
+        observed: 0,
+        green: 0,
+        red: 0,
+        unreadable_or_error: 0,
+        skipped_subjects: Vec::new(),
+        entries: Vec::new(),
+    };
+
+    for subj in &prog.subjects {
+        let Some(run_cmd) = subj.run.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        summary.total_executable += 1;
+
+        if retired_ref_subjects.contains(subj.id.as_str())
+            && !active_ref_subjects.contains(subj.id.as_str())
+        {
+            summary.skipped_retired += 1;
+            summary.skipped_subjects.push(format!("{}(retired)", subj.id));
+            continue;
+        }
+
+        let cur_cmd_sha = sha256_hex(run_cmd.as_bytes());
+        let cur_art_sha = match &subj.artifact {
+            Some(art) => fs::read(base_dir.join(art))
+                .map(|b| sha256_hex(&b))
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let cur_scope_sha = compute_subject_live_scope_sha256(base_dir, subj)
+            .map(|(_, h)| h)
+            .unwrap_or_default();
+
+        let has_fresh_green = existing_records.iter().rev().any(|r| {
+            let slot_ok = match &run_opts.slot {
+                Some(s) => r.slot == *s,
+                None => true,
+            };
+            let env_ok = !run_opts.clean_env || r.env_mode.starts_with("clean");
+            r.subject_id == subj.id
+                && r.outcome == Outcome::Green
+                && r.vacuous_reason.is_empty()
+                && r.command_sha256 == cur_cmd_sha
+                && r.artifact_sha256 == cur_art_sha
+                && r.scope_sha256 == cur_scope_sha
+                && slot_ok
+                && env_ok
+        });
+
+        let needs_red = witness_fail
+            && subj
+                .probe_fail
+                .as_deref()
+                .map(|p| !p.trim().is_empty())
+                .unwrap_or(false);
+        let has_fresh_red = if !needs_red {
+            true
+        } else {
+            let probe_sha = sha256_hex(subj.probe_fail.as_deref().unwrap_or("").as_bytes());
+            existing_records.iter().rev().any(|r| {
+                let slot_ok = match &run_opts.slot {
+                    Some(s) => r.slot == *s,
+                    None => true,
+                };
+                let env_ok = !run_opts.clean_env || r.env_mode.starts_with("clean");
+                r.subject_id == subj.id
+                    && r.outcome == Outcome::Red
+                    && r.command_sha256 == probe_sha
+                    && r.artifact_sha256 == cur_art_sha
+                    && r.scope_sha256 == cur_scope_sha
+                    && slot_ok
+                    && env_ok
+            })
+        };
+
+        if has_fresh_green && has_fresh_red {
+            summary.skipped_fresh += 1;
+            summary.skipped_subjects.push(subj.id.clone());
+            continue;
+        }
+
+        summary.observed += 1;
+        if needs_red && !has_fresh_red {
+            let _ = observe_subject_witness_fail_with_options(
+                prog,
+                &subj.id,
+                None,
+                None,
+                rev_override,
+                base_dir,
+                cwd,
+                log_path,
+                run_opts,
+            );
+        }
+        match observe_subject_with_options(
+            prog,
+            &subj.id,
+            None,
+            rev_override,
+            base_dir,
+            cwd,
+            log_path,
+            run_opts,
+        ) {
+            Ok(rec) => {
+                match rec.outcome {
+                    Outcome::Green => summary.green += 1,
+                    Outcome::Red => summary.red += 1,
+                    Outcome::Unreadable => summary.unreadable_or_error += 1,
+                }
+                summary.entries.push(InPartEntry {
+                    subject_id: subj.id.clone(),
+                    ok: rec.outcome == Outcome::Green,
+                    outcome: Some(rec.outcome),
+                    record_hash: Some(rec.record_hash),
+                    error: None,
+                });
+            }
+            Err(RunnerError::Tamper(msg)) => return Err(RunnerError::Tamper(msg)),
+            Err(RunnerError::Error(msg)) => {
+                summary.unreadable_or_error += 1;
+                summary.entries.push(InPartEntry {
+                    subject_id: subj.id.clone(),
+                    ok: false,
+                    outcome: None,
+                    record_hash: None,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    Ok(summary)
 }
 
 /// Summary of controlled claim observation syncing across a `.px` entry file and its `import`s.

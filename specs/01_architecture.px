@@ -2,7 +2,7 @@
 
 tobe g_arch "核心核验引擎保持小而洁净、离线秒级可复核，外围代码改动无法污染核心" by=owner
 
-# 人类锁定的三层架构禁越红线（由 praxis vet 静态拦截，并受 .pins 与 --git-base 锁定）
+# 人类锁定的四层架构禁越红线（由 praxis vet 静态拦截，并受 .pins 与 --git-base 锁定）
 forbids f_kernel_no_cli "最小可信内核禁止依赖外围命令行实现" {
     from="crates/praxis-kernel/**",
     to="src/**"
@@ -11,96 +11,150 @@ forbids f_kernel_no_core "最小可信内核禁止反向依赖独立只读复核
     from="crates/praxis-kernel/**",
     to="crates/praxis-core/**"
 }
+forbids f_kernel_no_tools "最小可信内核禁止依赖外围只读分析工具层" {
+    from="crates/praxis-kernel/**",
+    to="crates/praxis-tools/**"
+}
 forbids f_core_no_cli "独立只读复核器禁止依赖外围命令行实现" {
     from="crates/praxis-core/**",
     to="src/**"
 }
+forbids f_core_no_tools "独立只读复核器禁止依赖外围只读分析工具层" {
+    from="crates/praxis-core/**",
+    to="crates/praxis-tools/**"
+}
+forbids f_tools_no_core "外围只读分析工具层禁止依赖独立只读复核器" {
+    from="crates/praxis-tools/**",
+    to="crates/praxis-core/**"
+}
+forbids f_tools_no_cli "外围只读分析工具层禁止反向依赖命令行调度层" {
+    from="crates/praxis-tools/**",
+    to="src/**"
+}
+
+relation r_p1a_tcb_isolation "最小可信内核与外围分析工具严格隔离，外围分析改动不触发内核身份指纹漂移且零外部依赖" {
+    under=g_arch,
+    tier=core,
+    cancel="外围分析功能膨胀回流核心内核，或引入外部包拖垮离线复核与可信边界",
+    source="PX 0.5 架构重构第一阶段"
+}
 
 relation r_ref_oracle_and_build_id "独立无污染参照裁决与内核结论完全一致，且每条核验记录均绑定内核自身身份指纹" {
     under=g_arch,
+    tier=core,
     cancel="内核与独立参照裁决出现不一致结论，或换用不同内核构建产出旧日志而未被察觉",
-    source="PX 0.5 第三阶段加固 A1/A2/A7"
+    source="PX 0.5 第三阶段加固"
 }
 
 relation r_phase4_vet_and_compile_budget "离线仓级体检能按改动活跃度暴露未受管源码盲点，且十道离线门禁锁死零外部依赖与秒级复核" {
     under=g_arch,
+    tier=core,
     cancel="新增或高频改动的核心源码长期游离在契约范围之外，或引入外部依赖拖垮离线秒级复核优势",
-    source="PX 0.5 第四阶段加固 I26/I28 与门禁 10"
+    source="PX 0.5 第四阶段加固"
 }
 
 relation r_phase5_vet_deep "仓级体检可静态识别漏管本地引用、高频共改盲点与人类锁定的架构禁越边界" {
     under=g_arch,
+    tier=core,
     cancel="高频共改源码或跨模块越界依赖长期游离在契约范围之外而未被发现",
     depends=[r_phase4_vet_and_compile_budget],
-    source="PX 0.5 第五阶段加固 #14"
+    source="PX 0.5 第五阶段加固"
 }
 
 relation r_phase5_modular_glossary "大型规格可拆分为无环多文件模块并统一锁定，受控术语豁免须经委托人批准防暗渡" {
     under=g_arch,
+    tier=core,
     cancel="规格文件膨胀难维护，或代理擅自塞入未批准的术语豁免与循环依赖",
-    source="PX 0.5 第五阶段加固 #16"
+    source="PX 0.5 第五阶段加固"
 }
 
-subject s_ref_oracle_and_build_id {
-    kind=property,
-    scope=["crates/praxis-kernel/build.rs", "crates/praxis-kernel/src/lib.rs", "crates/praxis-core/src/lib.rs", "crates/praxis-core/src/ref_oracle.rs", "crates/praxis-core/src/main.rs", "crates/praxis-core/tests/algebraic_laws_and_oracle.rs"],
-    run="cargo test --offline -p praxis-core --test algebraic_laws_and_oracle",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, depends=[r], cancel=\"z\" }\n' > \"$f\" && cargo run --offline --quiet -p praxis-core --bin praxis-core -- \"$f\" --cross-check; rc=$?; rm -f \"$f\"; exit $rc"
+relation r_p1b_sharded_obs_and_advise "按主体分片日志并行合并零冲突、纪元压缩零规格扰动、核心契约禁止静默退役且架构简化建议可确定性复核" {
+    under=g_arch,
+    tier=core,
+    cancel="并行分支因单体日志冲突、长期日志无限膨胀、核心不变量被悄悄退役，或架构复杂度缺乏确定性诊断指引",
+    depends=[r_p1a_tcb_isolation, r_phase5_vet_deep],
+    source="PX 0.5 架构重构第二阶段"
 }
 
-subject s_phase4_vet_and_compile_budget {
+# 按四层真实物理包边界划定的互斥主体（无跨层纠缠、零主体环、全覆盖生产源码）
+subject s_kernel_tcb {
     kind=cases,
-    scope=["crates/praxis-kernel/src/vet.rs", "src/main.rs", "devloop.sh", "tests/phase4_antt_depth.rs"],
-    run="cargo test --offline --test phase4_antt_depth i28_offline_repository_contract_vetting_pure_and_cli",
-    probe_fail="d=$(mktemp -d /tmp/px_pf_XXXXXX) && printf 'fn uncovered() {}\n' > \"$d/u.rs\" && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\n' > \"$d/a.px\" && cargo run --offline --quiet --bin praxis -- vet \"$d/a.px\" --root \"$d\" --fail-on-blindspots; rc=$?; rm -rf \"$d\"; exit $rc"
-}
-
-subject s_phase5_vet_deep {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/vet.rs", "src/doctor.rs", "tests/phase5_vet_deep.rs"],
-    run="cargo test --offline --test phase5_vet_deep",
-    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); os.makedirs(d+'/src/kernel'); os.makedirs(d+'/src/ui'); open(d+'/src/kernel/a.py','w').write('import ui.b\\n'); open(d+'/src/ui/b.py','w').write('X=1\\n'); q=chr(34); px=f'tobe g {q}x{q}\\nforbids f1 {{ from={q}src/kernel/**{q}, to={q}src/ui/**{q}, reason={q}no ui{q} }}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\nsubject s {{ kind=cases, scope=[{q}src/kernel/a.py{q},{q}src/ui/b.py{q}], run={q}test 1 -eq 1{q} }}\\n'; open(d+'/a.px','w').write(px); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; rc=subprocess.run([b,'vet',d+'/a.px','--root',d,'--fail-on-blindspots'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
-}
-
-subject s_phase5_modular_glossary {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/module.rs", "crates/praxis-kernel/src/pin.rs", "crates/praxis-kernel/src/parser.rs", "crates/praxis-kernel/src/ir.rs", "tests/phase5_modular_glossary.rs"],
-    run="cargo test --offline --test phase5_modular_glossary",
+    scope=["crates/praxis-kernel/build.rs", "crates/praxis-kernel/src/**"],
+    run="cargo test --offline -p praxis --test p1a_tcb_isolation --test phase5_modular_glossary --test phase5_p0_guards",
     probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); q=chr(34); open(d+'/a.px','w').write(f'import {q}b.px{q}\\ntobe g {q}x{q}\\n'); open(d+'/b.px','w').write(f'import {q}a.px{q}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\n'); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; rc=subprocess.run([b,'check',d+'/a.px'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
 }
 
-claim c_ref_oracle_and_build_id for r_ref_oracle_and_build_id {
-    modality=general,
-    subject=s_ref_oracle_and_build_id,
-    outcome=green,
-    obs_hash="2186fce2e39e",
-    seen_red="e3366a4b37c7",
-    rev="0.5.0-hardened-p7"
+subject s_core_oracle {
+    kind=property,
+    scope=["crates/praxis-core/src/**", "crates/praxis-core/tests/**"],
+    run="cargo test --offline -p praxis-core --test algebraic_laws_and_oracle",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, depends=[r], cancel=\"z\" }\n' > \"$f\" && \"${CARGO_TARGET_DIR:-target}/debug/praxis-core\" \"$f\" --cross-check >/dev/null 2>&1; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
-claim c_phase4_vet_and_compile_budget for r_phase4_vet_and_compile_budget {
-    modality=cases,
-    subject=s_phase4_vet_and_compile_budget,
-    outcome=green,
-    obs_hash="c8c434e3b04f",
-    seen_red="20fbb829cc55",
-    rev="0.5.0-hardened-p8"
+subject s_tools_pure {
+    kind=cases,
+    scope=["crates/praxis-tools/src/**", "crates/praxis-tools/tests/**"],
+    run="cargo test --offline -p praxis-tools --test tools_algebraic_laws && cargo test --offline -p praxis --test phase5_vet_deep --test phase5_ts_go_mutate --test phase5_circumspection_html",
+    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); os.makedirs(d+'/src/kernel'); os.makedirs(d+'/src/ui'); open(d+'/src/kernel/a.py','w').write('import ui.b\\n'); open(d+'/src/ui/b.py','w').write('X=1\\n'); q=chr(34); px=f'tobe g {q}x{q}\\nforbids f1 {{ from={q}src/kernel/**{q}, to={q}src/ui/**{q}, reason={q}no ui{q} }}\\nrelation r {q}y{q} {{ under=g, cancel={q}z{q} }}\\nsubject s {{ kind=cases, scope=[{q}src/kernel/a.py{q},{q}src/ui/b.py{q}], run={q}test 1 -eq 1{q} }}\\n'; open(d+'/a.px','w').write(px); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; rc=subprocess.run([b,'vet',d+'/a.px','--root',d,'--fail-on-violations'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
 }
 
-claim c_phase5_vet_deep for r_phase5_vet_deep {
+subject s_cli_orchestrator {
+    kind=cases,
+    scope=["src/**", "skills/praxis/SKILL.md", "skills/praxis-review/SKILL.md", "skills/praxis-kernel-dev/SKILL.md", "skills/praxis-init/SKILL.md", "skills/praxis/references/errors.md", "AGENTS.md", "devloop.sh"],
+    run="cargo test --offline -p praxis --test p1b_sharded_obs_and_advise --test phase5_skill_ci_sarif --test phase6_legibility_gpu_accel --test phase7_ael_p0_usability --test phase8_hardening_and_perf",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, tier=core, status=retired, cancel=\"z\" }\n' > \"$f\" && \"${CARGO_TARGET_DIR:-target}/debug/praxis\" check \"$f\" >/dev/null 2>&1; rc=$?; rm -f \"$f\"; exit $rc"
+}
+
+claim c_p1a_tcb_isolation for r_p1a_tcb_isolation {
     modality=cases,
-    subject=s_phase5_vet_deep,
+    subject=s_kernel_tcb,
     outcome=green,
-    obs_hash="79229a6a3cef",
-    seen_red="055279e51d02",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="01cc4aff0237",
+    seen_red="3ffd799dcb63"
 }
 
 claim c_phase5_modular_glossary for r_phase5_modular_glossary {
     modality=cases,
-    subject=s_phase5_modular_glossary,
+    subject=s_kernel_tcb,
     outcome=green,
-    obs_hash="611dbd104f50",
-    seen_red="d4bf9ac32557",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="01cc4aff0237",
+    seen_red="3ffd799dcb63"
+}
+
+claim c_ref_oracle_and_build_id for r_ref_oracle_and_build_id {
+    modality=general,
+    subject=s_core_oracle,
+    outcome=green,
+    rev="0.6.0",
+    obs_hash="39225cfed8be",
+    seen_red="4cd0df379046"
+}
+
+claim c_phase4_vet_and_compile_budget for r_phase4_vet_and_compile_budget {
+    modality=cases,
+    subject=s_tools_pure,
+    outcome=green,
+    rev="0.6.0",
+    obs_hash="c49b80b3b304",
+    seen_red="32e223756d89"
+}
+
+claim c_phase5_vet_deep for r_phase5_vet_deep {
+    modality=cases,
+    subject=s_tools_pure,
+    outcome=green,
+    rev="0.6.0",
+    obs_hash="c49b80b3b304",
+    seen_red="32e223756d89"
+}
+
+claim c_p1b_sharded_obs_and_advise for r_p1b_sharded_obs_and_advise {
+    modality=cases,
+    subject=s_cli_orchestrator,
+    outcome=green,
+    rev="0.6.0",
+    obs_hash="5e426b992b5b",
+    seen_red="449c6c9d953b"
 }

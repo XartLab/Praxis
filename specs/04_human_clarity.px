@@ -4,39 +4,45 @@ tobe g_human_clarity "交还给委托人的内容说人话、按支柱一眼看�
 
 relation r_historicity "目标变更只让受波及的旧结论待重读而不误伤无关项，现实破损记录自动置顶" {
     under=g_human_clarity,
+    tier=core,
     cancel="目标改了还继续拿旧绿灯充数，或曾经在现实里破过的地方被埋进长报告",
     source="docs/THEORY.md §5.2 门槛 4"
 }
 
 relation r_clean_handback "面向委托人的默认交还经回读校验不漏报未保住项与待拍板项，且绝不替人宣告成了" {
     under=g_human_clarity,
+    tier=core,
     cancel="委托人看到被截断或粉饰的交还摘要，错以为已经稳妥",
     source="docs/THEORY.md §5.2 门槛 3"
 }
 
 relation r_cn_jargon_guard "面向人文本中的常见中英文内部黑话会触发提醒并在严格模式下拦截" {
     under=g_human_clarity,
+    tier=core,
     cancel="换用常见中文工程词即可绕过黑话防护",
     depends=[r_clean_handback],
-    source="PX 0.5 原位加固 M3"
+    source="PX 0.5 原位加固"
 }
 
 relation r_morphological_fuzz "交还文本自动拦下内部代码标识符泄漏与数量篡改，多层关系与畸形输入均不崩溃" {
     under=g_human_clarity,
+    tier=core,
     cancel="内部参数名、错误代号或被改写的保住条数悄悄混进给委托人看的摘要",
     depends=[r_cn_jargon_guard, r_taint_vague_diff],
-    source="PX 0.5 第二阶段加固 P2-4/P2-5"
+    source="PX 0.5 第二阶段加固"
 }
 
 relation r_roundtrip_net_and_calibration "交还文本经真正双向回读确保历史破损与缺口披露零丢失，并区分机器已证与人工标定" {
     under=g_human_clarity,
+    tier=core,
     cancel="交还摘要悄悄吞掉历史破损标记或未闭环缺口说明，或把人工估测混充机器已证结果",
     depends=[r_morphological_fuzz],
-    source="PX 0.5 第三阶段加固 A3/A8"
+    source="PX 0.5 第三阶段加固"
 }
 
 relation r_circumspection_handback_html "多支柱交还默认一屏按支柱折叠绿项并置顶缺口与拍板，可离线生成图形化逐层下钻审阅页" {
     under=g_human_clarity,
+    tier=core,
     cancel="委托人仍被淹没在几十条平铺工程条目中看不懂全局，被迫沦为核对流水账的检查员",
     depends=[r_roundtrip_net_and_calibration, r_phase5_vet_deep],
     source="docs/THEORY.md §3.3 寻视与反新泰勒制"
@@ -44,13 +50,15 @@ relation r_circumspection_handback_html "多支柱交还默认一屏按支柱折
 
 relation r_phase5_skill_ci_sarif "四套内嵌操作规程经摘要巡检零漂移，只读复核与标准问题报告可一键部署防篡改" {
     under=g_human_clarity,
+    tier=core,
     cancel="代理操作指南漂移过时，或缺乏零配置只读巡检与标准格式问题回传",
     depends=[r_phase5_p0_zero_test_and_sync, r_git_trust_anchor],
-    source="PX 0.5 第五阶段加固 #13/#15"
+    source="PX 0.5 第五阶段加固"
 }
 
 relation r_phase6_legibility_gpu_accel "人可读契约书与反欺骗防线、异构设备与数值精度红线、可插拔加速回核及步数上限均经端到端核验" {
     under=g_human_clarity,
+    tier=core,
     cancel="委托人仍无法先读懂契约再拍板，或异构加速、数值误差、伪造设备与无限求解路径绕过内核防线",
     depends=[r_circumspection_handback_html, r_ref_oracle_and_build_id],
     source="PX 0.5 第六阶段契约可读性与异构核验基座"
@@ -58,153 +66,98 @@ relation r_phase6_legibility_gpu_accel "人可读契约书与反欺骗防线、�
 
 relation r_phase7_ael_p0_usability "细粒度代码锚定与接口兼容性分级、零漂移证据回写、一键入驻审阅钩子与大仓库并行索引均经端到端核验" {
     under=g_human_clarity,
+    tier=core,
     cancel="无关代码改动引发误报、自动回写篡改锁定规格、缺失入驻与审阅视图、或大仓库扫描结果失真与性能退化",
     depends=[r_phase6_legibility_gpu_accel, r_phase5_vet_deep],
     source="PX 0.5 第七阶段工程可用性与大仓库扩展",
     rejected_alternatives=["引入第三方语法树依赖会破坏零外部包与离线秒级复核", "允许自动回写直接覆写锁定指纹会引入静默放宽契约的后门"]
 }
 
-subject s_hist {
+# 纯测试层互斥主体（覆盖第五至第八阶段端到端人机交还、契约可读性与工程可用性测试）
+subject s_human_clarity_suite {
     kind=cases,
-    scope=["crates/praxis-kernel/src/praxis.rs", "crates/praxis-kernel/src/render.rs", "tests/kernel_v05.rs"],
-    run="cargo test --offline --test kernel_v05 historicity_selective_tobe_change_reread_and_broke_feedback",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g done \"x\"\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_handback {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/render.rs", "tests/kernel_v05.rs"],
-    run="cargo test --offline --test kernel_v05 mutation_vi_unbound_prose_hole_jargon_firewall_and_clean_handback",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"使用 JSON 接口\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_the_net_jargon {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/render.rs", "crates/praxis-kernel/src/praxis.rs", "tests/hardening_rattle_ssot.rs"],
-    run="cargo test --offline --test hardening_rattle_ssot m3_the_net_catches_omissions_overclaims_and_cn_jargon",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"保证单元测试覆盖率达标\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_morphological_fuzz {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/praxis.rs", "crates/praxis-kernel/src/render.rs", "crates/praxis-kernel/src/gate.rs", "tests/fuzz_and_phase2.rs"],
-    run="cargo test --offline --test fuzz_and_phase2 p2_4_asd_ste100_morphological_code_leak_guard_and_structural_net && cargo test --offline --test fuzz_and_phase2 p2_5_deterministic_fuzz_500_rounds_and_2000_node_deep_dag_no_panic",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"不要暴露 scope_sha256 字段\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_roundtrip_net_and_calibration {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/render.rs", "crates/praxis-kernel/src/praxis.rs", "tests/phase3_mutation_and_ablation.rs"],
-    run="cargo test --offline --test phase3_mutation_and_ablation i20_true_round_trip_the_net_and_version_build_id",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"校验 E_THE_NET_LOSSY 拦截\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- handback \"$f\" --strict-jargon; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_circumspection_html {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/render.rs", "crates/praxis-kernel/src/vet.rs", "src/main.rs", "tests/phase5_circumspection_html.rs"],
-    run="cargo test --offline --test phase5_circumspection_html",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- handback \"$f\" --format unknown_fmt; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_phase5_skill_ci_sarif {
-    kind=cases,
-    scope=["src/skill.rs", "src/scaffold.rs", "src/doctor.rs", "crates/praxis-kernel/src/sarif.rs", "skills/praxis/SKILL.md", "skills/praxis-review/SKILL.md", "skills/praxis-kernel-dev/SKILL.md", "skills/praxis-init/SKILL.md", "tests/phase5_skill_ci_sarif.rs"],
-    run="cargo test --offline --test phase5_skill_ci_sarif",
-    probe_fail="python3 -c \"import os, shutil, subprocess, tempfile; d=tempfile.mkdtemp(prefix='px_pf_'); b=os.environ.get('CARGO_TARGET_DIR','target')+'/debug/praxis'; subprocess.run([b,'init','--all','--root',d],check=True,stdout=subprocess.DEVNULL); open(d+'/skills/praxis/SKILL.md','a').write('\\ndrift\\n'); rc=subprocess.run([b,'doctor','--root',d],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode; shutil.rmtree(d,ignore_errors=True); raise SystemExit(rc)\""
-}
-
-subject s_phase6_legibility_gpu_accel {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/explain.rs", "src/accel.rs", "tests/phase6_legibility_gpu_accel.rs"],
-    run="cargo test --offline --test phase6_legibility_gpu_accel",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, run=\"echo ok || true\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
-}
-
-subject s_phase7_ael_p0_usability {
-    kind=cases,
-    scope=["crates/praxis-kernel/src/anchor.rs", "crates/praxis-kernel/src/sync.rs", "crates/praxis-kernel/src/onboard.rs", "crates/praxis-kernel/src/review.rs", "src/hook.rs", "src/repo_cache.rs", "tests/phase7_ael_p0_usability.rs"],
-    run="cargo test --offline --test phase7_ael_p0_usability",
-    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"x\"\nrelation r \"y\" { under=g, cancel=\"z\" }\nsubject s { kind=cases, anchors=[\"no_sep\"], run=\"test 1 -eq 1\" }\nclaim c for r { modality=cases, subject=s, outcome=green }\n' > \"$f\" && cargo run --offline --quiet --bin praxis -- check \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
+    scope=["tests/phase5_circumspection_html.rs", "tests/phase5_modular_glossary.rs", "tests/phase5_skill_ci_sarif.rs", "tests/phase5_ts_go_mutate.rs", "tests/phase5_vet_deep.rs", "tests/phase6_legibility_gpu_accel.rs", "tests/phase7_ael_p0_usability.rs", "tests/phase8_hardening_and_perf.rs", "tests/phase9_reposition_workflow.rs"],
+    run="cargo test --offline -p praxis --test phase5_circumspection_html --test phase5_modular_glossary --test phase5_skill_ci_sarif --test phase5_ts_go_mutate --test phase5_vet_deep --test phase6_legibility_gpu_accel --test phase7_ael_p0_usability --test phase8_hardening_and_perf --test phase9_reposition_workflow",
+    probe_fail="f=$(mktemp /tmp/px_pf_XXXXXX.px) && printf 'tobe g \"使用 JSON 接口\"\nrelation r \"保住\" { under=g, cancel=\"坏\" }\n' > \"$f\" && \"${CARGO_TARGET_DIR:-target}/debug/praxis\" check \"$f\" --strict-jargon >/dev/null 2>&1; rc=$?; rm -f \"$f\"; exit $rc"
 }
 
 claim c_hist for r_historicity {
     modality=cases,
-    subject=s_hist,
+    subject=s_anti_cheat_kernel_suite,
     outcome=green,
-    obs_hash="14d503d76dd6",
-    seen_red="43b0ee8697ec",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="719791d5e568",
+    seen_red="075b4e94a6f7"
 }
 
 claim c_handback_unit for r_clean_handback {
     modality=cases,
-    subject=s_handback,
+    subject=s_anti_cheat_kernel_suite,
     outcome=green,
-    obs_hash="c1f933375f00",
-    seen_red="f680c0647b45",
-    rev="0.5.0-hardened-p6"
+    rev="0.6.0",
+    obs_hash="719791d5e568",
+    seen_red="075b4e94a6f7"
 }
 
 claim c_cn_jargon for r_cn_jargon_guard {
     modality=cases,
-    subject=s_the_net_jargon,
+    subject=s_anti_cheat_kernel_suite,
     outcome=green,
-    obs_hash="9c8130f7b406",
-    seen_red="325c802971a6",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="719791d5e568",
+    seen_red="075b4e94a6f7"
 }
 
 claim c_morphological_fuzz for r_morphological_fuzz {
     modality=cases,
-    subject=s_morphological_fuzz,
+    subject=s_anti_cheat_guards_suite,
     outcome=green,
-    obs_hash="10f519bbb0f3",
-    seen_red="907caa4dedae",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="dce3d1df76f7",
+    seen_red="9b4774b7535b"
 }
 
 claim c_roundtrip_net_and_calibration for r_roundtrip_net_and_calibration {
     modality=cases,
-    subject=s_roundtrip_net_and_calibration,
+    subject=s_anti_tamper_suite,
     outcome=green,
-    obs_hash="e9bc8a542157",
-    seen_red="a5ec630693a1",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="a5292658a467",
+    seen_red="4d1561affccc"
 }
 
 claim c_circumspection_html for r_circumspection_handback_html {
     modality=cases,
-    subject=s_circumspection_html,
+    subject=s_human_clarity_suite,
     outcome=green,
-    obs_hash="a8d5b7f06b89",
-    seen_red="5d5b29216dc6",
-    rev="0.5.0-hardened-p8"
+    rev="0.6.0",
+    obs_hash="dde47c9a05bb",
+    seen_red="6941867cbe17"
 }
 
 claim c_phase5_skill_ci_sarif for r_phase5_skill_ci_sarif {
     modality=cases,
-    subject=s_phase5_skill_ci_sarif,
+    subject=s_human_clarity_suite,
     outcome=green,
-    obs_hash="270d741ca5fb",
-    seen_red="1cc6d81b63c8",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="dde47c9a05bb",
+    seen_red="6941867cbe17"
 }
 
 claim c_phase6_legibility_gpu_accel for r_phase6_legibility_gpu_accel {
     modality=cases,
-    subject=s_phase6_legibility_gpu_accel,
+    subject=s_human_clarity_suite,
     outcome=green,
-    obs_hash="858ba2fdbd10",
-    seen_red="bcb6ddd6f992",
-    rev="0.5.0-hardened-p7"
+    rev="0.6.0",
+    obs_hash="dde47c9a05bb",
+    seen_red="6941867cbe17"
 }
 
 claim c_phase7_ael_p0_usability for r_phase7_ael_p0_usability {
     modality=cases,
-    subject=s_phase7_ael_p0_usability,
+    subject=s_human_clarity_suite,
     outcome=green,
-    rev="0.5.0-hardened-p8",
-    obs_hash="7802f44a6ba2",
-    seen_red="b9890a4fb1c6"
+    rev="0.6.0",
+    obs_hash="dde47c9a05bb",
+    seen_red="6941867cbe17"
 }
-

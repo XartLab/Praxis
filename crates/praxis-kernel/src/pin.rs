@@ -51,6 +51,12 @@ pub fn compute_pins_pure(prog: &Program, artifacts: &ArtifactMap) -> BTreeMap<St
         if r.determinacy != Determinacy::Determined {
             canon.push_str(&format!("|det={}", r.determinacy.as_str()));
         }
+        if r.tier != crate::ir::ContractTier::Core {
+            canon.push_str(&format!("|tier={}", r.tier.as_str()));
+        }
+        if r.status != crate::ir::ContractStatus::Active {
+            canon.push_str(&format!("|status={}", r.status.as_str()));
+        }
         if !r.rejected_alternatives.is_empty() {
             canon.push_str(&format!("|rejected={}", r.rejected_alternatives.join(";")));
         }

@@ -1,10 +1,10 @@
-# Praxis (PX 0.5) Repository Operating Rules
+# Praxis (PX 0.6) Repository Operating Rules
 - **Role-separated skills** (`praxis skill list` / `praxis skill show <name>`):
   - Daily dev & contract workflow: `skills/praxis/SKILL.md` (`references/errors.md`, `references/recipes.md`)
   - Independent read-only review: `skills/praxis-review/SKILL.md`
   - Kernel / CLI contribution: `skills/praxis-kernel-dev/SKILL.md`
   - External repo onboarding: `skills/praxis-init/SKILL.md`
-- **Hard TCB invariants**: `version = "0.5.0"`, **0 external crates** (`Cargo.lock` = 3 local pkgs), `#![forbid(unsafe_code)]`, `[profile.release] overflow-checks = true`, **0 I/O** in `crates/praxis-kernel/src/`, `crates/praxis-core` isolated from CLI/runner/render, 4 audited `TrustedAdmission` sites, 0 new recursion.
+- **Hard TCB invariants**: `version = "0.6.0"`, **0 external crates** (`Cargo.lock` = 4 local pkgs), `#![forbid(unsafe_code)]`, `[profile.release] overflow-checks = true`, **0 I/O** in `crates/praxis-kernel/src/`, `crates/praxis-core` isolated from CLI/runner/render, 4 audited `TrustedAdmission` sites, 0 new recursion.
 - **Before editing**: run `praxis contract praxis.px --file <path>` & `praxis vet praxis.px`.
 - **Verification**: `./devloop.sh` (all 10 gates: static audits, tests, 36+ `E_*` sync, skills/recipes, determinism, kernel mutants, offline compile budget `cold <= 15s` / `warm <= 3s`); `./devloop.sh --affected` (Fail-Closed fast router); `./devloop.sh --stress` (100k `--release` oracle).
 - **Strict verification & exit codes**: observe under `--slot without-holes --clean-env --witness-mutate`; verify with `praxis-core --git-base HEAD --slot without-holes --require-obs-log --require-clean-env --require-mutation-witness --cross-check`. Exit `0`=ok (`clean=true`), `1`=error/zero-test(`E_ZERO_TESTS_EXECUTED`), `3`=tamper(STOP), `4`=dual-kernel divergence(ABORT).

@@ -69,4 +69,9 @@
 | `E_ANCHOR_NOT_FOUND` | `anchor` / `praxis` / `ref_oracle` | `subject.anchors` 指向的源码文件缺失，或在目标文件中未找到对应的 `@px-label` 区间或符号定义 | 检查文件相对路径、标签名或函数/类型名称是否已重命名或删除，并同步更新契约 |
 | `E_ANCHOR_UNCLOSED` | `anchor` / `praxis` / `ref_oracle` | 源码中出现未闭合或重复配对的 `@px-label:start <name>` / `@px-label:end <name>` 标记 | 补齐成对闭合的 `@px-label:start` 与 `@px-label:end` 注释标记并移除重复标签 |
 | `E_SYNC_CLAIMS_PIN_DRIFT` | `sync` / `runner` | `praxis observe --sync-claims` 写回声明哈希后的只读重解析检测到任意 1 比特锁定规格（`.pins`）漂移，事务已自动中止 | 检查 `.px` 声明语法格式是否异常；严禁通过 `--sync-claims` 修改受锁定规格体 |
+| `E_RETIRE_CORE_FORBIDDEN` | `praxis` / `ref_oracle` | 试图将 `tier=core`（领域模型核心不变量）标记为 `status=retired` 跳过校验；仅阶段性 `tier=task` 契约允许归档退役 | 保持核心不变量为 `status=active`，或由委托人评审是否确属可退役的阶段性 `tier=task` 契约 |
+| `E_SCALE_TAMPER` | `scale` | 可能性天平（`PX 0.6`）已锁定的左盘参考姿态或探针规格在缺乏人类 `Retract + HumanSignoff` 签收的情况下被篡改或删除（硬退出码 `3`） | 立即停手上报委托人；如需变更参考姿态，须由人类显式签收撤回（`prior_retracted=true` 且 `origin=HumanTobe`）后重新锁定 |
+| `E_UNCALIBRATED_CLOSED` | `scale` | 可能性天平探针在缺乏已校准区分基线（`calibrated=true`，见证过 `Open`/`Closed` 区分能力）的情况下断言 `Closed`（防止坏环境/崩命令伪装为不可达） | 为探针补齐正反对照校准基线使 `calibrated=true`，或诚实标记为 `observed=Unprobed`（`DarkHorizon(Sorry)`） |
+| `E_SCALE_CIRCULAR_EVIDENCE` | `scale` | 可能性天平观测结果标记为 `circular=true`（仅由自身假设循环派生，缺乏独立实践见证） | 补充独立于假设之外的实测探针见证，清除循环派生依赖 |
+
 

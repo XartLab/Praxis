@@ -9,11 +9,13 @@
 //! 4. Zero unexempted EN/ZH internal jargon leaks in the default human-facing body.
 //! Any mismatch marks `incomplete = true` and produces `E_HANDBACK_NET_MISMATCH`.
 
-use crate::eval::{eval_all, EvalStatus};
-use crate::history::ResolvedHistory;
-use crate::ir::{Modality, Program};
-use crate::praxis::{scan_jargon, JargonLeak, PraxisReport, RelationEval, RelationStatus};
-use std::collections::BTreeSet;
+use praxis_kernel::eval::{eval_all, CommitStatus, EvalStatus};
+use praxis_kernel::history::ResolvedHistory;
+use praxis_kernel::inquire::{inquire_adaptive, PlanNode, Strategy};
+use praxis_kernel::ir::{DeviceTarget, Modality, Program};
+use praxis_kernel::obs::{compute_kill_ratio_pct, MutationWitnessMeta, ObservationRecord};
+use praxis_kernel::praxis::{scan_jargon, JargonLeak, PraxisReport, RelationEval, RelationStatus};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Result of `The Net` bidirectional verification over a rendered handback string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,6 +482,7 @@ fn expected_status_tag(status: &RelationStatus) -> &'static str {
         RelationStatus::SorryOrHole { .. } => "[尚未核验/留白]",
         RelationStatus::Unheld => "[尚无依据]",
         RelationStatus::Held { .. } => "[已保住]",
+        RelationStatus::Retired => "[已退役归档]",
     }
 }
 
@@ -990,7 +993,7 @@ pub fn render_handback_verified(
 
 fn render_ask_lines(
     out: &mut Vec<String>,
-    open_asks: &[&crate::praxis::AskState],
+    open_asks: &[&praxis_kernel::praxis::AskState],
     unasked_vague: &[&RelationEval],
 ) {
     for a in open_asks {
@@ -1230,6 +1233,10 @@ fn render_relation_line(r: &RelationEval) -> String {
             "- [尚未核验/留白]{} {}（若取消此条：{}）",
             origin_tag, r.relation.statement, r.relation.cancel
         ),
+        RelationStatus::Retired => format!(
+            "- [已退役阶段约束]{} {} —— 仅保留历史溯源，不阻塞当前验收",
+            origin_tag, r.relation.statement
+        ),
         RelationStatus::Unheld => format!(
             "- [尚无依据]{} {}（若取消此条：{}）",
             origin_tag, r.relation.statement, r.relation.cancel
@@ -1303,6 +1310,7 @@ fn status_badge_class(status: &RelationStatus) -> &'static str {
         | RelationStatus::VagueUndecided { .. }
         | RelationStatus::SorryOrHole { .. }
         | RelationStatus::Unheld => "badge-amber",
+        RelationStatus::Retired => "badge-muted",
         RelationStatus::Held {
             ever_broke: true, ..
         } => "badge-amber",
@@ -1312,15 +1320,43 @@ fn status_badge_class(status: &RelationStatus) -> &'static str {
     }
 }
 
-/// Render a 100% self-contained, offline interactive HTML circumspection audit view
-/// with inline SVG pillar & architectural-boundary diagram, action-first gaps/decisions,
-/// collapsible pillars, and tucked technical/evidence drawers (`verdict.axioms` & `vet`).
+/// Optional instrument evidence fed upward from Layer 3A/3B into the unified Layer 1 human view.
+#[derive(Debug, Clone, Default)]
+pub struct HandbackEvidence<'a> {
+    pub vet: Option<&'a crate::vet::VetReport>,
+    pub obs_log: Option<&'a [ObservationRecord]>,
+    pub advise: Option<&'a crate::advise::AdviseReport>,
+    pub spec_path: Option<&'a str>,
+}
+
+/// Backward-compatible entry point delegating to the unified human-first HTML view.
 pub fn render_handback_html(
     prog: &Program,
-    _hist: &ResolvedHistory,
+    hist: &ResolvedHistory,
     report: &PraxisReport,
     vet: Option<&crate::vet::VetReport>,
 ) -> String {
+    let ev = HandbackEvidence {
+        vet,
+        ..Default::default()
+    };
+    render_handback_html_with_evidence(prog, hist, report, &ev)
+}
+
+/// Render the unified, zero-network offline HTML circumspection & audit view (Layer 1):
+/// - First screen: honest verdict, human-relevant KPIs (no unused `GPU 0/0`), unheld items & open asks,
+///   upward-surfaced real cracks (mutation survivors, uncovered production blindspots, architectural hazards),
+///   possibility-space conflicts/minimal probes (`eval`/`inquire`), and historicity trail (`broke`/`tobe changed`/`commit`).
+/// - Middle layer: readable inline SVG pillar map + progressive drill-down pillars with per-claim evidence.
+/// - Bottom collapsed drawer (Layer 3B): full forensic `verdict.axioms`, `forbids`, `vet`, and anti-tamper metadata.
+pub fn render_handback_html_with_evidence(
+    prog: &Program,
+    hist: &ResolvedHistory,
+    report: &PraxisReport,
+    ev: &HandbackEvidence<'_>,
+) -> String {
+    let vet = ev.vet;
+    let spec_label = ev.spec_path.unwrap_or("praxis.px");
     let total = report.relations.len();
     let held_count = report.relations.iter().filter(|r| r.status.is_held()).count();
     let attention_count = total.saturating_sub(held_count);
@@ -1331,6 +1367,127 @@ pub fn render_handback_html(
         .filter(|a| a.agent_exploitable)
         .count();
 
+    // Latest mutation witness per subject from verified observation log.
+    let mut latest_mut_by_subject: BTreeMap<&str, &MutationWitnessMeta> = BTreeMap::new();
+    if let Some(records) = ev.obs_log {
+        for rec in records {
+            if let Some(ref mw) = rec.mutation_witness {
+                latest_mut_by_subject.insert(rec.subject_id.as_str(), mw);
+            }
+        }
+    }
+
+    // Link subjects back to human-language relation statements for crack reporting.
+    let mut rels_by_subject: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for re in &report.relations {
+        for c in &re.active_claims {
+            if let Some(ref sid) = c.subject {
+                let entry = rels_by_subject.entry(sid.as_str()).or_default();
+                if !entry.contains(&re.relation.statement.as_str()) {
+                    entry.push(re.relation.statement.as_str());
+                }
+            }
+        }
+    }
+
+    struct MutationCrack<'a> {
+        subject_id: &'a str,
+        mw: &'a MutationWitnessMeta,
+        kill_pct: usize,
+        relation_statements: Vec<&'a str>,
+    }
+    let mut mutation_cracks: Vec<MutationCrack<'_>> = Vec::new();
+    for (&sid, &mw) in &latest_mut_by_subject {
+        let kill_pct = compute_kill_ratio_pct(mw);
+        if mw.survived > 0 || (mw.tested > 0 && kill_pct < 60) {
+            let stmts = rels_by_subject.get(sid).cloned().unwrap_or_default();
+            mutation_cracks.push(MutationCrack {
+                subject_id: sid,
+                mw,
+                kill_pct,
+                relation_statements: stmts,
+            });
+        }
+    }
+    mutation_cracks.sort_by(|a, b| {
+        a.kill_pct
+            .cmp(&b.kill_pct)
+            .then_with(|| b.mw.survived.cmp(&a.mw.survived))
+            .then_with(|| a.subject_id.cmp(b.subject_id))
+    });
+
+    // Production-only uncovered blindspots from `vet`.
+    let mut prod_uncovered: Vec<&crate::vet::UncoveredFile> = vet
+        .map(|v| {
+            v.uncovered_files
+                .iter()
+                .filter(|uf| !crate::onboard::is_test_or_fixture_path(&uf.path))
+                .collect()
+        })
+        .unwrap_or_default();
+    prod_uncovered.sort_by(|a, b| b.churn.cmp(&a.churn).then_with(|| a.path.cmp(&b.path)));
+
+    // High/Medium production architectural hazards from `advise` (skipping redundant A5 sorry reminders).
+    let arch_hazards: Vec<&crate::advise::ArchSuggestion> = ev
+        .advise
+        .map(|a| {
+            a.suggestions
+                .iter()
+                .filter(|s| {
+                    s.rule != "A5_SPLIT_TASK_VS_CORE"
+                        && matches!(
+                            s.severity,
+                            crate::advise::AdviseSeverity::High
+                                | crate::advise::AdviseSeverity::Medium
+                        )
+                })
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Possibility-space verdicts (`eval_all` + `inquire_adaptive` minimal probe).
+    let use_evals = if !prog.uses.is_empty() {
+        eval_all(prog, hist)
+    } else {
+        Vec::new()
+    };
+    let use_alert_count = use_evals
+        .iter()
+        .filter(|ue| {
+            matches!(
+                ue.status,
+                EvalStatus::Conflict(_) | EvalStatus::Breakdown { .. } | EvalStatus::Unsupported { .. }
+            ) || matches!(ue.commit_status, CommitStatus::Stale { .. })
+        })
+        .count();
+
+    // Conditional hardware/numerical counter (only displayed if actually declared in this spec).
+    let gpu_or_num_count = prog
+        .subjects
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.device,
+                Some(
+                    DeviceTarget::Gpu
+                        | DeviceTarget::Cuda
+                        | DeviceTarget::Rocm
+                        | DeviceTarget::Mps
+                )
+            ) || s.max_abs_err.is_some()
+                || s.max_rel_err.is_some()
+                || s.forbid_nan
+                || s.forbid_oom
+                || s.deterministic_runs.unwrap_or(0) > 1
+        })
+        .count();
+
+    let forbid_viol_count = vet.map(|v| v.forbid_violations.len()).unwrap_or(0);
+    let has_historicity = report.tobes.iter().any(|t| t.change_count > 0)
+        || !prog.brokes.is_empty()
+        || !hist.commits.is_empty();
+
     let has_severe = report.relations.iter().any(|r| {
         matches!(
             r.status,
@@ -1339,11 +1496,19 @@ pub fn render_handback_html(
                 | RelationStatus::Conflict { .. }
                 | RelationStatus::Blocked { .. }
         )
-    }) || !report.hard_violations.is_empty();
+    }) || !report.hard_violations.is_empty()
+        || forbid_viol_count > 0
+        || use_evals
+            .iter()
+            .any(|ue| matches!(ue.status, EvalStatus::Conflict(_)));
 
     let banner_class = if has_severe {
         "banner-red"
-    } else if attention_count > 0 || !open_asks.is_empty() || !report.trusted_admissions.is_empty()
+    } else if attention_count > 0
+        || !open_asks.is_empty()
+        || !mutation_cracks.is_empty()
+        || use_alert_count > 0
+        || !report.trusted_admissions.is_empty()
     {
         "banner-amber"
     } else {
@@ -1356,10 +1521,23 @@ pub fn render_handback_html(
             report.hard_violations.len()
         )
     } else {
-        render_opening_verdict(report)
+        let mut base = render_opening_verdict(report);
+        if !mutation_cracks.is_empty() {
+            base.push_str(&format!(
+                " 另检测到 {} 处实测裂缝（已有变异体在当前测试下逃逸，见下方优先关注区）。",
+                mutation_cracks.len()
+            ));
+        }
+        if !prod_uncovered.is_empty() {
+            base.push_str(&format!(
+                " 生产源码中仍有 {} 个文件尚未纳入守卫范围。",
+                prod_uncovered.len()
+            ));
+        }
+        base
     };
 
-    let mut html = String::with_capacity(24576);
+    let mut html = String::with_capacity(28_672);
     html.push_str(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1397,13 +1575,13 @@ body {
 .banner-green { border-left: 6px solid var(--green-bd); background: var(--green-bg); }
 .banner-amber { border-left: 6px solid var(--amber-bd); background: var(--amber-bg); }
 .banner-red { border-left: 6px solid var(--red-bd); background: var(--red-bg); }
-.banner h1 { margin: 0 0 8px 0; font-size: 18px; font-weight: 700; }
+.banner h1 { margin: 0 0 8px 0; font-size: 19px; font-weight: 700; }
 .banner p { margin: 0; font-size: 15px; }
 .charter-pill {
   display: inline-block; margin-top: 10px; padding: 4px 10px; border-radius: 999px;
   font-size: 12px; font-weight: 600; background: var(--surface); border: 1px solid var(--border); color: var(--muted);
 }
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .kpi {
   background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
 }
@@ -1414,6 +1592,7 @@ body {
   background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px;
 }
 .card h2 { margin: 0 0 12px 0; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+.card h3 { margin: 14px 0 8px 0; font-size: 14px; color: var(--muted); }
 .badge {
   display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap;
 }
@@ -1421,6 +1600,12 @@ body {
 .badge-amber { background: var(--amber-bg); color: var(--amber-fg); border: 1px solid var(--amber-bd); }
 .badge-red { background: var(--red-bg); color: var(--red-fg); border: 1px solid var(--red-bd); }
 .badge-muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+.crack-card {
+  border: 1px solid var(--amber-bd); background: var(--amber-bg); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px;
+}
+.crack-card-red {
+  border: 1px solid var(--red-bd); background: var(--red-bg); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px;
+}
 .svg-box { width: 100%; overflow-x: auto; padding: 6px 0; }
 .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .filter-btn {
@@ -1453,6 +1638,9 @@ details.tech > summary { cursor: pointer; font-size: 12px; color: var(--muted); 
 .ask-card {
   border: 1.5px solid var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px;
 }
+.timeline-item {
+  border-left: 3px solid var(--accent); padding: 6px 12px; margin: 8px 0; background: var(--surface-2); border-radius: 0 8px 8px 0; font-size: 13.5px;
+}
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
 th { color: var(--muted); font-weight: 600; background: var(--surface-2); }
@@ -1467,153 +1655,50 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 
     // 1. Opening honest verdict banner
     html.push_str(&format!(
-        "<section class=\"banner {banner_class}\"><h1>Praxis 寻视审阅视图（先看全局、缺口与拍板，再按需下钻）</h1><p>{}</p><span class=\"charter-pill\">原则底线：「保住」≠「成了」· 核验只守住边界，是否真正合用仍由委托人在现实实践中确认</span></section>\n",
+        "<section class=\"banner {banner_class}\"><h1>Praxis 寻视审阅视图（先看真实裂缝、待定缺口与拍板，再按需下钻取证）</h1><p>{}</p><span class=\"charter-pill\">原则底线：「保住」≠「成了」· 核验只守住边界，是否真正合用仍由委托人在现实实践中确认</span></section>\n",
         escape_html(&opening)
     ));
 
-    // 2. KPI strip
+    // 2. Human-first KPI strip (no irrelevant GPU 0/0 or internal axiom wall noise)
     let vet_kpi = match vet {
         Some(v) => format!(
-            "<div class=\"kpi\"><div class=\"label\">仓级源码体检覆盖</div><div class=\"val\">{}%</div><div class=\"sub\">已纳入 {}/{} · 漏管引用 {} · 禁越违规 {}</div></div>",
+            "<div class=\"kpi\"><div class=\"label\">源码守卫覆盖</div><div class=\"val\">{}%</div><div class=\"sub\">已纳入 {}/{} · 生产盲区 {} · 禁越违规 {}</div></div>",
             v.scope_coverage_pct,
             v.covered_source_files,
             v.total_source_files,
-            v.unscoped_imports.len(),
+            prod_uncovered.len(),
             v.forbid_violations.len()
         ),
         None => format!(
-            "<div class=\"kpi\"><div class=\"label\">架构禁越红线</div><div class=\"val\">{}</div><div class=\"sub\">已声明 forbids 隔离规则</div></div>",
-            prog.forbids.len()
+            "<div class=\"kpi\"><div class=\"label\">待人定夺边界</div><div class=\"val\">{}</div><div class=\"sub\">未决问题 {} · 可能性警报 {}</div></div>",
+            open_asks.len() + use_alert_count,
+            open_asks.len(),
+            use_alert_count
         ),
     };
+    let hw_kpi = if gpu_or_num_count > 0 {
+        format!(
+            "<div class=\"kpi\"><div class=\"label\">硬件 / 数值红线</div><div class=\"val\">{gpu_or_num_count}</div><div class=\"sub\">已声明设备或误差边界的检验项</div></div>"
+        )
+    } else {
+        String::new()
+    };
+    let cracks_total = attention_count + mutation_cracks.len() + use_alert_count;
     html.push_str(&format!(
         "<section class=\"kpis\">\
-         <div class=\"kpi\"><div class=\"label\">基本关系保住</div><div class=\"val\">{held_count} / {total}</div><div class=\"sub\">核心支柱 {} 个</div></div>\
-         <div class=\"kpi\"><div class=\"label\">尚未保住 / 需关注</div><div class=\"val\">{attention_count}</div><div class=\"sub\">破损、留白、模糊或受阻</div></div>\
+         <div class=\"kpi\"><div class=\"label\">核心承诺保住</div><div class=\"val\">{held_count} / {total}</div><div class=\"sub\">核心支柱 {} 个</div></div>\
+         <div class=\"kpi\"><div class=\"label\">未保住与实测裂缝</div><div class=\"val\">{cracks_total}</div><div class=\"sub\">未保住 {} · 变异逃逸 {} · 冲突/未收敛 {}</div></div>\
          <div class=\"kpi\"><div class=\"label\">待委托人拍板</div><div class=\"val\">{}</div><div class=\"sub\">只能由人定夺的边界</div></div>\
-         <div class=\"kpi\"><div class=\"label\">信任边界假设</div><div class=\"val\">{}</div><div class=\"sub\">其中 {} 项标 † 可被投机利用</div></div>\
-         {vet_kpi}\
+         {vet_kpi}{hw_kpi}\
          </section>\n",
         report.tobes.len(),
+        attention_count,
+        mutation_cracks.len(),
+        use_alert_count,
         open_asks.len(),
-        report.numbered_assumptions.len(),
-        breakable_count
     ));
 
-    // 3. Inline SVG Architecture & Pillar Overview Map
-    if !report.tobes.is_empty() || !prog.forbids.is_empty() {
-        let p_count = report.tobes.len().max(1);
-        let card_w = 196usize;
-        let gap = 14usize;
-        let svg_w = (p_count * (card_w + gap) + gap).max(760);
-        let forbids_h = if prog.forbids.is_empty() { 0 } else { 96 };
-        let svg_h = 132 + forbids_h;
-
-        html.push_str("<section class=\"card\"><h2>全局结构与架构边界图（点击支柱可快速定位）</h2><div class=\"svg-box\">");
-        html.push_str(&format!(
-            "<svg viewBox=\"0 0 {svg_w} {svg_h}\" width=\"100%\" style=\"max-width:{svg_w}px;height:auto;\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Praxis 核心支柱与架构边界图\">"
-        ));
-        html.push_str("<text x=\"14\" y=\"20\" font-size=\"12\" font-weight=\"700\" fill=\"currentColor\" opacity=\"0.75\">一、委托人核心支柱（按实证健康度着色）</text>");
-
-        for (idx, tb) in report.tobes.iter().enumerate() {
-            let x = gap + idx * (card_w + gap);
-            let y = 32usize;
-            let p_rels: Vec<&RelationEval> = report
-                .relations
-                .iter()
-                .filter(|r| r.relation.under == tb.id)
-                .collect();
-            let p_total = p_rels.len();
-            let p_held = p_rels.iter().filter(|r| r.status.is_held()).count();
-            let p_red = p_rels.iter().any(|r| {
-                matches!(
-                    r.status,
-                    RelationStatus::Broken { .. }
-                        | RelationStatus::Violated { .. }
-                        | RelationStatus::Conflict { .. }
-                        | RelationStatus::Blocked { .. }
-                )
-            });
-            let (fill, stroke, fg, status_txt) = if p_red {
-                ("#fef2f2", "#ef4444", "#991b1b", "存在破损/阻断")
-            } else if p_held < p_total || p_total == 0 {
-                ("#fffbeb", "#f59e0b", "#92400e", "存在留白/待定")
-            } else {
-                ("#ecfdf5", "#10b981", "#065f46", "已全保住")
-            };
-            let title_short = truncate_chars(&tb.current_text, 14);
-            let sub_short = if tb.current_text.chars().count() > 14 {
-                truncate_chars(
-                    &tb.current_text.chars().skip(14).collect::<String>(),
-                    15,
-                )
-            } else {
-                String::new()
-            };
-            html.push_str(&format!(
-                "<g style=\"cursor:pointer\" onclick=\"focusPillar('{}')\">\
-                 <rect x=\"{x}\" y=\"{y}\" width=\"{card_w}\" height=\"84\" rx=\"10\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.8\"/>\
-                 <text x=\"{}\" y=\"{}\" font-size=\"11\" font-weight=\"700\" fill=\"{fg}\">支柱 {} · {status_txt} ({p_held}/{p_total})</text>\
-                 <text x=\"{}\" y=\"{}\" font-size=\"12\" font-weight=\"600\" fill=\"#0f172a\">{}</text>\
-                 <text x=\"{}\" y=\"{}\" font-size=\"11\" fill=\"#334155\">{}</text>\
-                 </g>",
-                escape_html(&tb.id),
-                x + 10,
-                y + 22,
-                idx + 1,
-                x + 10,
-                y + 46,
-                escape_html(&title_short),
-                x + 10,
-                y + 66,
-                escape_html(&sub_short),
-            ));
-        }
-
-        if !prog.forbids.is_empty() {
-            let fy = 136usize;
-            html.push_str(&format!(
-                "<text x=\"14\" y=\"{fy}\" font-size=\"12\" font-weight=\"700\" fill=\"currentColor\" opacity=\"0.75\">二、人类锁定的架构禁越边界（forbids 隔离规则）</text>"
-            ));
-            let f_w = 236usize;
-            for (idx, fr) in prog.forbids.iter().take(4).enumerate() {
-                let x = gap + idx * (f_w + gap);
-                let y = fy + 12;
-                let viols = vet
-                    .map(|v| {
-                        v.forbid_violations
-                            .iter()
-                            .filter(|fv| fv.rule_id == fr.id)
-                            .count()
-                    })
-                    .unwrap_or(0);
-                let (stroke, fg, pill) = if viols > 0 {
-                    ("#ef4444", "#991b1b", format!("{viols} 处违规"))
-                } else {
-                    ("#10b981", "#065f46", "隔离正常 (0 违规)".to_string())
-                };
-                let edge_label = format!("{} ✕→ {}", fr.from.join(","), fr.to.join(","));
-                html.push_str(&format!(
-                    "<rect x=\"{x}\" y=\"{y}\" width=\"{f_w}\" height=\"62\" rx=\"8\" fill=\"#f8fafc\" stroke=\"{stroke}\" stroke-dasharray=\"5,3\" stroke-width=\"1.5\"/>\
-                     <text x=\"{}\" y=\"{}\" font-size=\"11\" font-weight=\"700\" fill=\"{fg}\">{}</text>\
-                     <text x=\"{}\" y=\"{}\" font-size=\"11\" fill=\"#0f172a\">{}</text>\
-                     <text x=\"{}\" y=\"{}\" font-size=\"10.5\" fill=\"#475569\">{}</text>",
-                    x + 10,
-                    y + 18,
-                    escape_html(&pill),
-                    x + 10,
-                    y + 36,
-                    escape_html(&truncate_chars(&edge_label, 30)),
-                    x + 10,
-                    y + 53,
-                    escape_html(&truncate_chars(&fr.reason, 22)),
-                ));
-            }
-        }
-        html.push_str("</svg></div></section>\n");
-    }
-
-    // 4. Hard violations if any
+    // 3. Hard violations if any (always first)
     if !report.hard_violations.is_empty() {
         html.push_str("<section class=\"card\"><h2><span class=\"badge badge-red\">硬性拦截</span> 硬性失真或越界声明</h2>");
         for v in &report.hard_violations {
@@ -1628,7 +1713,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
         html.push_str("</section>\n");
     }
 
-    // 5. Action-first section: non-held relations + open human asks
+    // 4. Action-first section: non-held relations + open human asks
     let mut attention: Vec<&RelationEval> = report
         .relations
         .iter()
@@ -1637,9 +1722,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     attention.sort_by_key(|r| (r.status.sort_priority(), r.relation.line));
 
     if !attention.is_empty() || !open_asks.is_empty() {
-        html.push_str("<section class=\"card\"><h2>优先关注：尚未保住项与待你拍板</h2>");
+        html.push_str("<section class=\"card\"><h2>一、优先关注：尚未保住项与待你拍板</h2>");
         for r in &attention {
-            render_html_relation_item(&mut html, prog, r);
+            render_html_relation_item(&mut html, prog, r, &latest_mut_by_subject);
         }
         for a in &open_asks {
             let aid_esc = escape_html(&a.id);
@@ -1661,7 +1746,6 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
                     escape_html(why)
                 ));
             }
-            // Interactive offline decision command builder (never mutates files or auto-repins).
             let parsed_opts: Vec<String> = a
                 .options
                 .as_deref()
@@ -1703,7 +1787,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
                 "<input id=\"hb-why-{aid_esc}\" type=\"text\" oninput=\"updateHbDecision('{aid_esc}')\" style=\"padding:6px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-size:13px;\" placeholder=\"可选：填写拍板理由（写入 decide 记录）\"/>"
             ));
             html.push_str(&format!(
-                "<div style=\"display:flex;align-items:center;gap:8px;flex-wrap:wrap;\"><code id=\"hb-cmd-{aid_esc}\" style=\"background:var(--surface);border:1px solid var(--border);padding:5px 8px;border-radius:6px;flex:1;overflow-x:auto;\">praxis apply-decision praxis.px --ask {aid_esc} --by owner --decision &quot;{}&quot;</code><button type=\"button\" class=\"filter-btn\" onclick=\"copyHbDecision('{aid_esc}', this)\">复制拍板命令</button></div>",
+                "<div style=\"display:flex;align-items:center;gap:8px;flex-wrap:wrap;\"><code id=\"hb-cmd-{aid_esc}\" style=\"background:var(--surface);border:1px solid var(--border);padding:5px 8px;border-radius:6px;flex:1;overflow-x:auto;\">praxis apply-decision {} --ask {aid_esc} --by owner --decision &quot;{}&quot;</code><button type=\"button\" class=\"filter-btn\" onclick=\"copyHbDecision('{aid_esc}', this)\">复制拍板命令</button></div>",
+                escape_html(spec_label),
                 escape_html(&init_dec)
             ));
             html.push_str("<div class=\"rel-meta\">安全提示：该命令仅追加人类 <code>decide</code> 决定并输出语义变更对照，绝不会自动重写 <code>.pins</code> 锁。</div></div>");
@@ -1712,7 +1797,359 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
         html.push_str("</section>\n");
     }
 
-    // 6. Collapsible Pillars (Progressive Drill-Down)
+    // 5. Upward-surfaced instrument reality: Mutation Cracks + Production Blindspots + Architectural Hazards
+    if !mutation_cracks.is_empty()
+        || !prod_uncovered.is_empty()
+        || !arch_hazards.is_empty()
+        || forbid_viol_count > 0
+    {
+        html.push_str("<section class=\"card\"><h2>二、实测裂缝与生产盲区（由底层检验器自动上浮，不再埋在终端日志里）</h2>");
+
+        if forbid_viol_count > 0 {
+            if let Some(v) = vet {
+                html.push_str("<div class=\"crack-card-red\"><strong><span class=\"badge badge-red\">架构禁越违规</span> 检测到跨界依赖违例</strong><ul>");
+                for fv in v.forbid_violations.iter().take(6) {
+                    html.push_str(&format!(
+                        "<li><code>{}</code> 引用了禁区 <code>{}</code>（规则 <code>{}</code>：{}）</li>",
+                        escape_html(&fv.from_file),
+                        escape_html(&fv.to_file),
+                        escape_html(&fv.rule_id),
+                        escape_html(&fv.reason)
+                    ));
+                }
+                html.push_str("</ul></div>");
+            }
+        }
+
+        if !mutation_cracks.is_empty() {
+            html.push_str("<h3>1. 变异实测裂缝（现有测试虽绿，但未能拦住人为注入的逻辑缺陷）</h3>");
+            for mc in &mutation_cracks {
+                let card_cls = if mc.kill_pct < 30 {
+                    "crack-card-red"
+                } else {
+                    "crack-card"
+                };
+                let badge_cls = if mc.kill_pct < 30 {
+                    "badge-red"
+                } else {
+                    "badge-amber"
+                };
+                let linked_label = if mc.relation_statements.is_empty() {
+                    format!("检验项 {}", mc.subject_id)
+                } else {
+                    mc.relation_statements.join("；")
+                };
+                html.push_str(&format!(
+                    "<div class=\"{card_cls}\"><div class=\"rel-head\"><span class=\"badge {badge_cls}\">变异杀伤 {}% ({}/{} 击杀 · {} 逃逸)</span><strong>{}</strong></div>",
+                    mc.kill_pct,
+                    mc.mw.killed,
+                    mc.mw.tested,
+                    mc.mw.survived,
+                    escape_html(&linked_label)
+                ));
+                let target_loc = if mc.mw.target_file.is_empty() {
+                    String::new()
+                } else if mc.mw.line > 0 {
+                    format!(" · 代表性位置：<code>{}:{}</code>（算子 {}）", escape_html(&mc.mw.target_file), mc.mw.line, escape_html(&mc.mw.operator))
+                } else {
+                    format!(" · 目标文件：<code>{}</code>", escape_html(&mc.mw.target_file))
+                };
+                html.push_str(&format!(
+                    "<div class=\"rel-meta\">说明：虽然当前用例全部通过，但有 <strong>{}</strong> 处代码逻辑变异未触发报错，说明防护厚度偏薄（对象 <code>{}</code>{}）。</div></div>",
+                    mc.mw.survived,
+                    escape_html(mc.subject_id),
+                    target_loc
+                ));
+            }
+        }
+
+        if !prod_uncovered.is_empty() {
+            html.push_str(&format!(
+                "<h3>2. 生产源码未设防盲区（共 {} 个生产文件尚未进入任何契约守卫，已过滤测试套件）</h3>",
+                prod_uncovered.len()
+            ));
+            html.push_str("<table><thead><tr><th>生产模块</th><th>历史改动频次</th><th>建议</th></tr></thead><tbody>");
+            for uf in prod_uncovered.iter().take(8) {
+                html.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td>{} 次提交</td><td>确认是否属于核心业务路径；若是则挂接守卫，否则可保持留白</td></tr>",
+                    escape_html(&uf.path),
+                    uf.churn
+                ));
+            }
+            html.push_str("</tbody></table>");
+            if prod_uncovered.len() > 8 {
+                html.push_str(&format!(
+                    "<div class=\"rel-meta\">……其余 {} 个未覆盖生产文件见下方技术附录或运行 <code>praxis vet {}</code> 查看完整清单。</div>",
+                    prod_uncovered.len() - 8,
+                    escape_html(spec_label)
+                ));
+            }
+        }
+
+        if !arch_hazards.is_empty() {
+            html.push_str("<h3>3. 高信号生产架构风险（来自静态拓扑与共变分析）</h3><ul>");
+            for s in &arch_hazards {
+                let bcls = if matches!(s.severity, crate::advise::AdviseSeverity::High) {
+                    "badge-red"
+                } else {
+                    "badge-amber"
+                };
+                html.push_str(&format!(
+                    "<li style=\"margin-bottom:6px;\"><span class=\"badge {bcls}\">{}</span> <strong>{}</strong> — {}</li>",
+                    s.severity.as_str(),
+                    escape_html(&s.title),
+                    escape_html(&s.action)
+                ));
+            }
+            html.push_str("</ul>");
+        }
+        html.push_str("</section>\n");
+    }
+
+    // 6. Possibility-Space Verdicts (`eval` + `inquire`) — surfaced whenever `use` specs exist
+    if !use_evals.is_empty() {
+        html.push_str("<section class=\"card\"><h2>可能性空间裁决与最小分辨探针（eval / inquire）</h2>");
+        for (ue, u_spec) in use_evals.iter().zip(prog.uses.iter()) {
+            match &ue.status {
+                EvalStatus::Ready {
+                    value,
+                    surviving_worlds,
+                    ..
+                } => {
+                    let vals: Vec<String> = value.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    html.push_str(&format!(
+                        "<div class=\"rel-item\"><span class=\"badge badge-green\">已收敛 READY</span> <strong>场景 {}</strong> → <code>{}</code>（{} 个可能世界一致）</div>",
+                        escape_html(&ue.use_name),
+                        escape_html(&vals.join(", ")),
+                        surviving_worlds.len()
+                    ));
+                }
+                EvalStatus::Conflict(ca) => {
+                    html.push_str(&format!(
+                        "<div class=\"crack-card-red\"><div class=\"rel-head\"><span class=\"badge badge-red\">证据冲突 CONFLICT</span><strong>场景 {} 存在不可同时成立的证据</strong></div>",
+                        escape_html(&ue.use_name)
+                    ));
+                    if !ca.muses.is_empty() {
+                        let mus_txt: Vec<String> = ca
+                            .muses
+                            .iter()
+                            .take(3)
+                            .map(|m| format!("[{}]", m.join(", ")))
+                            .collect();
+                        html.push_str(&format!(
+                            "<div class=\"rel-meta\">最小冲突核 (MUS)：<code>{}</code></div>",
+                            escape_html(&mus_txt.join("；"))
+                        ));
+                    }
+                    if !ca.mcses.is_empty() {
+                        let mcs_txt: Vec<String> = ca
+                            .mcses
+                            .iter()
+                            .take(3)
+                            .map(|m| format!("撤回 [{}]", m.join(", ")))
+                            .collect();
+                        html.push_str(&format!(
+                            "<div class=\"rel-meta\">最小修复方案 (MCS)：{}</div>",
+                            escape_html(&mcs_txt.join(" 或 "))
+                        ));
+                    }
+                    if let Some(ref rv) = ca.robust_value {
+                        let vals: Vec<String> = rv.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        html.push_str(&format!(
+                            "<div class=\"rel-meta\">冲突不变共识：所有修复路径均一致得出 <code>{}</code></div>",
+                            escape_html(&vals.join(", "))
+                        ));
+                    }
+                    html.push_str("</div>");
+                }
+                EvalStatus::Breakdown {
+                    classes,
+                    witness_pair,
+                    ..
+                } => {
+                    html.push_str(&format!(
+                        "<div class=\"crack-card\"><div class=\"rel-head\"><span class=\"badge badge-amber\">尚未分辨 BREAKDOWN</span><strong>场景 {} 仍存在 {} 种互斥结论</strong></div>",
+                        escape_html(&ue.use_name),
+                        classes.len()
+                    ));
+                    html.push_str(&format!(
+                        "<div class=\"rel-meta\">代表性分歧世界：<code>{}</code> vs <code>{}</code></div>",
+                        escape_html(&witness_pair.0),
+                        escape_html(&witness_pair.1)
+                    ));
+                    if let Ok(plan) = inquire_adaptive(prog, hist, u_spec, Strategy::Auto) {
+                        match &plan.root {
+                            PlanNode::Ask {
+                                probe,
+                                expected_cost,
+                                ..
+                            } => {
+                                html.push_str(&format!(
+                                    "<div class=\"rel-meta\"><strong>下一步最省力分辨探针：</strong>先查 <code>{}</code>（期望代价 {:.1}，策略 {}）</div>",
+                                    escape_html(probe),
+                                    expected_cost,
+                                    escape_html(&plan.strategy_used)
+                                ));
+                            }
+                            PlanNode::Indistinguishable { worlds, .. } => {
+                                html.push_str(&format!(
+                                    "<div class=\"rel-meta\"><strong>不可分辨边界 (INDISTINGUISHABLE)：</strong>现有探针无法区分 <code>{}</code>，需补充新观测手段或由委托人直接拍板。</div>",
+                                    escape_html(&worlds.join(", "))
+                                ));
+                            }
+                            PlanNode::Resolved { .. } => {}
+                        }
+                    }
+                    html.push_str("</div>");
+                }
+                EvalStatus::Unsupported { missing } => {
+                    html.push_str(&format!(
+                        "<div class=\"crack-card\"><span class=\"badge badge-amber\">缺少关键信息 UNSUPPORTED</span> <strong>场景 {}</strong> 缺少属性：<code>{}</code></div>",
+                        escape_html(&ue.use_name),
+                        escape_html(&missing.join(", "))
+                    ));
+                }
+            }
+            if let CommitStatus::Stale {
+                commit_id,
+                actor,
+                reason,
+            } = &ue.commit_status
+            {
+                html.push_str(&format!(
+                    "<div class=\"rel-meta\" style=\"color:var(--red-fg);\">⚠ 历史人工确认 <code>{}</code>（{}）已过期：{}</div>",
+                    escape_html(commit_id),
+                    escape_html(actor),
+                    escape_html(reason)
+                ));
+            }
+        }
+        html.push_str("</section>\n");
+    }
+
+    // 7. Historicity Trail (`tobe changed`, `broke`, `commit`) — rendered whenever real history exists
+    if has_historicity {
+        html.push_str("<section class=\"card\"><h2>历史演进与现实反馈轨迹（目标变更 · 现实破损 · 人工签认）</h2>");
+        for tb in &report.tobes {
+            if tb.change_count > 0 {
+                html.push_str(&format!(
+                    "<div class=\"timeline-item\"><span class=\"badge badge-amber\">目标已演进 ×{}</span> <strong>{}</strong><div class=\"rel-meta\">最初表述：{}<br>最近变更缘由：{}</div></div>",
+                    tb.change_count,
+                    escape_html(&tb.current_text),
+                    escape_html(&tb.original_text),
+                    escape_html(tb.latest_change_because.as_deref().unwrap_or("（未填）"))
+                ));
+            }
+        }
+        for b in &prog.brokes {
+            html.push_str(&format!(
+                "<div class=\"timeline-item\"><span class=\"badge badge-red\">现实破损 broke</span> 关系 <code>{}</code>：{} <span class=\"rel-meta\">（记录人：{}）</span></div>",
+                escape_html(&b.relation),
+                escape_html(&b.description),
+                escape_html(b.by.as_deref().unwrap_or("未具名"))
+            ));
+        }
+        for c in &hist.commits {
+            let note_str = prog
+                .events
+                .iter()
+                .find_map(|e| match &e.kind {
+                    praxis_kernel::ir::EventKind::Commit { note, .. } if e.id == c.event_id => {
+                        note.as_deref()
+                    }
+                    _ => None,
+                })
+                .map(|n| format!(" —— {}", escape_html(n)))
+                .unwrap_or_default();
+            let status_badge = if !c.active {
+                "<span class=\"badge badge-amber\">已撤回 commit</span>"
+            } else {
+                "<span class=\"badge badge-green\">人工签认 commit</span>"
+            };
+            html.push_str(&format!(
+                "<div class=\"timeline-item\">{} <code>{}</code> 由 <strong>{}</strong> 在 <code>{}</code> 上确认{}</div>",
+                status_badge,
+                escape_html(&c.event_id),
+                escape_html(&c.actor),
+                escape_html(&c.use_name),
+                note_str
+            ));
+        }
+        html.push_str("</section>\n");
+    }
+
+    // 8. Readable Inline SVG Pillar Overview Map (wider cards; no forbids glob wall unless violated)
+    if !report.tobes.is_empty() {
+        let p_count = report.tobes.len().max(1);
+        let card_w = 248usize;
+        let gap = 14usize;
+        let svg_w = (p_count * (card_w + gap) + gap).max(760);
+        let svg_h = 128usize;
+
+        html.push_str("<section class=\"card\"><h2>核心支柱健康总览（点击支柱直接定位）</h2><div class=\"svg-box\">");
+        html.push_str(&format!(
+            "<svg viewBox=\"0 0 {svg_w} {svg_h}\" width=\"100%\" style=\"max-width:{svg_w}px;height:auto;\" xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"Praxis 核心支柱健康图\">"
+        ));
+        html.push_str("<text x=\"14\" y=\"20\" font-size=\"12\" font-weight=\"700\" fill=\"currentColor\" opacity=\"0.75\">委托人核心支柱（按实证状态着色；底层架构禁越规则已收折至底部审计附录）</text>");
+
+        for (idx, tb) in report.tobes.iter().enumerate() {
+            let x = gap + idx * (card_w + gap);
+            let y = 32usize;
+            let p_rels: Vec<&RelationEval> = report
+                .relations
+                .iter()
+                .filter(|r| r.relation.under == tb.id)
+                .collect();
+            let p_total = p_rels.len();
+            let p_held = p_rels.iter().filter(|r| r.status.is_held()).count();
+            let p_red = p_rels.iter().any(|r| {
+                matches!(
+                    r.status,
+                    RelationStatus::Broken { .. }
+                        | RelationStatus::Violated { .. }
+                        | RelationStatus::Conflict { .. }
+                        | RelationStatus::Blocked { .. }
+                )
+            });
+            let (fill, stroke, fg, status_txt) = if p_red {
+                ("#fef2f2", "#ef4444", "#991b1b", "存在破损/阻断")
+            } else if p_held < p_total || p_total == 0 {
+                ("#fffbeb", "#f59e0b", "#92400e", "存在留白/待定")
+            } else {
+                ("#ecfdf5", "#10b981", "#065f46", "已全保住")
+            };
+            let title_short = truncate_chars(&tb.current_text, 18);
+            let sub_short = if tb.current_text.chars().count() > 18 {
+                truncate_chars(
+                    &tb.current_text.chars().skip(18).collect::<String>(),
+                    19,
+                )
+            } else {
+                String::new()
+            };
+            html.push_str(&format!(
+                "<g style=\"cursor:pointer\" onclick=\"focusPillar('{}')\">\
+                 <rect x=\"{x}\" y=\"{y}\" width=\"{card_w}\" height=\"84\" rx=\"10\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.8\"/>\
+                 <text x=\"{}\" y=\"{}\" font-size=\"11\" font-weight=\"700\" fill=\"{fg}\">支柱 {} · {status_txt} ({p_held}/{p_total})</text>\
+                 <text x=\"{}\" y=\"{}\" font-size=\"12\" font-weight=\"600\" fill=\"#0f172a\">{}</text>\
+                 <text x=\"{}\" y=\"{}\" font-size=\"11\" fill=\"#334155\">{}</text>\
+                 </g>",
+                escape_html(&tb.id),
+                x + 12,
+                y + 22,
+                idx + 1,
+                x + 12,
+                y + 46,
+                escape_html(&title_short),
+                x + 12,
+                y + 66,
+                escape_html(&sub_short),
+            ));
+        }
+        html.push_str("</svg></div></section>\n");
+    }
+
+    // 9. Collapsible Pillars (Progressive Drill-Down)
     html.push_str("<section class=\"card\"><h2>核心支柱逐层下钻（点击任意支柱或条目展开技术取证）</h2>");
     html.push_str("<div class=\"filter-bar\"><button class=\"filter-btn active\" onclick=\"filterPillars('all', this)\">全部支柱</button><button class=\"filter-btn\" onclick=\"filterPillars('gaps', this)\">仅看有缺口支柱</button><button class=\"filter-btn\" onclick=\"toggleAllPillars(true)\">全部展开</button><button class=\"filter-btn\" onclick=\"toggleAllPillars(false)\">全部折叠</button></div>");
 
@@ -1743,34 +2180,77 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
         };
         let open_attr = if has_gap { " open" } else { "" };
         let gap_flag = if has_gap { "1" } else { "0" };
+        let commit_pill = if tb.has_human_commit {
+            " · <span class=\"badge badge-green\">人已签认</span>"
+        } else {
+            ""
+        };
 
         html.push_str(&format!(
-            "<details class=\"pillar\" id=\"pillar-{}\" data-has-gap=\"{gap_flag}\"{open_attr}><summary><span>支柱 {}：{}</span><span class=\"badge {badge_cls}\">{p_held}/{p_total} 已保住</span></summary><div class=\"pillar-body\">",
+            "<details class=\"pillar\" id=\"pillar-{}\" data-has-gap=\"{gap_flag}\"{open_attr}><summary><span>支柱 {}：{}{}</span><span class=\"badge {badge_cls}\">{p_held}/{p_total} 已保住</span></summary><div class=\"pillar-body\">",
             escape_html(&tb.id),
             idx + 1,
-            escape_html(&tb.current_text)
+            escape_html(&tb.current_text),
+            commit_pill
         ));
         for r in p_rels {
-            render_html_relation_item(&mut html, prog, r);
+            render_html_relation_item(&mut html, prog, r, &latest_mut_by_subject);
         }
         html.push_str("</div></details>\n");
     }
     html.push_str("</section>\n");
 
-    // 7. Collapsible Technical Trust Boundary & Vet Appendix
-    html.push_str("<section class=\"card\"><details><summary style=\"cursor:pointer;font-weight:700;\">技术审计附录：信任边界清单（verdict.axioms）、架构红线与内核指纹（默认折叠，按需核验）</summary><div style=\"margin-top:14px;\">");
+    // 10. Layer 3B Collapsible Forensic & Historicity Operations Drawer (Default Closed)
+    html.push_str("<section class=\"card\"><details><summary style=\"cursor:pointer;font-weight:700;\">技术审计附录与历史记录命令（verdict.axioms · forbids · 防篡改指纹 · 现实反馈命令，默认折叠）</summary><div style=\"margin-top:14px;\">");
     html.push_str(&format!(
-        "<p class=\"rel-meta\"><code>kernel_version=0.5.0</code> · <code>kernel_build_id={}</code> · <code>kernel_checked={}</code> · <code>clean={}</code> · <code>pins={}</code> · <code>git_base={}</code> · <code>obs_log={}</code></p>",
-        escape_html(crate::PRAXIS_KERNEL_BUILD_ID),
+        "<p class=\"rel-meta\"><code>kernel_version=0.6.0</code> · <code>kernel_build_id={}</code> · <code>kernel_checked={}</code> · <code>clean={}</code> · <code>pins={}</code> · <code>git_base={}</code> · <code>obs_log={}</code> · <code>breakable_assumptions={}/{}</code></p>",
+        escape_html(praxis_kernel::PRAXIS_KERNEL_BUILD_ID),
         report.kernel_checked,
         report.clean,
         escape_html(&report.pin_status),
         escape_html(&report.git_base_status),
         escape_html(&report.obs_log_status),
+        breakable_count,
+        report.numbered_assumptions.len(),
+    ));
+
+    // Quick human historicity commands
+    let sample_rel = report
+        .relations
+        .first()
+        .map(|r| r.relation.id.as_str())
+        .unwrap_or("<relation_id>");
+    let sample_tobe = report
+        .tobes
+        .first()
+        .map(|t| t.id.as_str())
+        .unwrap_or("<tobe_id>");
+    html.push_str("<h3>委托人历史反馈命令（仅追加事件，绝不静默重锁 .pins）</h3>");
+    html.push_str(&format!(
+        "<div class=\"tech-grid\">\
+         <div>记录现实破损：<code>praxis record-broke {} --relation {} --by owner --what &quot;描述现实中哪里坏了&quot;</code></div>\
+         <div>演进核心目标：<code>praxis change-tobe {} --tobe {} --by owner --text &quot;新目标表述&quot; --because &quot;变更原因&quot;</code></div>\
+         <div>委托人现实签认：<code>praxis commit {} --on {} --by owner --note &quot;现场实测确认合用&quot;</code></div>\
+         </div>",
+        escape_html(spec_label),
+        escape_html(sample_rel),
+        escape_html(spec_label),
+        escape_html(sample_tobe),
+        escape_html(spec_label),
+        escape_html(sample_tobe),
     ));
 
     if !prog.forbids.is_empty() {
-        html.push_str("<h3>架构禁越边界（forbids）</h3><table><thead><tr><th>规则 ID</th><th>禁止方向</th><th>原因</th></tr></thead><tbody>");
+        let f_viol = vet.map(|v| v.forbid_violations.len()).unwrap_or(0);
+        let f_status = if f_viol == 0 {
+            "<span class=\"badge badge-green\">隔离正常 (0 违规)</span>".to_string()
+        } else {
+            format!("<span class=\"badge badge-red\">隔离违规 ({f_viol} 处)</span>")
+        };
+        html.push_str(&format!(
+            "<h3>架构禁越边界（forbids 隔离规则） {}</h3><table><thead><tr><th>规则 ID</th><th>禁止方向</th><th>原因</th></tr></thead><tbody>",
+            f_status
+        ));
         for fr in &prog.forbids {
             html.push_str(&format!(
                 "<tr><td><code>{}</code></td><td><code>{}</code> → <code>{}</code></td><td>{}</td></tr>",
@@ -1785,11 +2265,12 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 
     if let Some(v) = vet {
         html.push_str(&format!(
-            "<h3>仓级体检摘要（praxis vet）</h3><p class=\"rel-meta\">源码覆盖：{}/{} ({}%) · 未覆盖文件 {} · 漏管本地引用 {} · 禁越违规 {}</p>",
+            "<h3>仓级体检摘要（praxis vet）</h3><p class=\"rel-meta\">源码覆盖：{}/{} ({}%) · 未覆盖文件 {}（其中生产代码 {}）· 漏管本地引用 {} · 禁越违规 {}</p>",
             v.covered_source_files,
             v.total_source_files,
             v.scope_coverage_pct,
             v.uncovered_files.len(),
+            prod_uncovered.len(),
             v.unscoped_imports.len(),
             v.forbid_violations.len()
         ));
@@ -1813,68 +2294,75 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
     }
     html.push_str("</tbody></table></div></details></section>\n");
 
-    html.push_str(
+    let spec_js_esc = escape_html(spec_label).replace('\\', "\\\\").replace('\'', "\\'");
+    html.push_str(&format!(
         r#"</div>
 <script>
-function focusPillar(id) {
+var PRAXIS_SPEC = '{spec_js_esc}';
+function focusPillar(id) {{
   var el = document.getElementById('pillar-' + id);
   if (!el) return;
   el.classList.remove('hidden');
   el.open = true;
-  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-}
-function filterPillars(mode, btn) {
+  el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+}}
+function filterPillars(mode, btn) {{
   var btns = document.querySelectorAll('.filter-btn');
   for (var i = 0; i < btns.length; i++) btns[i].classList.remove('active');
   if (btn) btn.classList.add('active');
   var list = document.querySelectorAll('details.pillar');
-  for (var j = 0; j < list.length; j++) {
+  for (var j = 0; j < list.length; j++) {{
     var p = list[j];
-    if (mode === 'gaps') {
+    if (mode === 'gaps') {{
       var g = p.getAttribute('data-has-gap') === '1';
       p.classList.toggle('hidden', !g);
       if (g) p.open = true;
-    } else {
+    }} else {{
       p.classList.remove('hidden');
-    }
-  }
-}
-function toggleAllPillars(openState) {
+    }}
+  }}
+}}
+function toggleAllPillars(openState) {{
   var list = document.querySelectorAll('details.pillar');
   for (var i = 0; i < list.length; i++) list[i].open = openState;
-}
-function updateHbDecision(aid) {
+}}
+function updateHbDecision(aid) {{
   var sel = document.querySelector('input[name="hb-opt-' + aid + '"]:checked');
   var choiceEl = document.getElementById('hb-choice-' + aid);
   var dec = sel ? sel.value : (choiceEl ? choiceEl.value.trim() : '');
   var whyEl = document.getElementById('hb-why-' + aid);
   var why = whyEl ? whyEl.value.trim() : '';
-  var esc = function(s) { return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"'); };
-  var cmd = 'praxis apply-decision praxis.px --ask ' + aid + ' --by owner --decision "' + esc(dec) + '"';
+  var esc = function(s) {{ return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"'); }};
+  var cmd = 'praxis apply-decision ' + PRAXIS_SPEC + ' --ask ' + aid + ' --by owner --decision "' + esc(dec) + '"';
   if (why) cmd += ' --why "' + esc(why) + '"';
   var out = document.getElementById('hb-cmd-' + aid);
   if (out) out.textContent = cmd;
-}
-function copyHbDecision(aid, btn) {
+}}
+function copyHbDecision(aid, btn) {{
   var out = document.getElementById('hb-cmd-' + aid);
   if (!out) return;
   var txt = out.textContent;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt).then(function() {
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    navigator.clipboard.writeText(txt).then(function() {{
       btn.textContent = '已复制';
-      setTimeout(function() { btn.textContent = '复制拍板命令'; }, 1500);
-    });
-  }
-}
+      setTimeout(function() {{ btn.textContent = '复制拍板命令'; }}, 1500);
+    }});
+  }}
+}}
 </script>
 </body>
 </html>
-"#,
-    );
+"#
+    ));
     html
 }
 
-fn render_html_relation_item(html: &mut String, prog: &Program, r: &RelationEval) {
+fn render_html_relation_item(
+    html: &mut String,
+    prog: &Program,
+    r: &RelationEval,
+    latest_mut_by_subject: &BTreeMap<&str, &MutationWitnessMeta>,
+) {
     let badge_cls = status_badge_class(&r.status);
     let tag = expected_status_tag(&r.status);
     let mod_text = match &r.status {
@@ -1915,9 +2403,31 @@ fn render_html_relation_item(html: &mut String, prog: &Program, r: &RelationEval
         _ => r.honest_tier.human_label_zh().to_string(),
     };
 
+    // Collect mutation witness badge if any bound subject has mutation results.
+    let mut mut_badge = String::new();
+    for c in &r.active_claims {
+        if let Some(ref sid) = c.subject {
+            if let Some(mw) = latest_mut_by_subject.get(sid.as_str()) {
+                let pct = compute_kill_ratio_pct(mw);
+                let cls = if mw.survived == 0 && mw.tested > 0 {
+                    "badge-green"
+                } else if pct < 30 {
+                    "badge-red"
+                } else {
+                    "badge-amber"
+                };
+                mut_badge = format!(
+                    " <span class=\"badge {cls}\">变异杀伤 {pct}% ({}/{})</span>",
+                    mw.killed, mw.tested
+                );
+                break;
+            }
+        }
+    }
+
     html.push_str("<div class=\"rel-item\">");
     html.push_str(&format!(
-        "<div class=\"rel-head\"><span class=\"badge {badge_cls}\">{}</span><span class=\"rel-stmt\">{}</span></div>",
+        "<div class=\"rel-head\"><span class=\"badge {badge_cls}\">{}</span>{mut_badge}<span class=\"rel-stmt\">{}</span></div>",
         escape_html(tag),
         escape_html(&r.relation.statement)
     ));

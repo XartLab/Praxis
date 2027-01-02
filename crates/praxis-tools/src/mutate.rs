@@ -10,7 +10,7 @@
 //! - Source-level clone deduplication (lightweight TCE analog) and deterministic `BTreeMap` + seeded
 //!   ranking so `--jobs 1` and `--jobs N` always enumerate the exact same mutant list.
 
-use crate::history::sha256_hex;
+use praxis_kernel::history::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Selective 5-operator mutation set.

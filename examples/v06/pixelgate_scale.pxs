@@ -1,0 +1,85 @@
+# PX 0.6 Possibility-Space Scale — Real Pixelgate Audit Fixture
+# Covers Modes 1, 2, 3, and 4 over verified pixelgate source/README claims.
+
+scale pg_safename_collision "Sibling safeName collision guard across config.ts and playwright.ts" {
+  stance = MustClose
+  origin = CodeSymmetry
+  source = "src/playwright.ts:88 + src/playwright-reporter.ts:62 + README.md:161,320"
+  ai_assembled = true
+  probe = "safename-collision-check"
+  observed = Open
+  modality = cases
+  calibrated = true
+  tier = tier0
+  witness = "pair=('auth/login', 'auth_login') passes config.ts:470 raw seen.has() -> both map to auth_login.png"
+}
+
+scale pg_explore_ws_allowlist "explore command honors allowedHosts for WebSocket connections" {
+  stance = MustClose
+  origin = ProductClaim
+  source = "README.md:408-409,567-568 + src/capture.ts"
+  ai_assembled = true
+  probe = "explore-routeWebSocket-static-model"
+  observed = Open
+  modality = model
+  calibrated = true
+  tier = tier0
+  witness = "explore.ts:362-373 routeWebSocket calls=0 (vs capture.ts=1)"
+  horizon = "Chromium/Node absent in sandbox; live browser WS probe remains Unprobed(Sorry)"
+}
+
+scale pg_explore_corrupt_trace "corrupt JSONL trace lines cannot exit 0 as traceOk" {
+  stance = MustClose
+  origin = ProductClaim
+  source = "README.md:577-578"
+  ai_assembled = true
+  probe = "explore-corrupt-trace-exit-code"
+  observed = Open
+  modality = cases
+  calibrated = true
+  tier = tier1
+  witness = "states=10, badLines=9 (47.4% corrupt) -> traceOk=True, exitCode=0 at explore.ts:460"
+}
+
+scale pg_explore_errors_exit_gate "Unfolded exit-code partition for pageErrors/httpErrors vs violations" {
+  stance = Unset
+  origin = UnfoldedSweep
+  source = "src/explore.ts:213-217,291,472"
+  ai_assembled = true
+  probe = "explore-exit-partition"
+  observed = Open
+  modality = general
+  calibrated = true
+  tier = tier0
+  witness = "EquivClass: (violations=0, pageErrors>0, httpErrors>0) -> exitCode=0; CHECKS hardcoded empty ignore=[]"
+}
+
+scale pg_ssim_top_level_ratio "Top-level maxDiffPixelRatio applies when comparator is ssim" {
+  stance = MustOpen
+  origin = ProductClaim
+  source = "README.md:73,185"
+  ai_assembled = true
+  probe = "ssim-top-level-ratio-injection"
+  observed = Closed
+  modality = model
+  calibrated = true
+  tier = tier0
+  witness = "config.ts:491 injects top-level maxDiffPixelRatio ONLY when cmp.name === 'pixelmatch'"
+}
+
+scale pg_two_step_aria_prune "Two-step stale .aria.yml pruning cleans removed entries on second run" {
+  stance = MustOpen
+  origin = ProductClaim
+  source = "README.md:624-626"
+  ai_assembled = true
+  probe = "two-step-aria-prune-ablation"
+  observed = Open
+  modality = cases
+  calibrated = true
+  tier = tier1
+  witness = "step1_aria=removed -> step2_pruned=True"
+  ablate_anchor = "src/report.ts:244-246"
+  ablate_base = Open
+  ablate_after = Closed
+  ablate_witness = "removing prune block leaves orphan .aria.yml on disk at step 2"
+}

@@ -5,11 +5,11 @@
 //! and standalone offline HTML with an interactive SVG binding graph and interactive decision
 //! builder (`praxis apply-decision` command generator).
 
-use crate::history::ResolvedHistory;
-use crate::ir::{
+use praxis_kernel::history::ResolvedHistory;
+use praxis_kernel::ir::{
     escape_str, ChangeWindow, Determinacy, DeviceTarget, Modality, Program, SubjectKind,
 };
-use crate::praxis::{AskState, HonestTier, PraxisReport, RelationEval, RelationStatus};
+use praxis_kernel::praxis::{AskState, HonestTier, PraxisReport, RelationEval, RelationStatus};
 use crate::vet::{audit_program_deception_pure, ContractDeceptionFinding, VetReport};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -149,6 +149,7 @@ fn status_plain_zh(status: &RelationStatus) -> String {
         }
         RelationStatus::VagueUndecided { .. } => "边界模糊，等待人拍板定界".to_string(),
         RelationStatus::SorryOrHole { .. } => "明确留白未核验（诚实标出，不冒充通过）".to_string(),
+        RelationStatus::Retired => "阶段性任务契约已归档退役（保留历史溯源，不阻断当前交付）".to_string(),
         RelationStatus::Unheld => "暂无有效核验证据（未保住）".to_string(),
     }
 }
@@ -254,7 +255,7 @@ pub fn build_contract_book(
                     if let Some(sid) = &c.subject {
                         subj_ids.insert(sid.clone());
                     }
-                    if c.outcome == Some(crate::ir::Outcome::Green) && c.seen_red.is_none() {
+                    if c.outcome == Some(praxis_kernel::ir::Outcome::Green) && c.seen_red.is_none() {
                         if let Some(sid) = &c.subject {
                             if prog.subject(sid).and_then(|s| s.run.as_ref()).is_some() {
                                 warning_notes.push(format!(
@@ -463,7 +464,7 @@ pub fn build_contract_book(
 
     ContractBook {
         spec_path: spec_path.to_string(),
-        kernel_build_id: crate::PRAXIS_KERNEL_BUILD_ID.to_string(),
+        kernel_build_id: praxis_kernel::PRAXIS_KERNEL_BUILD_ID.to_string(),
         kernel_checked: report.kernel_checked,
         clean: report.clean,
         total_tobes: sections.len(),
@@ -993,17 +994,56 @@ th { color: var(--muted); font-weight: 700; }
         escape_html(&book.kernel_build_id[..book.kernel_build_id.len().min(12)])
     ));
 
-    // KPI Grid
+    // KPI Grid — consistent with handback: total held = verified_held + bounded_or_attention
+    let total_held = book.verified_held.saturating_add(book.bounded_or_attention);
+    let total_not_held = book
+        .confirmed_violation
+        .saturating_add(book.unverified_or_blocked);
     let cov_disp = match book.scope_coverage_pct {
         Some(pct) => format!("{pct}%"),
         None => format!("{} 文件", book.total_scoped_files),
     };
+    let held_sub = if book.verified_held > 0 && book.bounded_or_attention > 0 {
+        format!(
+            "已保住 / 总承诺数（强核验 {} · 有限测试/范围 {}）",
+            book.verified_held, book.bounded_or_attention
+        )
+    } else if book.bounded_or_attention > 0 {
+        format!(
+            "已保住 / 总承诺数（{} 项经有限测试/边界核验）",
+            book.bounded_or_attention
+        )
+    } else {
+        "已保住 / 总承诺数".to_string()
+    };
     html.push_str("<div class=\"kpi-grid\">");
-    html.push_str(&format!("<div class=\"kpi\"><div class=\"kpi-num\" style=\"color:var(--green)\">{}/{}</div><div class=\"kpi-label\">实证已核验保住 / 总承诺数</div></div>", book.verified_held, book.total_relations));
-    html.push_str(&format!("<div class=\"kpi\"><div class=\"kpi-num\" style=\"color:var(--amber)\">{}</div><div class=\"kpi-label\">诚实留白 / 待定 / 上游阻断</div></div>", book.unverified_or_blocked));
-    html.push_str(&format!("<div class=\"kpi\"><div class=\"kpi-num\" style=\"color:var(--red)\">{}</div><div class=\"kpi-label\">反欺骗阻断（提醒 {}）</div></div>", book.deception_blocking_count, book.deception_warning_count));
-    html.push_str(&format!("<div class=\"kpi\"><div class=\"kpi-num\">{}</div><div class=\"kpi-label\">源码防线覆盖（锁 {} 文件）</div></div>", cov_disp, book.total_scoped_files));
-    html.push_str(&format!("<div class=\"kpi\"><div class=\"kpi-num\">{} / {}</div><div class=\"kpi-label\">GPU 设备红线 / 数值误差红线</div></div>", book.gpu_guarded_subjects, book.numerical_guarded_subjects));
+    html.push_str(&format!(
+        "<div class=\"kpi\"><div class=\"kpi-num\" style=\"color:var(--green)\">{total_held}/{}</div><div class=\"kpi-label\">{held_sub}</div></div>",
+        book.total_relations
+    ));
+    html.push_str(&format!(
+        "<div class=\"kpi\"><div class=\"kpi-num\" style=\"color:var(--amber)\">{total_not_held}</div><div class=\"kpi-label\">尚未保住 / 留白 / 待定 / 阻断</div></div>"
+    ));
+    html.push_str(&format!(
+        "<div class=\"kpi\"><div class=\"kpi-num\" style=\"color:var(--accent)\">{}</div><div class=\"kpi-label\">待委托人拍板决策</div></div>",
+        book.open_asks_count
+    ));
+    html.push_str(&format!(
+        "<div class=\"kpi\"><div class=\"kpi-num\">{}</div><div class=\"kpi-label\">源码防线覆盖（锁 {} 文件）</div></div>",
+        cov_disp, book.total_scoped_files
+    ));
+    if book.deception_blocking_count > 0 || book.deception_warning_count > 0 {
+        html.push_str(&format!(
+            "<div class=\"kpi\"><div class=\"kpi-num\" style=\"color:var(--red)\">{}</div><div class=\"kpi-label\">反欺骗阻断（提醒 {}）</div></div>",
+            book.deception_blocking_count, book.deception_warning_count
+        ));
+    }
+    if book.gpu_guarded_subjects > 0 || book.numerical_guarded_subjects > 0 {
+        html.push_str(&format!(
+            "<div class=\"kpi\"><div class=\"kpi-num\">{} / {}</div><div class=\"kpi-label\">GPU 设备红线 / 数值误差红线</div></div>",
+            book.gpu_guarded_subjects, book.numerical_guarded_subjects
+        ));
+    }
     html.push_str("</div>\n");
 
     // Deception findings box
@@ -1083,13 +1123,20 @@ th { color: var(--muted); font-weight: 700; }
         html.push_str("</section>\n");
     }
 
-    // Interactive Offline SVG Binding Graph
-    html.push_str("<section class=\"card\"><h2>契约绑定拓扑图（点击节点直达对应条款）</h2><div class=\"svg-wrap\">");
-    html.push_str(&render_binding_graph_svg(book));
-    html.push_str("</div></section>\n");
-
     // Filter Bar
-    html.push_str("<div class=\"filter-bar\"><button class=\"btn filter-btn active\" onclick=\"filterCards('all', this)\">显示全部承诺</button><button class=\"btn filter-btn\" onclick=\"filterCards('attention', this)\">只看缺口/留白/警报</button><button class=\"btn filter-btn\" onclick=\"filterCards('hw', this)\">只看 GPU / 数值红线</button></div>\n");
+    let hw_btn = if book.gpu_guarded_subjects > 0 || book.numerical_guarded_subjects > 0 {
+        "<button class=\"btn filter-btn\" onclick=\"filterCards('hw', this)\">只看 GPU / 数值红线</button>"
+    } else {
+        ""
+    };
+    html.push_str(&format!(
+        "<div class=\"filter-bar\"><button class=\"btn filter-btn active\" onclick=\"filterCards('all', this)\">显示全部承诺</button><button class=\"btn filter-btn\" onclick=\"filterCards('attention', this)\">只看缺口/留白/警报</button>{hw_btn}</div>\n"
+    ));
+
+    // Collapsible Offline SVG Binding Graph (tucked cleanly so human promises stay primary)
+    html.push_str("<section class=\"card\"><details><summary style=\"cursor:pointer;font-weight:700;\">契约绑定拓扑图（按需展开：意图 → 承诺 → 验收手艺 → 锁定源码）</summary><div class=\"svg-wrap\" style=\"margin-top:12px;\">");
+    html.push_str(&render_binding_graph_svg(book));
+    html.push_str("</div></details></section>\n");
 
     // Intent Sections & Promise Cards
     for (idx, sec) in book.sections.iter().enumerate() {

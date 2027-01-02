@@ -16,7 +16,7 @@
 
 use praxis_kernel::history::{resolve_history, sha256_hex};
 use praxis_kernel::ir::Outcome;
-use praxis_kernel::mutate::{
+use praxis::mutate::{
     generate_mutants_pure, parse_unified_diff_changed_lines, MutOperator, MutateConfig,
 };
 use praxis_kernel::obs::{
@@ -25,7 +25,7 @@ use praxis_kernel::obs::{
 };
 use praxis_kernel::parser::parse_program;
 use praxis_kernel::praxis::{verify_praxis_pure, RelationStatus, VerifyOptions};
-use praxis_kernel::vet::{is_vettable_source_path, vet_program_pure};
+use praxis::vet::{is_vettable_source_path, vet_program_pure};
 use praxis_kernel::PRAXIS_KERNEL_BUILD_ID;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

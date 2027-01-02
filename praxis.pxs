@@ -1,0 +1,111 @@
+# Praxis (PX 0.6.0) Self-Audit Scale — Using PX to Audit PX as Its First Real User
+# Generated & verified during the PX 0.6 dogfooding pass: records resolved self-audit
+# cracks (pin bypass, UTF-8 panic, empty scale, CI bootstrap drift, version parity),
+# cross-phase v0.5->v0.6 historicity, and honest DarkHorizon(Sorry) for H4 (N=0).
+
+scale px_scale_pin_no_self_bypass "Locked .pins cannot be bypassed by self-certified prior_retracted=true inside an untrusted .pxs file" {
+    stance = must_close
+    origin = human_tobe
+    source = "docs/THREAT_MODEL.md + crates/praxis-kernel/src/scale.rs:157-161"
+    ai_assembled = false
+    observed = closed
+    modality = cases
+    calibrated = true
+    tier = tier0
+    ablate_anchor = "crates/praxis-kernel/src/scale.rs:157-161"
+    ablate_base = closed
+    ablate_after = open
+    ablate_witness = "removing unconditional locked_pin_hash != actual_pin check reopened forged prior_retracted bypass"
+    ever_broke = "2027-01-02 PX-audits-PX caught self-certified human_retract carve-out in scale.rs:157,221; closed and pinned"
+    probe = "cargo test --offline -p praxis --test scale_protocol test_case_8_scale_tamper_rejected_and_human_retract_allowed"
+    witness = "forged prior_retracted=true without human re-pin hard-rejected with E_SCALE_TAMPER (EXIT 3); re-pinned retract passes"
+}
+
+scale px_sync_utf8_no_panic "Claim synchronizer must not panic on multi-byte UTF-8 Chinese .px specifications" {
+    stance = must_close
+    origin = product_claim
+    source = "specs/01_architecture.px + crates/praxis-tools/src/sync.rs:217"
+    ai_assembled = false
+    observed = closed
+    modality = cases
+    calibrated = true
+    tier = tier0
+    ablate_anchor = "crates/praxis-tools/src/sync.rs:217"
+    ablate_base = closed
+    ablate_after = open
+    ablate_witness = "slicing &body[i..i+key.len()] at byte offset i panicked with byte index is not a char boundary (rc=101)"
+    ever_broke = "2027-01-02 pixelgate & PX-audits-PX caught sync.rs:217 UTF-8 slice panic; fixed with raw byte comparison"
+    probe = "cargo test --offline -p praxis --test scale_protocol test_case_8_scale_tamper_rejected_and_human_retract_allowed"
+    witness = "bytes[i..i+key.len()] == key.as_bytes() handles multi-byte Chinese .px specs cleanly without panic"
+}
+
+scale px_empty_scale_rejected "Empty or comment-only .pxs scale document must fail closed with E_EMPTY_CHECK" {
+    stance = must_close
+    origin = human_tobe
+    source = "docs/THEORY.md §5.2 anti-vacuous discipline + crates/praxis-kernel/src/scale.rs:316"
+    ai_assembled = false
+    observed = closed
+    modality = cases
+    calibrated = true
+    tier = tier0
+    ever_broke = "2027-01-02 PX-audits-PX found empty .pxs returned kernel_checked=true (rc=0); closed with E_EMPTY_CHECK"
+    probe = "cargo test --offline -p praxis --test scale_protocol test_case_8_scale_tamper_rejected_and_human_retract_allowed"
+    witness = "parse_scale_document('# comment only') deterministically returns Err(E_EMPTY_CHECK)"
+}
+
+scale px_tcb_isolation_and_mutants "TCB stays <= 12,000 LOC, 0 external crates, 0 unsafe, 0 I/O, 56/56 soundness mutants killed, dual-binary byte-identical" {
+    stance = must_open
+    origin = human_tobe
+    source = "AGENTS.md + devloop.sh Gates 1-10"
+    ai_assembled = false
+    observed = open
+    modality = general
+    calibrated = true
+    tier = tier1
+    probe = "./devloop.sh"
+    witness = "praxis-kernel <= 12,000 LOC, 0 external crates, 0 unsafe, 0 TCB I/O, 56/56 mutants killed, praxis == praxis-core JSON SHA-256"
+}
+
+scale px_ci_bootstrap_and_vet_100pct "Self-bootstrap praxis.px passes praxis-core with fresh obs log, verified pins, and 100% vet scope coverage" {
+    stance = must_open
+    origin = product_claim
+    source = ".github/workflows/praxis-core.yml:36-40 + praxis.px"
+    ai_assembled = false
+    observed = open
+    modality = cases
+    calibrated = true
+    tier = tier1
+    ever_broke = "2027-01-02 PX-audits-PX caught 52 pin drifts, 68 obs/seen-red violations, and 2 uncovered test files (97% vet); refreshed & re-pinned"
+    probe = "praxis vet praxis.px --fail-on-blindspots && praxis-core praxis.px --git-base HEAD --require-obs-log --require-seen-red --cross-check"
+    witness = "100% scope coverage (0 uncovered blindspots), fresh obs log + seen_red witnesses, 0 pin drifts, 0 oracle disagreements"
+}
+
+scale px_paradigm_v05_to_v06 "Transition from PX 0.5 binary Green/Red framing to PX 0.6 Possibility-Space Scale while keeping PX 0.4/0.5 backward compatibility" {
+    stance = must_open
+    origin = human_tobe
+    source = "tobe:t2:2027-01-02-px06-unfreeze"
+    ai_assembled = false
+    prior_stance = permitted_impl
+    prior_ref = "tobe:t1:px05-green-red-contract"
+    prior_retracted = true
+    observed = open
+    modality = cases
+    calibrated = true
+    tier = tier0
+    probe = "cargo test --offline --workspace"
+    witness = "PX 0.6 Scale readings replace traffic-light framing while all 99 workspace tests (including PX 0.4/0.5 suites) remain passing"
+}
+
+scale px_h4_first_glance_blind_eval "Independent human blind evaluation (H4) shows PX 0.6 reduces false grasp vs raw diffs and agent reports" {
+    stance = must_open
+    origin = human_tobe
+    source = "docs/THEORY.md §5.2 threshold 1 (r_first_glance_blind)"
+    ai_assembled = false
+    observed = unprobed
+    modality = sorry
+    calibrated = false
+    tier = tier2
+    horizon = "N=0 independent human participants; awaiting visualization layer and controlled blind study"
+    probe = "controlled-blind-human-study"
+    witness = "Unprobed(Sorry): explicitly preserved as DarkHorizon rather than fabricating green status"
+}

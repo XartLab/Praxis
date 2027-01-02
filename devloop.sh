@@ -2,8 +2,8 @@
 # Praxis (PX 0.5) Zero-Compromise Development & Soundness Gate (`./devloop.sh`)
 # Modeled directly after anthropics/rattle (`antt/devloop.sh`), upgraded for Phase 4 (10 Gates):
 #   1. Reject ambient RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS (no silent flag override)
-#   2. Static TCB boundary audit (0 external crates, 0 unsafe, 0 I/O in praxis-kernel,
-#      praxis-core isolated from CLI/runner/render, release overflow-checks = true, doc budgets)
+#   2. Static TCB boundary audit (0 external crates, 0 unsafe, 0 I/O in praxis-kernel & praxis-tools,
+#      praxis-core isolated from praxis-tools/CLI, release overflow-checks = true, doc budgets)
 #   3. `debug-only-places` registry audit (`docs/DEBUG_ONLY_CHECKS.md`)
 #   4. `TrustedAdmission::granted_by_user` call-site allowlist audit (exact 4 sites)
 #   5. Static `recursion-audit` TCB bounded-recursion registry (`docs/RECURSION_AUDIT.md`)
@@ -11,12 +11,12 @@
 #      (plus 100,000-trial `--release` differential oracle stress run under `--stress`)
 #   7. Live Agent Skill Worked Example + `praxis-core --cross-check` + `--version` build-ID check
 #   8. Byte-identical determinism diff + `schedule_oracle` (`--jobs 1` vs `--jobs 4` witness invariance)
-#   9. Automated kernel soundness mutation suite (34/34 clean-compiling mutants must be KILLED)
+#   9. Automated kernel soundness mutation suite (54/54 clean-compiling mutants must be KILLED)
 #  10. 100% offline second-level compilation & `Cargo.lock` TCB budget hard gate
 #      (0 external packages, isolated cold clean build <= 15.0s, warm incremental rebuild <= 3.0s)
 #
 # Usage:
-#   ./devloop.sh                   # Full 10-gate release verification (10k oracle + 34/34 mutants + compile budget)
+#   ./devloop.sh                   # Full 10-gate release verification (10k oracle + 54/54 mutants + compile budget)
 #   ./devloop.sh --stress          # Full 10-gate + 100,000-trial `--release` oracle & algebraic-law stress run
 #   ./devloop.sh --quick           # Skip Gates 9–10 (prints mandatory QUICK_SKIP footer)
 #   ./devloop.sh --affected [BASE] # Fail-Closed affected-file router (`git diff --no-renames`; escalates any kernel/manifest/unknown edit to full 10 gates)
@@ -147,11 +147,12 @@ if not re.search(r"\[profile\.release\][\s\S]*?overflow-checks\s*=\s*true", root
     sys.exit("FAIL [Gate 2a]: [profile.release] overflow-checks = true missing in Cargo.toml")
 
 # 2b. Zero external crates across all Cargo.toml manifests
-allowed_local = {"praxis-kernel"}
+allowed_local = {"praxis-kernel", "praxis-tools"}
 for toml_path in [
     root / "Cargo.toml",
     root / "crates/praxis-kernel/Cargo.toml",
     root / "crates/praxis-core/Cargo.toml",
+    root / "crates/praxis-tools/Cargo.toml",
 ]:
     txt = toml_path.read_text(encoding="utf-8")
     in_deps = False
@@ -167,16 +168,17 @@ for toml_path in [
             if "path" not in s:
                 sys.exit(f"FAIL [Gate 2b]: dependency '{dep}' in {toml_path} must be a local path dep")
 
-# 2c. praxis-core must depend ONLY on praxis-kernel (never praxis CLI/runner/render)
+# 2c. praxis-core must depend ONLY on praxis-kernel (never praxis CLI or praxis-tools)
 core_toml = (root / "crates/praxis-core/Cargo.toml").read_text(encoding="utf-8")
-if re.search(r"^\s*praxis\s*=", core_toml, re.M):
-    sys.exit("FAIL [Gate 2c]: praxis-core must not depend on root praxis crate")
+if re.search(r"^\s*praxis(?:-tools)?\s*=", core_toml, re.M):
+    sys.exit("FAIL [Gate 2c]: praxis-core must not depend on root praxis or praxis-tools crate")
 
 # 2d. `#![forbid(unsafe_code)]` in every crate root and zero `unsafe` keywords in src/crates
 crate_roots = [
     root / "crates/praxis-kernel/src/lib.rs",
     root / "crates/praxis-core/src/lib.rs",
     root / "crates/praxis-core/src/main.rs",
+    root / "crates/praxis-tools/src/lib.rs",
     root / "src/lib.rs",
     root / "src/main.rs",
 ]
@@ -192,13 +194,14 @@ for rs in list((root / "crates").rglob("*.rs")) + list((root / "src").rglob("*.r
         if re.search(r"\bunsafe\b", code):
             sys.exit(f"FAIL [Gate 2d]: unsafe keyword found at {rs.relative_to(root)}:{lineno}")
 
-# 2e. Zero std::fs / std::process / std::net in crates/praxis-kernel/src (build.rs is build-time only)
+# 2e. Zero std::fs / std::process / std::net in BOTH crates/praxis-kernel/src and crates/praxis-tools/src
 forbidden_io = re.compile(r"\bstd::(?:fs|process|net)\b|\bFile::open\b|\bCommand::new\b")
-for rs in (root / "crates/praxis-kernel/src").rglob("*.rs"):
-    for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), 1):
-        code = line.split("//", 1)[0]
-        if forbidden_io.search(code):
-            sys.exit(f"FAIL [Gate 2e]: forbidden I/O in praxis-kernel at {rs.relative_to(root)}:{lineno}: {line.strip()}")
+for pure_sub in ["crates/praxis-kernel/src", "crates/praxis-tools/src"]:
+    for rs in (root / pure_sub).rglob("*.rs"):
+        for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), 1):
+            code = line.split("//", 1)[0]
+            if forbidden_io.search(code):
+                sys.exit(f"FAIL [Gate 2e]: forbidden I/O in {pure_sub} at {rs.relative_to(root)}:{lineno}: {line.strip()}")
 
 # 2f. Skill & AGENTS.md line budgets (all role-separated skills <= 260L, AGENTS.md <= 20L)
 agents_lines = len((root / "AGENTS.md").read_text(encoding="utf-8").splitlines())
@@ -214,7 +217,7 @@ for sp in skill_paths:
         sys.exit(f"FAIL [Gate 2f]: {sp.relative_to(root)} exceeds 260-line budget ({n} lines)")
     skill_summary.append(f"{sp.parent.name}={n}L")
 
-# 2g. Exact resolved crate dependency closure via `cargo metadata --offline` (arena0 check-deps pattern)
+# 2g. Exact resolved 4-crate dependency closure via `cargo metadata --offline` (arena0 check-deps pattern)
 meta_out = subprocess.run(
     ["cargo", "metadata", "--offline", "--format-version", "1"],
     cwd=root, capture_output=True, text=True,
@@ -225,7 +228,8 @@ meta = json.loads(meta_out.stdout)
 expected_closure = {
     "praxis-kernel": set(),
     "praxis-core": {"praxis-kernel"},
-    "praxis": {"praxis-kernel"},
+    "praxis-tools": {"praxis-kernel"},
+    "praxis": {"praxis-kernel", "praxis-tools"},
 }
 pkgs = {p["name"]: p for p in meta["packages"]}
 if set(pkgs.keys()) != set(expected_closure.keys()):
@@ -235,7 +239,7 @@ for name, exp_deps in expected_closure.items():
     if actual_deps != exp_deps:
         sys.exit(f"FAIL [Gate 2g]: crate '{name}' dependency closure mismatch: actual={sorted(actual_deps)} vs expected={sorted(exp_deps)}")
 
-print(f"  [Gate 2 OK] zero external crates, exact dep closure locked, zero unsafe, zero I/O in praxis-kernel, AGENTS.md={agents_lines}L, skills=[{', '.join(skill_summary)}]")
+print(f"  [Gate 2 OK] zero external crates, exact 4-crate dep closure locked, zero unsafe, zero I/O in praxis-kernel & praxis-tools, AGENTS.md={agents_lines}L, skills=[{', '.join(skill_summary)}]")
 PY
 PID_G2=$!
 
@@ -301,7 +305,7 @@ registered = set(re.findall(r"`(crates/[^`]+:\d+)`\s*\(`([a-zA-Z_][a-zA-Z0-9_]*)
 str_lit = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 fn_def = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\b")
 found = set()
-for sub in ["crates/praxis-kernel/src", "crates/praxis-core/src"]:
+for sub in ["crates/praxis-kernel/src", "crates/praxis-core/src", "crates/praxis-tools/src"]:
     for rs in sorted((root / sub).rglob("*.rs")):
         rel = rs.relative_to(root).as_posix()
         lines = rs.read_text(encoding="utf-8").splitlines()
@@ -427,7 +431,7 @@ recipe_count = int(sys.argv[2])
 src_codes = set()
 str_re = re.compile(r'"(?:\\.|[^"\\])*"')
 code_re = re.compile(r'\b(E_[A-Z][A-Z0-9_]{2,})\b')
-for sub in ["crates/praxis-kernel/src", "crates/praxis-core/src", "src"]:
+for sub in ["crates/praxis-kernel/src", "crates/praxis-core/src", "crates/praxis-tools/src", "src"]:
     for rs in (root / sub).rglob("*.rs"):
         txt = rs.read_text(encoding="utf-8")
         # Strip #[cfg(test)] mod tests tail so synthetic test codes don't pollute runtime catalog
@@ -534,8 +538,8 @@ if [ "$QUICK" -eq 1 ]; then
   exit 0
 fi
 
-# Gate 9: Automated kernel soundness mutation suite (52/52 clean-compiling mutants must be KILLED).
-echo "[Gate 9/10] Running 52/52 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
+# Gate 9: Automated kernel & tools soundness mutation suite (56/56 clean-compiling mutants must be KILLED).
+echo "[Gate 9/10] Running 56/56 automated kernel soundness mutation tests (clean-compiling mutants in /tmp)..."
 MUT_STAGE="/tmp/praxis_mut_stage_$$"
 MUT_TARGET="/tmp/praxis_mut_target"
 COLD_TARGET="/tmp/praxis_cold_budget_$$"
@@ -620,7 +624,7 @@ mutants = [
     ),
     (
         "M8_the_net_overclaim_bypass",
-        "crates/praxis-kernel/src/render.rs",
+        "crates/praxis-tools/src/render.rs",
         "if lower_body.contains(&phrase.to_ascii_lowercase()) {",
         "if false && lower_body.contains(&phrase.to_ascii_lowercase()) {",
         ["-p", "praxis", "--test", "hardening_rattle_ssot"],
@@ -677,7 +681,7 @@ mutants = [
     ),
     (
         "M16_the_net_opening_count_bypass",
-        "crates/praxis-kernel/src/render.rs",
+        "crates/praxis-tools/src/render.rs",
         "if m != expected_held.len() || n != total_rels {",
         "if false && (m != expected_held.len() || n != total_rels) {",
         ["-p", "praxis", "--test", "fuzz_and_phase2"],
@@ -713,24 +717,24 @@ mutants = [
     ),
     (
         "M21_the_net_roundtrip_broke_bypass",
-        "crates/praxis-kernel/src/render.rs",
+        "crates/praxis-tools/src/render.rs",
         'if *ever_broke && !item.raw_line.contains("历史曾破损") {',
         'if false && *ever_broke && !item.raw_line.contains("历史曾破损") {',
         ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
     ),
     (
         "M22_the_net_boundary_disclosure_bypass",
-        "crates/praxis-kernel/src/render.rs",
+        "crates/praxis-tools/src/render.rs",
         "if proposed_count > 0 || hole_count > 0 || bypass_count > 0 {\n            match &parsed.boundary_note {",
         "if false && (proposed_count > 0 || hole_count > 0 || bypass_count > 0) {\n            match &parsed.boundary_note {",
         ["-p", "praxis", "--test", "phase3_mutation_and_ablation"],
     ),
     (
         "M23_mutate_arid_test_block_bypass",
-        "crates/praxis-kernel/src/mutate.rs",
+        "crates/praxis-tools/src/mutate.rs",
         "if cfg.arid_filter && test_lines[line_idx] {",
         "if false && cfg.arid_filter && test_lines[line_idx] {",
-        ["-p", "praxis-core", "--test", "algebraic_laws_and_oracle"],
+        ["-p", "praxis-tools", "--test", "tools_algebraic_laws"],
     ),
     (
         "M24_self_loop_taint_seed_bypass",
@@ -770,14 +774,14 @@ mutants = [
     ),
     (
         "M29_diff_changed_lines_filter_bypass",
-        "crates/praxis-kernel/src/mutate.rs",
+        "crates/praxis-tools/src/mutate.rs",
         "if !is_changed {",
         "if false && !is_changed {",
         ["-p", "praxis", "--test", "phase4_antt_depth"],
     ),
     (
         "M30_diff_dev_null_deletion_leak",
-        "crates/praxis-kernel/src/mutate.rs",
+        "crates/praxis-tools/src/mutate.rs",
         'if trimmed == "/dev/null" {',
         'if false && trimmed == "/dev/null" {',
         ["-p", "praxis", "--test", "phase4_antt_depth"],
@@ -791,7 +795,7 @@ mutants = [
     ),
     (
         "M32_vet_uncovered_blindspot_bypass",
-        "crates/praxis-kernel/src/vet.rs",
+        "crates/praxis-tools/src/vet.rs",
         "if !covered_set.contains(path) {",
         "if false && !covered_set.contains(path) {",
         ["-p", "praxis", "--test", "phase4_antt_depth"],
@@ -814,14 +818,14 @@ mutants = [
     # --- Phase 5 Wave 3 Kernel Soundness Mutants (M35..M36, Issue #15) ---
     (
         "M35_vet_unscoped_import_closure_bypass",
-        "crates/praxis-kernel/src/vet.rs",
+        "crates/praxis-tools/src/vet.rs",
         "if !covered_set.contains(dep) {\n                    parents_map",
         "if false && !covered_set.contains(dep) {\n                    parents_map",
         ["-p", "praxis", "--test", "phase5_vet_deep"],
     ),
     (
         "M36_vet_forbids_rule_bypass",
-        "crates/praxis-kernel/src/vet.rs",
+        "crates/praxis-tools/src/vet.rs",
         "if matches_to {\n                    forbid_violations.push(",
         "if false && matches_to {\n                    forbid_violations.push(",
         ["-p", "praxis", "--test", "phase5_vet_deep"],
@@ -844,7 +848,7 @@ mutants = [
     # --- Phase 5 Wave 4B Kernel Soundness Mutant (M39, Issue #17) ---
     (
         "M39_ts_strict_eq_mutation_bypass",
-        "crates/praxis-kernel/src/mutate.rs",
+        "crates/praxis-tools/src/mutate.rs",
         'if three == b"===" {',
         'if false && three == b"===" {',
         ["-p", "praxis", "--test", "phase5_ts_go_mutate"],
@@ -852,14 +856,14 @@ mutants = [
     # --- Phase 6 Kernel Soundness Mutants (M40..M44: Legibility, GPU/Numerics, StepBudget) ---
     (
         "M40_contract_deception_unicode_bypass",
-        "crates/praxis-kernel/src/vet.rs",
+        "crates/praxis-kernel/src/guards.rs",
         "if is_bidi && !reported_bidi {",
         "if false && is_bidi && !reported_bidi {",
         ["-p", "praxis", "--test", "phase6_legibility_gpu_accel"],
     ),
     (
         "M41_contract_vacuous_run_bypass",
-        "crates/praxis-kernel/src/vet.rs",
+        "crates/praxis-kernel/src/guards.rs",
         "if norm_ws.ends_with(suffix) {",
         "if false && norm_ws.ends_with(suffix) {",
         ["-p", "praxis", "--test", "phase6_legibility_gpu_accel"],
@@ -902,14 +906,14 @@ mutants = [
     ),
     (
         "M47_signature_breaking_downgrade_bypass",
-        "crates/praxis-kernel/src/anchor.rs",
+        "crates/praxis-tools/src/anchor.rs",
         "if ns.params.len() > os.params.len() {",
         "if false && ns.params.len() > os.params.len() {",
         ["-p", "praxis", "--test", "phase7_ael_p0_usability", "--test", "phase8_hardening_and_perf"],
     ),
     (
         "M48_sync_claims_pin_guard_bypass",
-        "crates/praxis-kernel/src/sync.rs",
+        "crates/praxis-tools/src/sync.rs",
         "if old_pins == new_pins {",
         "if old_pins == new_pins || old_pins.len() != usize::MAX {",
         ["-p", "praxis", "--test", "phase7_ael_p0_usability"],
@@ -924,24 +928,54 @@ mutants = [
     ),
     (
         "M50_python_importlib_dynamic_import_bypass",
-        "crates/praxis-kernel/src/vet.rs",
+        "crates/praxis-tools/src/vet.rs",
         "let patterns = [\"importlib.import_module(\", \"import_module(\", \"__import__(\"];",
         "let patterns: [&str; 0] = [];",
         ["-p", "praxis", "--test", "phase8_hardening_and_perf"],
     ),
     (
         "M51_forbids_allow_type_imports_always_skip",
-        "crates/praxis-kernel/src/vet.rs",
+        "crates/praxis-tools/src/vet.rs",
         "if edge.type_only && rule.allow_type_imports {",
         "if edge.type_only || rule.allow_type_imports {",
         ["-p", "praxis", "--test", "phase8_hardening_and_perf"],
     ),
     (
         "M52_signature_optional_param_misclassified_breaking",
-        "crates/praxis-kernel/src/anchor.rs",
+        "crates/praxis-tools/src/anchor.rs",
         "if supports_optional_params && added.iter().all(|p| p.has_default || p.is_variadic)",
         "if false && supports_optional_params && added.iter().all(|p| p.has_default || p.is_variadic)",
         ["-p", "praxis", "--test", "phase8_hardening_and_perf"],
+    ),
+    # --- Phase P1-A Minimal TCB Isolation Mutants (M53..M54) ---
+    (
+        "M53_anchor_core_path_traversal_bypass",
+        "crates/praxis-kernel/src/anchor_core.rs",
+        'if seg == ".." {',
+        'if false && seg == ".." {',
+        ["-p", "praxis", "--test", "p1a_tcb_isolation"],
+    ),
+    (
+        "M54_kernel_build_id_content_hash_disabled",
+        "crates/praxis-kernel/build.rs",
+        "manifest.push_str(&sha256_hex(bytes));",
+        'let _ = bytes; manifest.push_str("0");',
+        ["-p", "praxis", "--test", "p1a_tcb_isolation"],
+    ),
+    # --- Phase P1-B Sharded Obs & Contract Lifecycle Mutants (M55..M56) ---
+    (
+        "M55_shard_subject_id_mismatch_bypass",
+        "crates/praxis-kernel/src/obs.rs",
+        "if r.subject_id != expected_subject_id {",
+        "if false && r.subject_id != expected_subject_id {",
+        ["-p", "praxis", "--test", "p1b_sharded_obs_and_advise"],
+    ),
+    (
+        "M56_retire_core_forbidden_bypass",
+        "crates/praxis-kernel/src/praxis.rs",
+        "if rel.tier == ContractTier::Core {",
+        "if false && rel.tier == ContractTier::Core {",
+        ["-p", "praxis", "--test", "p1b_sharded_obs_and_advise"],
     ),
 ]
 
@@ -993,7 +1027,7 @@ cold_target = sys.argv[3]
 # 10a. Cargo.lock must contain ONLY local workspace packages (0 external crates).
 lock_txt = (root / "Cargo.lock").read_text(encoding="utf-8")
 pkgs = re.findall(r'(?m)^\[\[package\]\]\s*\nname\s*=\s*"([^"]+)"', lock_txt)
-allowed = {"praxis", "praxis-kernel", "praxis-core"}
+allowed = {"praxis", "praxis-kernel", "praxis-core", "praxis-tools"}
 external = [p for p in pkgs if p not in allowed]
 if external or set(pkgs) != allowed:
     sys.exit(f"FAIL [Gate 10a]: Cargo.lock package mismatch; found={pkgs}, external={external}")
@@ -1031,16 +1065,19 @@ try:
 finally:
     main_rs.write_text(orig_main, encoding="utf-8")
 
-# 10d. Report TCB LOC & binary footprint.
+# 10d. Report TCB LOC, tools LOC, & binary footprint (enforce P1-A TCB <= 12,000 LOC budget).
 kernel_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in (root / "crates/praxis-kernel/src").rglob("*.rs"))
+tools_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in (root / "crates/praxis-tools/src").rglob("*.rs"))
 core_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in (root / "crates/praxis-core/src").rglob("*.rs"))
+if kernel_loc > 12000:
+    sys.exit(f"FAIL [Gate 10d]: praxis-kernel LOC budget exceeded ({kernel_loc} > 12000)")
 praxis_bin_kb = (pathlib.Path(cold_target) / "debug/praxis").stat().st_size // 1024
 core_bin_kb = (pathlib.Path(cold_target) / "debug/praxis-core").stat().st_size // 1024
 print(
     f"  OK: Cargo.lock=0 external packages ({len(pkgs)} local), "
     f"cold_clean_offline={cold_s:.2f}s (<=15.0s), warm_incremental={warm_s:.2f}s (<=3.0s), "
-    f"kernel_loc={kernel_loc}, core_loc={core_loc}, bins=({praxis_bin_kb}KB, {core_bin_kb}KB)"
+    f"kernel_loc={kernel_loc}, tools_loc={tools_loc}, core_loc={core_loc}, bins=({praxis_bin_kb}KB, {core_bin_kb}KB)"
 )
 PY
 
-echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 52/52 mutants killed, E_* catalog synced, offline compile budget OK)."
+echo "ALL 10 GATES PASSED (0 warnings, 0 external crates, 0 unsafe, 0 oracle disagreements, 56/56 mutants killed, E_* catalog synced, offline compile budget OK)."

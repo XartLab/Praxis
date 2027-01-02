@@ -11,8 +11,8 @@
 
 use crate::anchor::{AnchorDiffEntry, SignatureCompat};
 use crate::diff::DiffReport;
-use crate::ir::{escape_str, ChangeWindow, Program};
-use crate::praxis::{HonestTier, PraxisReport};
+use praxis_kernel::ir::{escape_str, ChangeWindow, Program};
+use praxis_kernel::praxis::{HonestTier, PraxisReport};
 use crate::vet::VetReport;
 use std::collections::{BTreeMap, BTreeSet};
 

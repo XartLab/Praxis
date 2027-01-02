@@ -349,7 +349,7 @@ fn doctor_reports_missing_pins_and_passes_when_hardened() {
         .output()
         .unwrap();
     let j1 = String::from_utf8(doc1.stdout).unwrap();
-    assert!(j1.contains("\"kernel_version\":\"0.5.0\""), "unexpected doctor json: {j1}");
+    assert!(j1.contains("\"kernel_version\":\"0.6.0\""), "unexpected doctor json: {j1}");
     assert!(j1.contains("\"id\":\"pins\""), "missing pins check: {j1}");
     assert!(j1.contains("\"id\":\"obs_log\""), "missing obs_log check: {j1}");
 

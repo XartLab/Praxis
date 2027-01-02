@@ -1,10 +1,12 @@
 //! Host filesystem adapter over pure zero-I/O `praxis_kernel::praxis`.
 
 pub use praxis_kernel::praxis::{
-    contract_for_file, contract_to_json, contract_to_text, lean_source_contains_sorry, scan_jargon,
-    verify_praxis_pure, AskState, AxiomEntry, ContractRelation, ContractReport, HardViolation,
-    HonestTier, JargonLeak, PraxisReport, RelationEval, RelationStatus, TobeState, VerifyOptions,
-    JARGON_DENYLIST_EN, JARGON_DENYLIST_ZH,
+    lean_source_contains_sorry, scan_jargon, verify_praxis_pure, AskState, AxiomEntry,
+    HardViolation, HonestTier, JargonLeak, PraxisReport, RelationEval, RelationStatus, TobeState,
+    VerifyOptions, JARGON_DENYLIST_EN, JARGON_DENYLIST_ZH,
+};
+pub use praxis_tools::scale_tools::{
+    contract_for_file, contract_to_json, contract_to_text, ContractRelation, ContractReport,
 };
 
 use crate::history::ResolvedHistory;
@@ -115,7 +117,10 @@ fn expand_scope_paths_cached(
     let mut keys: BTreeSet<String> = BTreeSet::new();
     for raw_pat in patterns {
         let pat = validate_scope_pattern(raw_pat)?;
-        if let Some((dir_part, file_glob)) = pat.split_once("/**/") {
+        if let Some((dir_part, file_glob)) = pat
+            .split_once("/**/")
+            .or_else(|| pat.strip_suffix("/**").map(|d| (d, "*")))
+        {
             let root = if dir_part.is_empty() {
                 base_dir.to_path_buf()
             } else {
@@ -273,7 +278,7 @@ fn expand_subject_scope_and_anchors_cached(
     } else {
         BTreeMap::new()
     };
-    for rel in praxis_kernel::anchor::anchor_referenced_files(&subj.anchors) {
+    for rel in praxis_tools::anchor::anchor_referenced_files(&subj.anchors) {
         if let Ok(pat) = validate_scope_pattern(&rel) {
             if !files.contains_key(&pat) {
                 let full = base_dir.join(&pat);

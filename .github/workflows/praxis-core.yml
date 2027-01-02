@@ -37,4 +37,5 @@ jobs:
             --git-base "${BASE_REF}" \
             --require-obs-log \
             --require-seen-red
+          ./target/debug/praxis-core --scale praxis.pxs --pins praxis.pxs.pins
           ./target/debug/praxis diff --base "${BASE_REF}" praxis.px --fail-on breaking

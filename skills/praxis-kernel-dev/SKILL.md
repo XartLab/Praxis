@@ -1,15 +1,15 @@
 ---
 name: praxis-kernel-dev
-description: 面向 Praxis（PX 0.5）内核与 CLI 贡献者的专责开发技能：严守零外部依赖、零 unsafe、内核零 I/O、净室参考复核器（ref_oracle）对等、4 处 TrustedAdmission 审计红线、无新增递归、Gate 9 变异体编写与 Gate 10 离线秒级编译预算。
+description: 面向 Praxis（PX 0.6）内核与 CLI 贡献者的专责开发技能：严守零外部依赖、零 unsafe、内核零 I/O、净室参考复核器（ref_oracle）对等、4 处 TrustedAdmission 审计红线、无新增递归、Gate 9 变异体编写与 Gate 10 离线秒级编译预算。
 ---
 
-# Praxis（PX 0.5）内核开发专责手册
+# Praxis（PX 0.6）内核开发专责手册
 
 本技能适用于修改 `crates/praxis-kernel/`、`crates/praxis-core/`、`src/`、`tests/` 或 `devloop.sh` 的贡献者。任何破坏 TCB 最小性、净室对等性或离线编译预算的改动一律拒收。
 
 ## 1. 不可妥协的 7 条架构铁律
 
-1. **零外部依赖锁死**：`Cargo.toml`、`crates/praxis-kernel/Cargo.toml`、`crates/praxis-core/Cargo.toml` 保持 `version = "0.5.0"`；`Cargo.lock` 只能包含 `praxis`、`praxis-kernel`、`praxis-core` 三个本地包（Gate 2g + Gate 10a 硬拦）。
+1. **零外部依赖锁死**：`Cargo.toml`、`crates/praxis-kernel/Cargo.toml`、`crates/praxis-core/Cargo.toml`、`crates/praxis-tools/Cargo.toml` 保持 `version = "0.6.0"`；`Cargo.lock` 只能包含 `praxis`、`praxis-kernel`、`praxis-core`、`praxis-tools` 四个本地包（Gate 2g + Gate 10a 硬拦）。
 2. **零 `unsafe` 与溢出保护**：所有 crate 顶层保留 `#![forbid(unsafe_code)]`，根 `Cargo.toml` 保留 `[profile.release] overflow-checks = true`，全仓 `-D warnings` 零警告。
 3. **内核绝对零 I/O**：`crates/praxis-kernel/src/` 禁止出现 `std::fs`、`std::process`、`std::net`、`std::env` 或 `std::time`；所有文件/进程/环境/时间采集留在 `src/runner.rs` 或 `src/main.rs`，通过纯数据结构传入内核。
 4. **双核物理隔离与净室对等**：

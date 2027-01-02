@@ -966,6 +966,22 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     })?,
                     None => Determinacy::Determined,
                 };
+                let tier = match take_opt_str_rich(&mut fields, "tier", &ctx, line)? {
+                    Some(ts) => crate::ir::ContractTier::parse(&ts).ok_or_else(|| {
+                        format!(
+                            "line {line}: relation '{id}' has unknown tier '{ts}' (expected core|task)"
+                        )
+                    })?,
+                    None => crate::ir::ContractTier::Core,
+                };
+                let status = match take_opt_str_rich(&mut fields, "status", &ctx, line)? {
+                    Some(ss) => crate::ir::ContractStatus::parse(&ss).ok_or_else(|| {
+                        format!(
+                            "line {line}: relation '{id}' has unknown status '{ss}' (expected active|retired)"
+                        )
+                    })?,
+                    None => crate::ir::ContractStatus::Active,
+                };
                 ensure_no_extra_fields_rich(&fields, &ctx, line)?;
                 prog.relations.push(Relation {
                     id,
@@ -977,6 +993,8 @@ pub fn parse_program(input: &str) -> Result<Program, String> {
                     use_name,
                     depends,
                     determinacy,
+                    tier,
+                    status,
                     rejected_alternatives,
                     line,
                 });
