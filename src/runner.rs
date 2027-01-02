@@ -668,7 +668,10 @@ fn execute_shell_cmd_timed(
     };
 
     let effective_timeout = timeout_s.max(1);
+    #[cfg(not(windows))]
     let mut used_pg_timeout = false;
+    #[cfg(windows)]
+    let used_pg_timeout = false;
 
     let mut child = {
         #[cfg(windows)]

@@ -154,7 +154,7 @@ claim c_p1b_sharded_obs_and_advise for r_p1b_sharded_obs_and_advise {
     modality=cases,
     subject=s_cli_orchestrator,
     outcome=green,
-    rev="0.6.0",
-    obs_hash="5e426b992b5b",
-    seen_red="449c6c9d953b"
+    rev="275be3c",
+    obs_hash="86aeaffa22ad",
+    seen_red="f752368e0c7b"
 }
